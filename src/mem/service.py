@@ -18,6 +18,7 @@ from mem.entity import (Entity, Provenance, Relation, apply_entity_to_document,
                         entity_from_document)
 from mem.errors import MemError, NotFoundError, RevisionMismatchError
 from mem.frontmatter import parse_document, render_document
+from mem.idempotency import run_idempotent
 from mem.ids import new_id
 from mem.index_db import all_entities, get_entity, open_index
 from mem.ops_db import mark_op, open_ops, record_op, set_head
@@ -34,6 +35,10 @@ _UNSET: Any = object()  # "caller did not pass this field" -- distinct from None
 
 def _kept(value: Any, empty: Any) -> Any:  # omitted (_UNSET) arg -> its create default
     return empty if value is _UNSET else value
+
+
+def _jsonable(value: Any) -> Any:  # _UNSET arg -> a stable sentinel in the request hash
+    return "\x00unset" if value is _UNSET else value
 
 
 class SaveResult(BaseModel):
@@ -75,13 +80,22 @@ class MemService:
              body: str = "", project: str | None = _UNSET, tags: Sequence[str] = _UNSET,
              links: Sequence[tuple[str, str]] = (), status: str | None = _UNSET,
              actor: str = "user", id: str | None = None,
-             if_revision: str | None = None, append: bool = False) -> SaveResult:
-        with self._lock:
+             if_revision: str | None = None, append: bool = False,
+             idempotency_key: str | None = None, scope: str = "local") -> SaveResult:
+        def _run() -> SaveResult:
             if append or id is not None:
                 return self._write_existing(id, category, title, body, project, tags,
                                             status, if_revision, append, actor)
             return self._create(category, _kept(title, None), body, _kept(project, None),
                                 _kept(tags, ()), links, _kept(status, None), actor)
+        request = {"category": category, "title": _jsonable(title), "body": body,
+                   "project": _jsonable(project), "tags": _jsonable(tags),
+                   "links": [list(x) for x in links], "status": _jsonable(status),
+                   "actor": actor, "id": id, "if_revision": if_revision, "append": append}
+        with self._lock:
+            result, _ = run_idempotent(self.ops, scope, "save", idempotency_key,
+                                       request, _run, SaveResult)
+            return result
 
     def _write_existing(self, id, category, title, body, project, tags, status,
                         if_revision, append, actor) -> SaveResult:
@@ -137,11 +151,12 @@ class MemService:
                           path=row.path, created=False)
 
     def edit(self, id_or_slug: str, old_string: str, new_string: str, *,
-             if_revision: str | None = None, actor: str = "user") -> SaveResult:
+             if_revision: str | None = None, actor: str = "user",
+             idempotency_key: str | None = None, scope: str = "local") -> SaveResult:
         """Apply a str_replace patch to the BODY only (frontmatter untouched),
         reusing the replace leg's op-logged commit. Revision is checked BEFORE
         matching, so a stale revision beats any EditMatchError."""
-        with self._lock:
+        def _run() -> SaveResult:
             row = get_entity(self.index, id_or_slug)  # id then slug
             if row is None:
                 raise NotFoundError(f"entity '{id_or_slug}' not found")
@@ -165,6 +180,12 @@ class MemService:
             self._commit(op_id, path, text, doc, entity, row.path, after)
             return SaveResult(id=entity.id, slug=row.slug, revision=after,
                               path=row.path, created=False)
+        request = {"id_or_slug": id_or_slug, "old_string": old_string,
+                   "new_string": new_string, "if_revision": if_revision, "actor": actor}
+        with self._lock:
+            result, _ = run_idempotent(self.ops, scope, "edit", idempotency_key,
+                                       request, _run, SaveResult)
+            return result
 
     def _create(self, category, title, body, project, tags, links, status, actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)

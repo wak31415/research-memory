@@ -50,6 +50,15 @@ class EditMatchError(MemError):
         )
 
 
+class IdempotencyConflictError(MemError):
+    """An idempotency key was reused with a different request body (409-equivalent)."""
+
+    def __init__(self, scope: str, op: str, key: str):
+        self.scope, self.op, self.key = scope, op, key
+        super().__init__(f"idempotency key '{key}' for op '{op}' reused with a "
+                         f"different request body")
+
+
 class UnknownCategoryError(MemError):
     """A category name is not declared in the registry."""
 
