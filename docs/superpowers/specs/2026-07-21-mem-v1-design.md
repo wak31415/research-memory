@@ -112,11 +112,16 @@ Free-form markdown body. [[wikilinks]] in the body become untyped
 
 Rules:
 
-- `id` (ULID) is identity; the filename/slug is a mutable human handle.
-  Renames keep identity.
+- `id` (ULID) is identity; the filename/slug is a mutable human handle
+  (kebab-cased title; short id suffix on collision). Renames keep identity.
 - Unknown frontmatter fields round-trip unmodified — always.
-- Git is the history layer. No supersession machinery in v1: correcting
-  memory means editing or deleting a file; the op log records who did it.
+- **mem never runs git.** The op log is the always-on audit trail; users
+  who keep the vault in git commit at their own cadence. No supersession
+  machinery in v1: correcting memory means editing or deleting a file.
+- Only files with valid mem frontmatter (an `id`) are managed. Other
+  markdown files are left untouched; `mem sync` reports them as unmanaged.
+  Folders starting with `_` or `.` are never scanned for entities.
+- One vault per server instance.
 
 ## 5. Categories, tags, projects
 
@@ -211,8 +216,8 @@ operations, in order of preference:
 
 Semantics are last-writer-wins; a patch against stale content fails
 naturally because `old_string` no longer matches — content anchoring gives
-compare-and-swap behavior implicitly. The op log records every write and
-git holds history. Explicit v1.1 slots if needed: whitespace-tolerant
+compare-and-swap behavior implicitly. The op log records every write.
+Explicit v1.1 slots if needed: whitespace-tolerant
 fallback matching, `dry_run` diff preview, atomic batched patches,
 ETag/If-Match concurrency.
 
@@ -372,6 +377,9 @@ docs; sandboxing/out-of-process plugins are an explicit v2 direction.
 ### mem-zotero
 
 - Decorates core `paper` with `zotero:` namespaced fields.
+- Connects via the Zotero web API (api.zotero.org + API key) so it works
+  when the service runs on a headless remote box; the local Zotero HTTP
+  API is a possible later addition.
 - `mem zotero import [--collection C] [--tag T]`: pulls items + annotations
   into paper entities; dedupes via external identity (zotero key / DOI).
   PDFs stay in Zotero storage; mem stores the reference.
@@ -384,6 +392,12 @@ docs; sandboxing/out-of-process plugins are an explicit v2 direction.
   fetch PDF → **marker** (github.com/datalab-to/marker — wrapped, not
   reimplemented) → markdown + figures → saved/updated paper entity →
   indexed.
+- Full converted text is a derived document in a visible, configurable
+  folder (default `_fulltext/<slug>.md` — underscore keeps it out of
+  entity scanning but linkable/openable in Obsidian). The paper entity
+  stays human-scale (metadata, summary, your notes) and **links to the
+  full-text file**; the full text is chunked and indexed under the paper
+  entity, so search hits inside the paper surface the paper.
 - Optional LLM summary (Claude API) saved as a derived section stamped with
   model id, plugin version, and input hash.
 - Ships the example handler chaining off `zotero.item.imported` → enqueue
@@ -444,7 +458,10 @@ Deferred (deliberately):
 - Cross-encoder rerank, LLM chunk contexts, consolidation job (v1.1 slots).
 - Editing extras: whitespace-tolerant fallback matching, dry_run diff
   preview, atomic batched patches, ETag/If-Match — v1.1 slots.
-- Bi-temporal supersession (git + op log cover history at this scale).
+- Bi-temporal supersession (op log — plus git, if the user versions the
+  vault — covers history at this scale).
+- Any git automation: mem never commits; versioning the vault is the
+  user's choice and cadence.
 - Plugin sandboxing / out-of-process plugins (v2 direction).
 - Tasks as a preset category (task managers exist; stale todos pollute).
 
@@ -459,6 +476,10 @@ versioned migrations. sentence-transformers behind the `mem[embed]` extra.
 The CLI binary is `mem`; the PyPI distribution name is chosen at first
 publish from whatever is available nearest to `mem` — this does not affect
 the design.
+
+Deployment: documented launchd/systemd unit examples for `mem serve`;
+no service-manager integration in v1. `mem forget` hard-deletes the file
+(recoverable via git where the user versions the vault).
 
 ## 16. Development workflow
 
