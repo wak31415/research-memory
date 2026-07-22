@@ -6,6 +6,10 @@ class NotFoundError(MemError):
     """Entity, artifact, or block does not exist."""
 
 
+class FrontmatterError(MemError):
+    """A document's YAML frontmatter is missing, malformed, or not a mapping."""
+
+
 class RevisionMismatchError(MemError):
     """A conditional write named a revision that is no longer current."""
 
