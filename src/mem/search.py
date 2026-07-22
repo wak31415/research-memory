@@ -1,7 +1,7 @@
-"""Hybrid search: RRF-fuse the keyword and (optional) vector legs, recency-weight
-dated categories, and rank entities -- each result carrying its best block's evidence
-locator. ``dated_categories`` and ``log_fn`` are supplied by the service layer; this
-module stays self-contained.
+"""Hybrid search: RRF-fuse the keyword and (optional) vector legs, filter on
+entities/relations via SQL, recency-weight dated categories, and rank entities --
+each result carrying its best block's evidence locator. ``dated_categories`` and
+``log_fn`` are supplied by the service layer; this module stays self-contained.
 """
 import re
 from collections.abc import Callable, Iterable
@@ -10,13 +10,26 @@ from datetime import UTC, datetime, timedelta
 from pydantic import BaseModel
 
 from mem.embed import Embedder
+from mem.entity import format_ts
 from mem.errors import MemError
 from mem.fts import search_keyword
 from mem.fusion import recency_multiplier, rrf
+from mem.index_db import get_entity
 from mem.vectors import search_vector
 
 _SINCE_RE = re.compile(r"^(\d+)([dwmy])$")
 _UNIT_DAYS = {"d": 1, "w": 7, "m": 30, "y": 365}
+
+
+class SearchFilters(BaseModel):
+    categories: list[str] = []
+    tags: list[str] = []
+    project: str | None = None
+    all_projects: bool = False
+    status: str | None = None
+    linked_to: str | None = None
+    rel: str | None = None
+    since: str | None = None
 
 
 class Locator(BaseModel):
@@ -50,10 +63,42 @@ def parse_since(value: str, now: datetime) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
-def search(conn, query: str, embedder: Embedder | None = None, limit: int = 20,
+def _filter_clause(conn, f: SearchFilters, now: datetime) -> tuple[str, list]:
+    """An AND-joined SQL fragment over ``entities`` (+ a ``relations`` subquery for
+    ``linked_to``) and its positional params -- empty string when nothing is filtered."""
+    where: list[str] = []
+    p: list = []
+    if f.categories:
+        where.append(f"category IN ({','.join('?' * len(f.categories))})")
+        p += f.categories
+    for tag in f.tags:  # AND: every named tag must be present in the JSON array
+        where.append("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
+        p.append(tag)
+    if not f.all_projects and f.project is not None:  # exact project; project-less stays visible
+        where.append("(project = ? OR project IS NULL)")
+        p.append(f.project)
+    if f.status is not None:
+        where.append("status = ?")
+        p.append(f.status)
+    if f.since is not None:
+        where.append("created >= ?")
+        p.append(format_ts(parse_since(f.since, now)))
+    if f.linked_to is not None:  # entities linked to X in either direction, optionally by rel type
+        ent = get_entity(conn, f.linked_to)
+        x = ent.id if ent else f.linked_to
+        rt = " AND type = ?" if f.rel else ""
+        where.append(f"id IN (SELECT target FROM relations WHERE source = ? AND target IS NOT NULL"
+                     f"{rt} UNION SELECT source FROM relations WHERE target = ?{rt})")
+        p += [x, f.rel, x, f.rel] if f.rel else [x, x]
+    return " AND ".join(where), p
+
+
+def search(conn, query: str, filters: SearchFilters | None = None,
+           embedder: Embedder | None = None, limit: int = 20,
            now: datetime | None = None, dated_categories: frozenset[str] = frozenset(),
            log_fn: Callable[[dict], None] | None = None) -> list[SearchResult]:
-    """Fuse + recency-rank entities; each result carries an evidence locator."""
+    """Fuse + filter + recency-rank entities; each result carries an evidence locator."""
+    filters = filters or SearchFilters()
     now = now or datetime.now(UTC)
     kw = search_keyword(conn, query, limit=50)
     vec = search_vector(conn, embedder, query, limit=50) if embedder is not None else []
@@ -62,8 +107,8 @@ def search(conn, query: str, embedder: Embedder | None = None, limit: int = 20,
     results: list[SearchResult] = []
     if fused:
         best: dict[str, tuple[float, object]] = {}  # entity_id -> (best raw block score, row)
-        for r in _candidate_rows(conn, fused):  # fused blocks joined to entity metadata
-            score, eid = fused[r["rowid"]], r["id"]
+        for r in _candidate_rows(conn, fused, filters, now):  # fused blocks whose entity passed
+            score, eid = fused[r["rowid"]], r["id"]           # filters, joined to entity metadata
             if eid not in best or score > best[eid][0]:
                 best[eid] = (score, r)
         for eid, (score, r) in best.items():
@@ -77,17 +122,19 @@ def search(conn, query: str, embedder: Embedder | None = None, limit: int = 20,
         results.sort(key=lambda x: x.score, reverse=True)
         results = results[:limit]
     if log_fn is not None:
-        log_fn({"query": query, "keyword": len(kw), "vector": len(vec),
+        log_fn({"query": query, "filters": filters.model_dump(),
+                "keyword": len(kw), "vector": len(vec),
                 "fused": list(fused), "returned": [r.entity_id for r in results]})
     return results
 
 
-def _candidate_rows(conn, rowids: Iterable[int]) -> list:
-    """The fused ``blocks`` rows joined to their entity's metadata -- locator columns
-    and scoring fields in one pass."""
+def _candidate_rows(conn, rowids: Iterable[int], f: SearchFilters, now: datetime) -> list:
+    """The fused ``blocks`` rows joined to their entity's metadata, keeping only those
+    whose entity satisfies the filters -- locator columns and scoring fields in one pass."""
+    where, p = _filter_clause(conn, f, now)
     ids = list(rowids)
     ph = ",".join("?" * len(ids))
     sql = ("SELECT b.rowid AS rowid, b.artifact_id, b.artifact_revision, b.blocks_revision, "
            "b.block_id, b.text, e.id AS id, e.category, e.slug, e.title, e.created "
            f"FROM blocks b JOIN entities e ON e.id = b.entity_id WHERE b.rowid IN ({ph})")
-    return conn.execute(sql, ids).fetchall()
+    return conn.execute(f"{sql} AND {where}" if where else sql, ids + p).fetchall()
