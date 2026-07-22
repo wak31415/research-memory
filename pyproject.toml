@@ -3,7 +3,7 @@ name = "mem-research"
 version = "0.1.0"
 description = "mem: portable semantic memory layer for research work"
 requires-python = ">=3.12"
-dependencies = ["python-ulid>=2.7", "ruamel.yaml>=0.18"]
+dependencies = ["python-ulid>=2.7", "ruamel.yaml>=0.18", "pydantic>=2.7"]
 
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.6"]
