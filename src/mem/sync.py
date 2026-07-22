@@ -8,8 +8,9 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from mem.artifacts import index_artifacts
+from mem.artifacts import index_artifacts, validate_artifact_path
 from mem.blocks import replace_body_blocks
+from mem.blocks_v1 import ingest_sidecar_blocks
 from mem.embed import Embedder
 from mem.entity import Entity, entity_from_document, format_ts
 from mem.errors import FrontmatterError
@@ -74,6 +75,11 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
         _embed_rows(conn, embedder, f"SELECT rowid, context, text FROM blocks WHERE {where}",
                     (entity.id,))
     index_artifacts(vault, conn, entity, row)  # declared artifacts, still inside this txn
+    for a in conn.execute(  # ingest each declared blocks sidecar into the same txn
+            "SELECT artifact_id, role, revision, blocks_path, blocks_revision FROM artifacts "
+            "WHERE entity_id = ? AND blocks_path IS NOT NULL", (entity.id,)).fetchall():
+        p = validate_artifact_path(vault.root, a["blocks_path"])
+        ingest_sidecar_blocks(conn, row, a, p.read_text(encoding="utf-8") if p.exists() else "")
     conn.commit()  # the whole entity build commits atomically here, or not at all
     return row
 
