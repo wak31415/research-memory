@@ -121,9 +121,10 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
         delete_entity(conn, entity_id)
         report.removed.append(entity_id)
     _post_scan(conn)
-    if embedder is not None:  # lazy migration: re-embed rows stamped with a stale model
-        _embed_rows(conn, embedder,
-                    "SELECT v.block_rowid AS rowid, b.context AS context, b.text AS text "
-                    "FROM vectors v JOIN blocks b ON b.rowid = v.block_rowid WHERE v.model != ?",
+    if embedder is not None:  # lazy migration: embed blocks whose vector is missing or stale --
+        _embed_rows(conn, embedder,  # a dims-changing swap drops+empties the vec table, so MISSING
+                    "SELECT b.rowid AS rowid, b.context AS context, b.text AS text "
+                    "FROM blocks b LEFT JOIN vectors v ON v.block_rowid = b.rowid "
+                    "WHERE v.block_rowid IS NULL OR v.model != ?",
                     (embedder.model_id,))
     return report
