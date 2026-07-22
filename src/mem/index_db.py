@@ -1,0 +1,98 @@
+"""index.db: the derived search index over vault entities. Never truth -- always
+reconstructible from vault files -- so a schema-version mismatch just wipes the
+known tables and rebuilds them empty rather than migrating in place.
+"""
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from mem.db import connect
+
+INDEX_SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS entities (
+  id TEXT PRIMARY KEY, category TEXT NOT NULL, slug TEXT NOT NULL UNIQUE,
+  path TEXT NOT NULL, title TEXT NOT NULL, project TEXT, status TEXT,
+  tags TEXT NOT NULL DEFAULT '[]',
+  created TEXT NOT NULL, updated TEXT NOT NULL,
+  frontmatter TEXT NOT NULL,
+  revision TEXT NOT NULL, mtime REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_entities_category ON entities(category);
+CREATE INDEX IF NOT EXISTS idx_entities_project ON entities(project);
+"""
+_TABLES = ("entities", "meta")
+_COLS = ("id", "category", "slug", "path", "title", "project", "status", "tags",
+         "created", "updated", "frontmatter", "revision", "mtime")
+
+
+class EntityRow(BaseModel):
+    id: str
+    category: str
+    slug: str
+    path: str
+    title: str
+    project: str | None = None
+    status: str | None = None
+    tags: list[str] = []
+    created: str
+    updated: str
+    frontmatter: dict[str, Any] = {}
+    revision: str
+    mtime: float
+
+
+def open_index(path: Path | str) -> sqlite3.Connection:
+    conn = connect(path)
+    conn.executescript(_SCHEMA)
+    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    if row is None or row["value"] != str(INDEX_SCHEMA_VERSION):
+        for table in _TABLES:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+        conn.executescript(_SCHEMA)
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+            (str(INDEX_SCHEMA_VERSION),),
+        )
+        conn.commit()
+    return conn
+
+
+def upsert_entity(conn: sqlite3.Connection, row: EntityRow) -> None:
+    values = {**row.model_dump(exclude={"tags", "frontmatter"}),
+              "tags": json.dumps(row.tags), "frontmatter": json.dumps(row.frontmatter)}
+    cols, params = ", ".join(_COLS), ", ".join(f":{c}" for c in _COLS)
+    updates = ", ".join(f"{c}=excluded.{c}" for c in _COLS if c != "id")
+    conn.execute(
+        f"INSERT INTO entities ({cols}) VALUES ({params}) "
+        f"ON CONFLICT(id) DO UPDATE SET {updates}",
+        values,
+    )
+    conn.commit()
+
+
+def _from_row(r: sqlite3.Row) -> EntityRow:
+    d = dict(r)
+    d["tags"], d["frontmatter"] = json.loads(d["tags"]), json.loads(d["frontmatter"])
+    return EntityRow(**d)
+
+
+def get_entity(conn: sqlite3.Connection, id_or_slug: str) -> EntityRow | None:
+    row = conn.execute("SELECT * FROM entities WHERE id = ?", (id_or_slug,)).fetchone()
+    row = row or conn.execute("SELECT * FROM entities WHERE slug = ?", (id_or_slug,)).fetchone()
+    return _from_row(row) if row else None
+
+
+def delete_entity(conn: sqlite3.Connection, entity_id: str) -> None:
+    conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
+    conn.commit()
+
+
+def all_entities(conn: sqlite3.Connection) -> list[EntityRow]:
+    rows = conn.execute("SELECT * FROM entities ORDER BY updated DESC").fetchall()
+    return [_from_row(r) for r in rows]
