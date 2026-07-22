@@ -1,0 +1,49 @@
+"""FastAPI app factory: a thin HTTP adapter over a ``MemService``. Maps the
+``mem.errors`` hierarchy onto HTTP status codes and mounts the auth
+dependency on every route but ``/health``. Entity/search/artifact routers
+arrive in later tasks, added alongside the auth-gated router built here.
+"""
+from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
+                        NotFoundError, RevisionMismatchError, UnknownCategoryError)
+from mem.server.auth import require_auth
+from mem.service import MemService
+
+# Every MemError subclass the API translates explicitly; MemError itself is
+# the catch-all for any other member of the hierarchy (400 -- bad request).
+_ERROR_STATUS: dict[type[MemError], int] = {
+    NotFoundError: 404,
+    RevisionMismatchError: 412,   # stale If-Match / --if-revision
+    EditMatchError: 422,          # patch didn't match the current body
+    IdempotencyConflictError: 409,
+    UnknownCategoryError: 400,
+    MemError: 400,
+}
+
+
+def _handler(status_code: int):
+    async def handle(request: Request, exc: MemError) -> JSONResponse:
+        return JSONResponse(status_code=status_code, content={"detail": str(exc)})
+    return handle
+
+
+def create_app(service: MemService) -> FastAPI:
+    app = FastAPI()
+    app.state.service = service
+    for error_cls, status_code in _ERROR_STATUS.items():
+        app.add_exception_handler(error_cls, _handler(status_code))
+
+    @app.get("/health")
+    async def health() -> dict:
+        return {"status": "ok"}
+
+    api = APIRouter(dependencies=[Depends(require_auth)])
+
+    @api.get("/status")
+    async def get_status() -> dict:
+        return service.status()
+
+    app.include_router(api)
+    return app
