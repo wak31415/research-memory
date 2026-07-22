@@ -8,6 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from mem.blocks import replace_body_blocks
 from mem.entity import Entity, entity_from_document, format_ts
 from mem.errors import FrontmatterError
 from mem.frontmatter import Document, parse_document
@@ -54,6 +55,7 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
     )
     upsert_entity(conn, row)
     replace_relations(conn, entity.id, entity, entity.body)
+    replace_body_blocks(conn, row, entity.body)
     return row
 
 
