@@ -8,8 +8,8 @@ Status: draft for review
 mem is a portable semantic memory layer for research work. It stores memory as
 markdown files in a folder the user owns (plain directory or Obsidian vault),
 maintains a derived SQLite index for hybrid full-text + vector search, and
-exposes a small stable verb set (`save`, `search`, `list`, `read`, `link`,
-`forget`) identically through a CLI, an HTTP API, and MCP tools.
+exposes a small stable verb set (`save`, `search`, `list`, `read`, `edit`,
+`link`, `forget`) identically through a CLI, an HTTP API, and MCP tools.
 A plugin system lets the community connect external tools (Zotero, paper
 ingestion, later Notion/W&B) from their own repositories with a one-command
 install.
@@ -178,6 +178,7 @@ mem search  "<query>" [--category a,b] [--tag t] [--project P]
             [--since 2w] [--limit n]
 mem list    [<category>] [same filters as search]      # bare: recent, all
 mem read    <id|slug> [--with-links] [--json]
+mem edit    <id> --replace <old_string> <new_string>   # unique-match patch
 mem link    <a> <b> --type <rel> [--remove]
 mem forget  <id>                                       # delete; op-logged
 ```
@@ -190,20 +191,30 @@ Admin verbs: `mem init`, `mem serve`, `mem sync [--rebuild]`,
 `save` is an upsert: bare creates; `--id` updates (replace body, or `--append`).
 It always returns the id/slug so callers can link to it immediately.
 
-### Editing model (kept deliberately simple in v1)
+### Editing model
 
-Agents never touch vault files; all edits go through the service. The v1
-mechanism is read-modify-write:
+Agents never touch vault files; all edits go through the service. Three
+operations, in order of preference:
 
-1. `mem read X --json` returns frontmatter + body.
-2. The caller produces the new body (agents do this natively).
-3. `mem save --id X` replaces the body, or `--append` adds to it.
+1. **Patch** (primary): `mem edit X --replace <old_string> <new_string>`
+   applies a str_replace-style edit to the body — the content-anchored
+   format frontier models are trained on (see
+   docs/research/2026-07-21-llm-agent-file-editing.md). Semantics:
+   - Matching is exact on LF-normalized text; **`old_string` must occur
+     exactly once**. Zero or multiple matches → the edit is not applied.
+   - Errors reuse Anthropic's canonical wording (including the colliding
+     line numbers on multiple matches) so agents' trained-in
+     self-correction fires.
+2. **Append**: `mem save --id X --append` adds to the body.
+3. **Replace**: `mem read X` then `mem save --id X` rewrites the whole body
+   (the fallback weaker models use anyway).
 
-Semantics are last-writer-wins. The op log records every write and git holds
-history, which is sufficient protection at solo/small-team scale. Server-side
-patch operations (str_replace-style) and optimistic concurrency
-(version-token compare-and-swap) are explicit v1.1 slots if concurrent
-editing becomes real.
+Semantics are last-writer-wins; a patch against stale content fails
+naturally because `old_string` no longer matches — content anchoring gives
+compare-and-swap behavior implicitly. The op log records every write and
+git holds history. Explicit v1.1 slots if needed: whitespace-tolerant
+fallback matching, `dry_run` diff preview, atomic batched patches,
+ETag/If-Match concurrency.
 
 ## 7. Derived index: SQLite
 
@@ -275,6 +286,7 @@ throughout.
 ```
 POST   /entities                 save (create/upsert; replace or append)
 GET    /entities/{id}            read
+PATCH  /entities/{id}            edit {old_string, new_string} unique-match
 DELETE /entities/{id}            forget
 GET    /entities                 list + filters
 GET    /search                   hybrid search
@@ -285,7 +297,7 @@ POST   /plugins/... /jobs/... /events/...   admin
 ```
 
 Bearer auth on non-localhost binds. MCP tools (`save`, `search`, `list`,
-`read`, `link`, `forget`) call the same internal service layer.
+`read`, `edit`, `link`, `forget`) call the same internal service layer.
 
 ## 10. Service internals
 
@@ -417,7 +429,8 @@ In v1:
   categories, tags, projects.
 - Hybrid search (FTS5 + sqlite-vec + RRF + recency), local + API embedders.
 - Verb surface across CLI / HTTP / MCP + Claude Code skill.
-- Read-modify-write editing through the service (replace/append).
+- Editing through the service: str_replace patch (unique-match) +
+  append + full replace.
 - Op log, search log, events + jobs (at-least-once, lanes, retries).
 - Plugin system: entry points, registry, context, install flow, template
   repo, testing harness.
@@ -429,9 +442,8 @@ Deferred (deliberately):
 - W&B plugin, cron/scheduling, CRDTs, graph databases, GUI.
 - Bidirectional sync engines of any kind.
 - Cross-encoder rerank, LLM chunk contexts, consolidation job (v1.1 slots).
-- Patch-op editing (str_replace-style) and optimistic concurrency
-  (version-token compare-and-swap) — v1.1 slots if concurrent editing
-  becomes real.
+- Editing extras: whitespace-tolerant fallback matching, dry_run diff
+  preview, atomic batched patches, ETag/If-Match — v1.1 slots.
 - Bi-temporal supersession (git + op log cover history at this scale).
 - Plugin sandboxing / out-of-process plugins (v2 direction).
 - Tasks as a preset category (task managers exist; stale todos pollute).
@@ -468,6 +480,8 @@ respect):
   semantic).
 - Reconciliation tests: external file edits, renames, deletions, crash
   between file write and index commit.
+- Edit-matching tests: unique match applies; zero/multiple matches reject
+  with canonical error strings; CRLF input normalized.
 - API tests over httpx; MCP tool smoke tests.
 - Plugin contract tests via `mem.testing.PluginHarness` (also exercised by
   the template repo's CI).
