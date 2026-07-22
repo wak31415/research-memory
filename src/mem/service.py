@@ -7,14 +7,16 @@ import threading
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 
 from mem.categories import CategorySpec
 from mem.embed import Embedder, get_embedder
-from mem.entity import Entity, Provenance, Relation, apply_entity_to_document
-from mem.errors import MemError, NotFoundError
-from mem.frontmatter import render_document
+from mem.entity import (Entity, Provenance, Relation, apply_entity_to_document,
+                        entity_from_document)
+from mem.errors import MemError, NotFoundError, RevisionMismatchError
+from mem.frontmatter import parse_document, render_document
 from mem.ids import new_id
 from mem.index_db import all_entities, get_entity, open_index
 from mem.ops_db import mark_op, open_ops, record_op, set_head
@@ -25,6 +27,11 @@ from mem.vault import Vault
 
 logger = logging.getLogger(__name__)
 _DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}-")
+_UNSET: Any = object()  # "caller did not pass this field" -- distinct from None/()
+
+
+def _kept(value: Any, empty: Any) -> Any:  # omitted (_UNSET) arg -> its create default
+    return empty if value is _UNSET else value
 
 
 class SaveResult(BaseModel):
@@ -55,12 +62,75 @@ class MemService:
         self.index.close()
         self.ops.close()
 
-    def save(self, *, category: str | None = None, title: str | None = None,
-             body: str = "", project: str | None = None, tags: Sequence[str] = (),
-             links: Sequence[tuple[str, str]] = (), status: str | None = None,
-             actor: str = "user") -> SaveResult:
+    def save(self, *, category: str | None = None, title: str | None = _UNSET,
+             body: str = "", project: str | None = _UNSET, tags: Sequence[str] = _UNSET,
+             links: Sequence[tuple[str, str]] = (), status: str | None = _UNSET,
+             actor: str = "user", id: str | None = None,
+             if_revision: str | None = None, append: bool = False) -> SaveResult:
         with self._lock:
-            return self._create(category, title, body, project, tags, links, status, actor)
+            if append or id is not None:
+                return self._write_existing(id, category, title, body, project, tags,
+                                            status, if_revision, append, actor)
+            return self._create(category, _kept(title, None), body, _kept(project, None),
+                                _kept(tags, ()), links, _kept(status, None), actor)
+
+    def _write_existing(self, id, category, title, body, project, tags, status,
+                        if_revision, append, actor) -> SaveResult:
+        """Upsert an existing entity: conditional replace or blind append. The file is
+        truth -- mutate the entity parsed from disk in place (unknown frontmatter and
+        comments survive; provenance is never reset)."""
+        if id is None:
+            raise MemError("--id is required to append")
+        row = get_entity(self.index, id)  # id then slug
+        if row is None:
+            raise NotFoundError(f"entity '{id}' not found")
+        path = self.vault.root / row.path
+        current = path.read_text(encoding="utf-8")
+        before = compute_revision(current)  # current file text is the revision authority
+        doc = parse_document(current)
+        entity = entity_from_document(doc)
+        if append:
+            if if_revision is not None or category is not None or any(
+                    v is not _UNSET for v in (title, project, tags, status)):
+                raise MemError("append cannot change metadata or take --if-revision")
+            old = entity.body
+            entity.body = old.rstrip("\n") + "\n" + body if old else body
+            op = "entity.append"
+        else:
+            if if_revision is None:
+                raise MemError("--if-revision is required to replace")
+            if before != if_revision:
+                raise RevisionMismatchError(if_revision, before)  # nothing written
+            if category is not None and category != entity.category:
+                raise MemError(f"cannot change category of '{entity.id}'")
+            if title is not _UNSET:
+                entity.title = title
+            if project is not _UNSET:
+                entity.project = project
+            if tags is not _UNSET:
+                entity.tags = list(tags)
+            if status is not _UNSET:
+                self._check_status(self.vault.registry.get(entity.category), status)
+                entity.status = status
+            entity.body = body
+            op = "entity.replace"
+        entity.updated = datetime.now(UTC)
+        apply_entity_to_document(entity, doc)  # in place: preserves unknown fields byte-exact
+        text = render_document(doc)
+        after = compute_revision(text)
+        op_id = record_op(self.ops, actor=actor, op=op, entity_id=entity.id,
+                          before_revision=before, after_revision=after)
+        try:
+            self.vault.atomic_write(path, text)
+            mark_op(self.ops, op_id, "applied")
+            set_head(self.ops, entity.id, row.path, after)
+            index_entity(self.vault, self.index, path, text, doc, entity, self.embedder)
+        except Exception:
+            self.index.rollback()
+            mark_op(self.ops, op_id, "failed")
+            raise
+        return SaveResult(id=entity.id, slug=row.slug, revision=after,
+                          path=row.path, created=False)
 
     def _create(self, category, title, body, project, tags, links, status, actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)
