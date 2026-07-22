@@ -45,7 +45,7 @@ sandboxed plugins, GUI.
 ```
 
 One long-lived process, `mem serve`, owns everything: the vault, the SQLite
-index, the file watcher, the job workers, and all loaded plugins. Clients are
+index, the periodic rescanner, the job worker, and all loaded plugins. Clients are
 thin:
 
 - **CLI** (`mem …`): HTTP client. `MEM_URL` / `MEM_TOKEN` env vars select the
@@ -156,8 +156,6 @@ top-level kinds. Traits drive system behavior:
 - `status: [values]` — adds a validated `status` field and `--status` filters.
 - `external` — entity carries stable external identifiers; plugins resolve
   against them (dedupe on import).
-- `pinned` — reserved trait (no preset uses it in v1): pinned entities are
-  surfaced by the skill at agent session start.
 
 Users and plugins declare categories with the same trait vocabulary, e.g.
 `mem category add decision` or a plugin registering `sweep`. Core owns
@@ -191,7 +189,7 @@ mem forget  <id>                                       # delete; op-logged
 Admin verbs: `mem init`, `mem serve`, `mem sync [--rebuild]`,
 `mem reindex --embeddings`, `mem category add|list`,
 `mem plugin install|list|update|remove`, `mem jobs list|retry`,
-`mem events list|retry`, `mem status`.
+`mem events list`, `mem status`.
 
 `save` is an upsert: bare creates; `--id` updates (replace body, or `--append`).
 It always returns the id/slug so callers can link to it immediately.
@@ -234,21 +232,27 @@ fully reconstructs everything derived. Tables:
 - `chunks_fts` — FTS5 external-content table over chunks.
 - `vectors` — sqlite-vec table: chunk_id, embedding, `model`, `dims`
   (embedding model version stamped per row; migration = lazy re-embed).
-- Operational (not rebuildable; versioned migrations apply only here):
+- Operational:
   - `oplog` — every write: ts, actor, op, entity id, detail.
-  - `events` + `event_deliveries` — per-handler delivery tracking.
-  - `jobs` — queue with lanes, attempts, run_after, idempotency key.
+  - `events` — append-only log of emitted events and handler outcomes.
+  - `jobs` — plain FIFO queue: type, payload, status, attempts, run_after.
   - `search_log` — every query: params, legs, fused ranking, results.
+
+  Pre-1.0, these tables carry no migration tooling either: a schema change
+  may wipe them (release notes say so). Real migrations arrive when a
+  deployed instance's history is worth preserving (tracked as an issue).
 
 WAL mode; single-writer lock inside the service.
 
 ### Write path and reconciliation
 
 Service write = markdown file written first, then index + oplog + event in one
-SQLite transaction. A crash between the two is healed by reconciliation: the
-watcher (`watchfiles`) plus a periodic full rescan compare mtime + content
-hash and reindex divergent files — the same path that absorbs human edits.
-One repair mechanism, exercised constantly.
+SQLite transaction. A crash between the two is healed by reconciliation: a
+periodic full rescan (plus on-demand `mem sync`) compares mtime + content
+hash and reindexes divergent files — the same path that absorbs human edits.
+One repair mechanism, exercised constantly. A live file watcher is a
+deferred responsiveness optimization (issue), not a correctness
+requirement: the rescan alone is already correct, just laggier.
 
 ## 8. Search
 
@@ -270,8 +274,9 @@ Query pipeline:
 Every search is recorded in `search_log` (observability + future usage
 signals for consolidation).
 
-Reserved v1.1 slots (interfaces exist, not implemented): cross-encoder
-reranking, LLM-generated chunk contexts, consolidation job.
+Deferred as feature issues — no pre-built interfaces (the extension point
+ships in the same PR as the feature needing it): cross-encoder reranking,
+LLM-generated chunk contexts, background consolidation.
 
 ### Embedder interface
 
@@ -279,10 +284,12 @@ reranking, LLM-generated chunk contexts, consolidation job.
 
 - `local:<model>` — sentence-transformers via the `mem[embed]` optional
   extra (base install stays light); default `local:bge-small-en-v1.5`.
-- `openai:<model>`, `voyage:<model>`, `gemini:<model>` — thin httpx
-  providers; key via config/env.
+- `openai:<model>` — thin httpx provider with a configurable base URL,
+  which also covers OpenAI-compatible endpoints; key via config/env.
 
-Plugins may register additional embedders. Switching models = re-embed
+Further named providers (voyage, gemini, …) are added on demand — each is
+a small PR against the interface (tracked as an issue). Plugins may also
+register embedders. Switching models = re-embed
 (`mem reindex --embeddings`), never re-architect; FTS5 keeps working
 throughout.
 
@@ -306,22 +313,26 @@ Bearer auth on non-localhost binds. MCP tools (`save`, `search`, `list`,
 
 ## 10. Service internals
 
-One process: FastAPI app (HTTP + MCP), watcher, asyncio job workers.
+One process: FastAPI app (HTTP + MCP), periodic rescanner, a single
+asyncio job worker.
 
 ### Events
 
 Events are facts: `entity.saved`, `entity.deleted`, `zotero.item.imported`,
-`paper.ingested`. Plugins register handlers. Delivery is at-least-once,
-tracked per handler in `event_deliveries`, retried with exponential backoff,
-dead-lettered after N attempts (`mem events retry <id>`). Handlers must be
-idempotent.
+`paper.ingested`. Plugins register handlers; the service calls them
+directly when an event is emitted and logs success or failure to the
+`events` table. Handlers should be idempotent (re-emission after a crash
+is possible). Per-handler delivery tracking, dead-lettering, and
+`mem events retry` are deferred until real failures are observed (issue).
 
 ### Jobs
 
-SQLite-backed queue with named lanes and per-lane concurrency (the `ingest`
-lane runs width 1 — marker is heavy). Retries with backoff; idempotency keys
-prevent duplicate work. Handlers enqueue jobs via context
-(`ctx.jobs.enqueue("paper.ingest", {...})`).
+A plain FIFO `jobs` table with retry-with-backoff, processed by one global
+worker — which also naturally serializes heavy marker ingestion. Handlers
+enqueue via context (`ctx.jobs.enqueue("paper.ingest", {...})`);
+`mem jobs retry` re-runs a failed job. Named lanes, per-lane concurrency,
+and idempotency keys are deferred until a second job type needs isolation
+(issue).
 
 No cron/scheduling in v1.
 
@@ -345,8 +356,10 @@ zotero = "mem_zotero:plugin"
 
 Runtime `PluginContext`: `entities` (save/read/list/search — all writes
 become markdown through the service), `relations`, `events`, `jobs`, `blobs`
-(attachment dir under `.mem/blobs/<plugin>/`), `state` (per-plugin KV),
-`secrets` (config/env), `logger`.
+(attachment dir under `.mem/blobs/<plugin>/` — also where a plugin keeps
+its own persistence, e.g. mem-zotero's sync cursor), `secrets`
+(config/env), `logger`. A dedicated per-plugin KV store is deferred until
+a plugin actually outgrows a file in its blob dir (issue).
 
 Hard rules: no raw SQLite access for canonical state; frontmatter fields
 namespaced under the plugin name; custom tables only as `plugin_<name>_*`
@@ -365,12 +378,14 @@ mem plugin list | update | remove
 Trust model is pip's: installing a plugin runs its code. Stated plainly in
 docs; sandboxing/out-of-process plugins are an explicit v2 direction.
 
-### Community enablement (part of v1 scope)
+### Community enablement
 
-- `mem-plugin-template` repo (copier template): entry point, category
-  registration, one event handler, tests, CI.
 - `mem.testing.PluginHarness`: spins an in-process service against a tmp
-  vault so plugin authors test without deploying anything.
+  vault — needed anyway by mem-zotero's and mem-paper's own test suites,
+  and by extension any third-party author.
+- A `mem-plugin-template` repo is deferred: it gets extracted from
+  mem-zotero/mem-paper once the "write a plugin" motion has been done
+  twice for real (issue).
 
 ## 12. v1 plugins (separate repos — they are the proof of the contract)
 
@@ -388,7 +403,7 @@ docs; sandboxing/out-of-process plugins are an explicit v2 direction.
 
 ### mem-paper
 
-- `mem paper ingest <pdf|arxiv|doi>`: enqueues an `ingest`-lane job:
+- `mem paper ingest <pdf|arxiv|doi>`: enqueues a job:
   fetch PDF → **marker** (github.com/datalab-to/marker — wrapped, not
   reimplemented) → markdown + figures → saved/updated paper entity →
   indexed.
@@ -445,9 +460,10 @@ In v1:
 - Verb surface across CLI / HTTP / MCP + Claude Code skill.
 - Editing through the service: str_replace patch (unique-match) +
   append + full replace.
-- Op log, search log, events + jobs (at-least-once, lanes, retries).
-- Plugin system: entry points, registry, context, install flow, template
-  repo, testing harness.
+- Op log, search log, events (direct dispatch, outcomes logged) + FIFO
+  jobs (single worker, retry with backoff).
+- Plugin system: entry points, registry, context, install flow, testing
+  harness.
 - mem-zotero and mem-paper plugins in separate repos.
 
 Deferred (deliberately):
@@ -458,6 +474,15 @@ Deferred (deliberately):
 - Cross-encoder rerank, LLM chunk contexts, consolidation job (v1.1 slots).
 - Editing extras: whitespace-tolerant fallback matching, dry_run diff
   preview, atomic batched patches, ETag/If-Match — v1.1 slots.
+- Queue reliability engineering: per-handler delivery tracking,
+  dead-lettering, named lanes, idempotency keys (feature issue).
+- Live file watcher over the periodic rescan (feature issue).
+- Additional embedder providers beyond local + openai (feature issue).
+- Versioned migrations for operational tables (feature issue).
+- `mem-plugin-template` repo, extracted from the two plugins (feature
+  issue).
+- `pinned` trait and per-plugin KV state — added with the features that
+  need them (feature issue).
 - Bi-temporal supersession (op log — plus git, if the user versions the
   vault — covers history at this scale).
 - Any git automation: mem never commits; versioning the vault is the
@@ -468,10 +493,10 @@ Deferred (deliberately):
 ## 15. Technology
 
 Python 3.12+, uv. Typer (CLI), FastAPI + FastMCP (HTTP/MCP), Pydantic
-(schemas), watchfiles (watcher), plain `sqlite3` with thin helpers — no ORM:
-FTS5/sqlite-vec require raw SQL anyway and the index is rebuildable, so most
-schema changes are `mem sync --rebuild`; only the operational tables get
-versioned migrations. sentence-transformers behind the `mem[embed]` extra.
+(schemas), plain `sqlite3` with thin helpers — no ORM: FTS5/sqlite-vec
+require raw SQL anyway and the whole database is rebuildable pre-1.0, so
+schema changes are `mem sync --rebuild` (operational tables may be wiped;
+release notes say so). sentence-transformers behind the `mem[embed]` extra.
 
 The CLI binary is `mem`; the PyPI distribution name is chosen at first
 publish from whatever is available nearest to `mem` — this does not affect
