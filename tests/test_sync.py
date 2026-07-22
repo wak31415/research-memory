@@ -1,0 +1,77 @@
+from mem.index_db import all_entities, get_entity
+from mem.sync import SyncReport, sync_vault
+
+
+def we(vault, rel, *, id, category="paper", title="T", body="body\n",
+       created="2026-07-01T00:00:00Z", updated="2026-07-01T00:00:00Z", extra=""):
+    text = (f"---\nid: {id}\ncategory: {category}\ntitle: {title}\n"
+            f"created: {created}\nupdated: {updated}\n{extra}---\n{body}")
+    vault.atomic_write(vault.root / rel, text)
+
+
+def test_fresh_sync_adds_all_entities(vault, index_conn):
+    we(vault, "papers/attention.md", id="01A")
+    we(vault, "experiments/2026-07-21-castle.md", id="01B", category="experiment")
+    report = sync_vault(vault, index_conn)
+    assert report.added == ["experiments/2026-07-21-castle.md", "papers/attention.md"]
+    assert report.updated == report.removed == report.errors == report.unmanaged == []
+    assert {e.id for e in all_entities(index_conn)} == {"01A", "01B"}
+    assert get_entity(index_conn, "castle").id == "01B"  # dated slug strips date prefix
+    assert get_entity(index_conn, "01A").frontmatter["created"] == "2026-07-01T00:00:00Z"
+
+
+def test_resync_unchanged_empty_then_body_edit_updated(vault, index_conn):
+    we(vault, "papers/attention.md", id="01A", body="old\n")
+    sync_vault(vault, index_conn)
+    assert sync_vault(vault, index_conn) == SyncReport()  # unchanged: nothing reported
+    we(vault, "papers/attention.md", id="01A", body="new\n")
+    report = sync_vault(vault, index_conn)
+    assert report.updated == ["papers/attention.md"] and report.added == []
+
+
+def test_rename_updates_path_then_delete_removes_by_id(vault, index_conn):
+    we(vault, "papers/attention.md", id="01A")
+    sync_vault(vault, index_conn)
+    (vault.root / "papers/attention.md").rename(vault.root / "papers/renamed.md")
+    r = sync_vault(vault, index_conn)
+    assert r.updated == ["papers/renamed.md"] and r.removed == []
+    assert get_entity(index_conn, "01A").path == "papers/renamed.md"
+    (vault.root / "papers/renamed.md").unlink()
+    r = sync_vault(vault, index_conn)
+    assert r.removed == ["01A"] and get_entity(index_conn, "01A") is None
+
+
+def test_files_without_valid_id_frontmatter_are_unmanaged(vault, index_conn):
+    vault.atomic_write(vault.root / "notes/plain.md", "just prose\n")
+    vault.atomic_write(vault.root / "notes/noid.md", "---\ntitle: No Id\n---\nbody\n")
+    report = sync_vault(vault, index_conn)
+    assert report.unmanaged == ["notes/noid.md", "notes/plain.md"] and all_entities(index_conn) == []
+
+
+def test_duplicate_id_first_by_path_wins(vault, index_conn):
+    we(vault, "papers/aaa.md", id="01D", title="First")
+    we(vault, "papers/zzz.md", id="01D", title="Second")
+    report = sync_vault(vault, index_conn)
+    assert len(report.errors) == 1 and "papers/zzz.md" in report.errors[0]
+    assert report.added == ["papers/aaa.md"] and get_entity(index_conn, "01D").title == "First"
+
+
+def test_bad_files_are_contained_and_scan_continues(vault, index_conn):
+    we(vault, "datasets/keep.md", id="01A", category="dataset", extra="published: 2017-06-12\n")
+    we(vault, "papers/badcat.md", id="01B", category="nonsense")  # UnknownCategoryError
+    we(vault, "papers/keep.md", id="01C")                         # slug 'keep' -> IntegrityError
+    we(vault, "papers/rd.md", id="01D", created="2026-07-01")     # bare req date -> AttributeError
+    report = sync_vault(vault, index_conn)  # must not raise
+    assert len(report.errors) == 3
+    assert all(p in " ".join(report.errors)
+               for p in ("papers/badcat.md", "papers/keep.md", "papers/rd.md"))
+    assert get_entity(index_conn, "01A").frontmatter["published"] == "2017-06-12"
+
+
+def test_rebuild_restores_truth_from_files(vault, index_conn):
+    we(vault, "papers/attention.md", id="01A", title="Attention")
+    sync_vault(vault, index_conn)
+    index_conn.execute("UPDATE entities SET title = 'CORRUPT' WHERE id = '01A'")
+    report = sync_vault(vault, index_conn, rebuild=True)
+    assert report.added == ["papers/attention.md"]
+    assert get_entity(index_conn, "01A").title == "Attention"
