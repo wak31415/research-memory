@@ -68,6 +68,25 @@ def test_read_block_returns_ordinal_neighbors(svc):
         svc.read_block("01A", "fulltext", "nope")
 
 
+def test_read_block_body_neighbors_stay_within_section(svc):  # ordinals restart per section
+    long_a, long_b = "a" * 1300, "b" * 1300  # forces two packed blocks in one section
+    r = svc.save(category="paper", title="Two Sections",
+                body=f"# Alpha\n{long_a}\n\n{long_b}\n\n# Beta\nc\n")
+    got = svc.read_block(r.id, "body", "alpha-1", context=1)
+    assert [c.block_id for c in got.context] == ["alpha-0"]  # not "beta-0", same ordinal elsewhere
+
+
+def test_sidecar_ingest_skips_id_only_records(vault, index_conn):
+    sc(vault, b'{"id":"p0"}\n{"id":"p1","text":"real text here"}\n')  # id-only + real record
+    we(vault)
+    sync_vault(vault, index_conn)
+    q = "SELECT rowid, block_id FROM blocks WHERE entity_id='01A' AND artifact_id='fulltext'"
+    rows = index_conn.execute(q).fetchall()
+    assert [r["block_id"] for r in rows] == ["p1"]  # empty-text record never lands in blocks
+    fts = {r["rowid"] for r in index_conn.execute("SELECT rowid FROM blocks_fts")}
+    assert rows[0]["rowid"] in fts and search_keyword(index_conn, "real text")[0].block_id == "p1"
+
+
 def test_sidecar_change_verify_locator_and_fts_integrity(vault, index_conn):
     emb = FakeEmbedder()  # two ingest cycles under an embedder exercise the vector+FTS invariants
     sc(vault, b'{"id":"p0","text":"alpha scaled attention"}\n')

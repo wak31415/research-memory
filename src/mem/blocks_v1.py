@@ -47,6 +47,8 @@ def ingest_sidecar_blocks(conn: sqlite3.Connection, row: EntityRow, artifact: sq
         conn.execute("DELETE FROM blocks_fts WHERE rowid = ?", (r["rowid"],))  # FTS, still readable
     conn.execute("DELETE FROM blocks WHERE entity_id = ? AND artifact_id = ?", (row.id, aid))
     for b in parse_blocks_v1(text):
+        if not b.text:  # id-only record -- keep the parser lenient, guard the noise here
+            continue
         conn.execute(
             "INSERT INTO blocks (entity_id, artifact_id, artifact_revision, blocks_revision, "
             "block_id, ordinal, text, context, section_path, page) VALUES (?,?,?,?,?,?,?,?,?,?)",

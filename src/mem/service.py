@@ -17,18 +17,19 @@ from mem.categories import CategorySpec
 from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
 from mem.entity import (Entity, Provenance, Relation, apply_entity_to_document,
-                        entity_from_document)
+                        entity_from_document, format_ts)
 from mem.errors import MemError, NotFoundError, RevisionMismatchError
 from mem.frontmatter import parse_document, render_document
 from mem.idempotency import run_idempotent
 from mem.ids import new_id
-from mem.index_db import all_entities, delete_entity, get_entity, open_index
-from mem.ops_db import delete_head, mark_op, open_ops, record_op, set_head
+from mem.index_db import EntityRow, _from_row, all_entities, delete_entity, get_entity, open_index
+from mem.ops_db import delete_head, log_search, mark_op, open_ops, pending_ops, record_op, set_head
 from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
-from mem.search import Locator
+from mem.search import Locator, SearchFilters, SearchResult, _filter_clause, search as run_search
 from mem.slugs import unique_slug
-from mem.sync import SyncReport, index_entity, sync_vault
+from mem.sync import SyncReport, _json_safe, index_entity, sync_vault
+from mem.traversal import Edge, traverse
 from mem.vault import Vault
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,22 @@ class BlockRead(BaseModel):
     text: str
     locator: Locator
     context: list[BlockSibling] = []
+
+
+class ReadResult(BaseModel):
+    id: str
+    slug: str
+    category: str
+    title: str
+    revision: str
+    project: str | None
+    tags: list[str]
+    status: str | None
+    created: str
+    updated: str
+    body: str
+    frontmatter: dict
+    links: list[Edge] | None = None
 
 
 class MemService:
@@ -302,6 +319,42 @@ class MemService:
                                        request, _run, ForgetResult)
             return result.model_dump()
 
+    def read(self, id_or_slug: str, *, with_links: bool = False, direction: str = "both",
+             rel: str | None = None, depth: int = 1) -> ReadResult:
+        """id-then-slug via the index; revision/frontmatter/body read fresh off the live file (truth)."""
+        row = get_entity(self.index, id_or_slug)  # id then slug
+        if row is None:
+            raise NotFoundError(f"entity '{id_or_slug}' not found")
+        text = (self.vault.root / row.path).read_text(encoding="utf-8")
+        doc = parse_document(text)
+        entity = entity_from_document(doc)
+        links = (traverse(self.index, entity.id, direction, [rel] if rel else None, depth)
+                if with_links else None)
+        return ReadResult(id=entity.id, slug=row.slug, category=entity.category,
+                          title=entity.title, revision=compute_revision(text),
+                          project=entity.project, tags=entity.tags, status=entity.status,
+                          created=format_ts(entity.created), updated=format_ts(entity.updated),
+                          body=entity.body, frontmatter=_json_safe(doc.frontmatter), links=links)
+
+    def search(self, query: str, filters: SearchFilters | None = None,
+              limit: int = 20) -> list[SearchResult]:
+        """Hybrid search wired to this vault's embedder + dated categories; logs every call."""
+        return run_search(self.index, query, filters=filters, embedder=self.embedder,
+                          limit=limit, dated_categories=frozenset(self.dated_categories),
+                          log_fn=lambda d: log_search(self.ops, query, d))
+
+    def status(self) -> dict:
+        """Vault root, derived-index counts, embedder model (or None), pending op count."""
+        entities = self.index.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+        blocks = self.index.execute("SELECT COUNT(*) FROM blocks").fetchone()[0]
+        has_vectors = self.index.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='vectors'").fetchone()
+        vectors = (self.index.execute("SELECT COUNT(*) FROM vectors").fetchone()[0]
+                  if has_vectors else 0)
+        return {"vault_root": str(self.vault.root), "entities": entities, "blocks": blocks,
+               "vectors": vectors, "embedder": self.embedder.model_id if self.embedder else None,
+               "pending_ops": len(pending_ops(self.ops))}
+
     def read_artifact(self, id_or_slug: str, artifact_id: str) -> ArtifactContent:
         """Fetch a declared artifact's content + index-derived revision (entity resolved
         id-then-slug). NotFoundError for an unknown entity, an undeclared artifact id, or
@@ -323,21 +376,24 @@ class MemService:
     def read_block(self, id_or_slug: str, artifact_id: str, block_id: str,
                    context: int = 0) -> BlockRead:
         """Read one block's text + complete locator, plus up to ``context`` ordinal-neighbor siblings
-        each side within the same artifact (body or sidecar). NotFoundError on unknown entity/block."""
+        each side within the same artifact. Body ordinals restart per section, so body neighbors
+        also require a matching section (sidecar unchanged); NotFoundError on unknown entity/block."""
         row = get_entity(self.index, id_or_slug)  # id then slug
         if row is None:
             raise NotFoundError(f"entity '{id_or_slug}' not found")
         blk = self.index.execute(
-            "SELECT ordinal, text, artifact_revision, blocks_revision FROM blocks "
+            "SELECT ordinal, text, artifact_revision, blocks_revision, section_path FROM blocks "
             "WHERE entity_id = ? AND artifact_id = ? AND block_id = ?",
             (row.id, artifact_id, block_id)).fetchone()
         if blk is None:
             raise NotFoundError(f"block '{block_id}' not found on '{id_or_slug}'/{artifact_id}")
+        same_section = "AND section_path IS ?" if artifact_id == "body" else ""
+        params = [row.id, artifact_id, blk["ordinal"] - context, blk["ordinal"] + context, block_id]
+        params += [blk["section_path"]] if artifact_id == "body" else []
         sibs = self.index.execute(
             "SELECT block_id, ordinal, text FROM blocks WHERE entity_id = ? AND artifact_id = ? "
-            "AND ordinal BETWEEN ? AND ? AND block_id != ? ORDER BY ordinal",
-            (row.id, artifact_id, blk["ordinal"] - context, blk["ordinal"] + context,
-             block_id)).fetchall()
+            f"AND ordinal BETWEEN ? AND ? AND block_id != ? {same_section} ORDER BY ordinal",
+            params).fetchall()
         return BlockRead(
             text=blk["text"], context=[BlockSibling(**dict(s)) for s in sibs],
             locator=Locator(entity_id=row.id, artifact_id=artifact_id, block_id=block_id,
@@ -406,3 +462,17 @@ class MemService:
         for p in (self.vault.root / spec.folder).glob("*.md"):
             taken.add(_DATE_PREFIX.sub("", p.stem, 1) if spec.dated else p.stem)
         return taken
+
+    # placed last: ``list`` would shadow bare ``list[...]`` annotations below it otherwise
+    def list(self, category: str | None = None, project: str | None = None,
+            all_projects: bool = False, tags: Sequence[str] = (), status: str | None = None,
+            since: str | None = None, limit: int = 50) -> list[EntityRow]:
+        """Recent-first entities, filtered like search (project/tag/status/since); bare call lists all."""
+        filters = SearchFilters(categories=[category] if category else [], tags=list(tags),
+                                project=project, all_projects=all_projects, status=status,
+                                since=since)
+        where, params = _filter_clause(self.index, filters, datetime.now(UTC))
+        sql = "SELECT * FROM entities" + (f" WHERE {where}" if where else "")
+        rows = self.index.execute(f"{sql} ORDER BY updated DESC LIMIT ?",
+                                  [*params, limit]).fetchall()
+        return [_from_row(r) for r in rows]
