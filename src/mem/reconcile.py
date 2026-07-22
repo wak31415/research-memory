@@ -44,9 +44,13 @@ def heal_pending(vault, index_conn, ops_conn) -> ReconcileReport:
         text = path.read_text(encoding="utf-8") if path and path.exists() else None
         rev = compute_revision(text) if text is not None else None
         if rev is not None and rev == op["after_revision"]:      # write landed
-            mark_op(ops_conn, op["id"], "applied")
-            _adopt(vault, index_conn, ops_conn, rel, path, text)
-            report.completed.append(op["id"])
+            mark_op(ops_conn, op["id"], "applied")  # durable write landed; index heals via sync
+            try:
+                _adopt(vault, index_conn, ops_conn, rel, path, text)
+                report.completed.append(op["id"])
+            except Exception as exc:  # contained: a bad index leg must not brick startup
+                index_conn.rollback()
+                report.errors.append(f"{rel}: {exc}")
         elif rev == op["before_revision"] or (rev is None and op["op"] == "entity.create"):
             mark_op(ops_conn, op["id"], "failed")                # write never landed
             report.failed.append(op["id"])

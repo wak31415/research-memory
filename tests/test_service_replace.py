@@ -111,3 +111,12 @@ def test_provenance_preserved_across_actor_change(svc):
     assert _entity(svc, r.path).provenance.writer == "user"  # never reset
     actor = svc.ops.execute("SELECT actor FROM oplog WHERE op='entity.replace'").fetchone()[0]
     assert actor == "agent:claude"  # op recorded under the acting actor
+
+
+def test_links_rejected_on_replace_and_append(svc):  # I1: links are create-only
+    c = svc.save(category="paper", title="P", body="b\n")
+    t = svc.save(category="paper", title="T")
+    with pytest.raises(MemError, match="links are only accepted on create"):
+        svc.save(id=c.id, if_revision=c.revision, body="b2\n", links=[(t.id, "cites")])
+    with pytest.raises(MemError, match="links are only accepted on create"):
+        svc.save(id=c.id, append=True, body="x\n", links=[(t.id, "cites")])
