@@ -1,0 +1,71 @@
+"""edit/link/forget/category CLI commands: edit/link/forget go end-to-end via ASGI;
+category add is local-only (writes straight to <vault>/.mem/config.toml)."""
+import json
+
+import pytest
+from typer.testing import CliRunner
+
+from mem.categories import CategoryRegistry
+from mem.cli.main import app
+from mem.config import load_config
+from mem.service import MemService
+from mem.vault import Vault
+
+runner = CliRunner()
+
+@pytest.fixture
+def service(tmp_path, cli_transport, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # clean cwd: no context file unless a test writes one
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    yield svc
+    svc.close()
+
+def _js(*args):  # create via --json save, return the parsed SaveResult
+    return json.loads(runner.invoke(app, ["--json", "save", "--category", "paper",
+                                          "--title", "T", *args]).output)
+
+def test_edit_happy_then_zero_match_exits_1_with_canonical_string(service):
+    d = _js("-m", "alpha beta")
+    r1 = runner.invoke(app, ["edit", d["id"], "--replace", "alpha", "gamma",
+                             "--if-revision", d["revision"]])
+    assert r1.exit_code == 0 and "gamma" in service.read(d["id"]).body
+    r2 = runner.invoke(app, ["edit", d["id"], "--replace", "missing", "x",
+                             "--if-revision", service.read(d["id"]).revision])
+    assert r2.exit_code == 1 and "old_str `missing` did not appear verbatim in" in r2.output
+
+def test_link_typed_then_remove(service):
+    a, b = _js("--title", "A"), _js("--title", "B")
+    r1 = json.loads(runner.invoke(app, ["--json", "link", a["id"], b["id"], "--type", "cites",
+                                        "--if-revision", a["revision"]]).output)
+    assert [(e.target, e.type) for e in service.relations(a["id"])] == [(b["id"], "cites")]
+    r2 = runner.invoke(app, ["link", a["id"], b["id"], "--type", "cites", "--remove",
+                             "--if-revision", r1["revision"]])
+    assert r2.exit_code == 0 and service.relations(a["id"]) == []
+
+def test_forget_then_read_errors(service):
+    d = _js("-m", "x")
+    r = runner.invoke(app, ["forget", d["id"], "--if-revision", d["revision"]])
+    assert r.exit_code == 0 and "deleted=True" in r.output
+    assert runner.invoke(app, ["read", d["id"]]).exit_code == 1
+
+def test_category_list_shows_presets(service):
+    out = runner.invoke(app, ["category", "list"]).output
+    assert "problem" in out and "paper" in out and "external=True" in out
+
+def test_category_add_json_traits_duplicate_unsafe_and_missing_vault(tmp_path):
+    v = str(Vault.init(tmp_path / "vault").root)
+    d = json.loads(runner.invoke(app, ["--json", "category", "add", "decision", "--status",
+                                       "proposed,accepted", "--dated", "--external",
+                                       "--folder", "notez", "--vault", v]).output)
+    assert d == {"name": "decision", "added": True, "hint": "restart the server to pick it up"}
+    spec = CategoryRegistry.from_config(load_config(tmp_path / "vault")).get("decision")  # tomllib re-parse
+    assert (spec.dated, spec.external, spec.folder, spec.status) == (
+        True, True, "notez", ["proposed", "accepted"])
+    dup = runner.invoke(app, ["category", "add", "decision", "--vault", v])
+    assert dup.exit_code == 1 and "already declared" in dup.output
+    before = (cfg := tmp_path / "vault" / ".mem" / "config.toml").read_text()
+    bad = runner.invoke(app, ["category", "add", "x", "--folder", 'x"\ninjected = "pwn', "--vault", v])
+    assert bad.exit_code == 1 and cfg.read_text() == before  # rejected before any write landed
+    nov = runner.invoke(app, ["category", "add", "x", "--vault", str(tmp_path / "novault")])
+    assert nov.exit_code == 1 and "mem init" in nov.output
