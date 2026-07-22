@@ -318,8 +318,8 @@ asyncio job worker.
 
 ### Events
 
-Events are facts: `entity.saved`, `entity.deleted`, `zotero.item.imported`,
-`paper.ingested`. Plugins register handlers; the service calls them
+Events are facts: `entity.saved`, `entity.deleted`, `paper.ingested`,
+`zotero.item.added`. Plugins register handlers; the service calls them
 directly when an event is emitted and logs success or failure to the
 `events` table. Handlers should be idempotent (re-emission after a crash
 is possible). Per-handler delivery tracking, dead-lettering, and
@@ -371,7 +371,7 @@ derived caches.
 mem plugin install <github-url | pypi-name>
   → uv pip install (git+https://… or PyPI) into the server environment
   → pin recorded in .mem/plugins.toml
-  → service reload
+  → service restart (no hot-reload machinery)
 mem plugin list | update | remove
 ```
 
@@ -389,35 +389,47 @@ docs; sandboxing/out-of-process plugins are an explicit v2 direction.
 
 ## 12. v1 plugins (separate repos — they are the proof of the contract)
 
-### mem-zotero
-
-- Decorates core `paper` with `zotero:` namespaced fields.
-- Connects via the Zotero web API (api.zotero.org + API key) so it works
-  when the service runs on a headless remote box; the local Zotero HTTP
-  API is a possible later addition.
-- `mem zotero import [--collection C] [--tag T]`: pulls items + annotations
-  into paper entities; dedupes via external identity (zotero key / DOI).
-  PDFs stay in Zotero storage; mem stores the reference.
-- Optional write-back: short summary + backlink into Zotero notes.
-- Emits `zotero.item.imported`.
-
 ### mem-paper
 
-- `mem paper ingest <pdf|arxiv|doi>`: enqueues a job:
-  fetch PDF → **marker** (github.com/datalab-to/marker — wrapped, not
-  reimplemented) → markdown + figures → saved/updated paper entity →
-  indexed.
+- `mem paper ingest <pdf-path | arxiv-id/url | doi>` is **the single entry
+  point for getting a paper into the system** — Zotero filing and
+  summarization happen via the event chain below, not separate commands.
+- The job: fetch PDF → **marker** (github.com/datalab-to/marker — wrapped,
+  not reimplemented) → full text + figures → create/update the paper
+  entity → chunk + index → emit `paper.ingested`.
 - Full converted text is a derived document in a visible, configurable
   folder (default `_fulltext/<slug>.md` — underscore keeps it out of
   entity scanning but linkable/openable in Obsidian). The paper entity
   stays human-scale (metadata, summary, your notes) and **links to the
   full-text file**; the full text is chunked and indexed under the paper
   entity, so search hits inside the paper surface the paper.
-- Optional LLM summary (Claude API) saved as a derived section stamped with
-  model id, plugin version, and input hash.
-- Ships the example handler chaining off `zotero.item.imported` → enqueue
-  `paper.ingest` — the composition story with zero orchestration code.
+- **Summaries are written by a subagent, not by plugin code.** On
+  `paper.ingested`, the plugin runs a configurable agent command (e.g.
+  headless Claude Code with the mem skill), handing it the paper id. The
+  subagent reads the indexed full text through mem and writes the
+  summary, links, and any claims back through `mem save`/`mem edit`, with
+  provenance `agent:<name>`. Empty config disables it. No LLM API calls
+  inside the plugin.
 - marker (torch etc.) arrives as this plugin's dependency; core stays light.
+
+### mem-zotero
+
+- Primary purpose: **adding papers to the Zotero library** (mem → Zotero).
+  A handler on `paper.ingested` creates-or-finds the item (dedupe by
+  DOI/arXiv id), attaches the PDF, and files it into a collection —
+  default from config, overridable per ingest (`mem paper ingest
+  --collection X`, forwarded through the job payload); missing collections
+  are created. The Zotero item key is written back into the paper entity's
+  `zotero:` namespaced fields. Emits `zotero.item.added`.
+- Connects via the Zotero web API (api.zotero.org + API key) so it works
+  when the service runs on a headless remote box; the local Zotero HTTP
+  API is a possible later addition.
+- Importing an existing Zotero library into mem (Zotero → mem, items +
+  annotations) is deferred (issue).
+
+The chain `mem paper ingest` → `paper.ingested` → {Zotero filing, summary
+subagent} is the composition story: three independent pieces, zero
+orchestration code.
 
 ### Explicitly not a plugin: W&B
 
@@ -446,6 +458,14 @@ status = ["open", "resolved"]
 
 [relations]
 suggested = ["addresses", "tests", "resolves", "based-on", "references", "relates-to"]
+
+[plugin.zotero]
+library_id = "1234567"
+api_key_env = "ZOTERO_API_KEY"
+default_collection = "mem"
+
+[plugin.paper]
+summary_agent = "claude -p"    # command handed the paper id; empty disables
 ```
 
 Secrets (API keys) via environment or a separate untracked secrets file.
@@ -481,6 +501,8 @@ Deferred (deliberately):
 - Versioned migrations for operational tables (feature issue).
 - `mem-plugin-template` repo, extracted from the two plugins (feature
   issue).
+- Zotero → mem library import (items + annotations) — v1 only writes
+  mem → Zotero (feature issue).
 - `pinned` trait and per-plugin KV state — added with the features that
   need them (feature issue).
 - Bi-temporal supersession (op log — plus git, if the user versions the
