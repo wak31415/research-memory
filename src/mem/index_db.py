@@ -25,8 +25,18 @@ CREATE TABLE IF NOT EXISTS entities (
 );
 CREATE INDEX IF NOT EXISTS idx_entities_category ON entities(category);
 CREATE INDEX IF NOT EXISTS idx_entities_project ON entities(project);
+CREATE TABLE IF NOT EXISTS relations (
+  source TEXT NOT NULL,            -- entity id
+  target TEXT,                     -- resolved entity id, NULL if unresolved
+  target_ref TEXT NOT NULL,        -- as written (id or slug)
+  type TEXT NOT NULL,
+  origin TEXT NOT NULL CHECK(origin IN ('frontmatter','body')),
+  UNIQUE(source, target_ref, type, origin)
+);
+CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source);
+CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target);
 """
-_TABLES = ("entities", "meta")
+_TABLES = ("entities", "meta", "relations")
 _COLS = ("id", "category", "slug", "path", "title", "project", "status", "tags",
          "created", "updated", "frontmatter", "revision", "mtime")
 
