@@ -20,7 +20,7 @@ class CategorySpec(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _default_folder(cls, data: Any) -> Any:
-        if isinstance(data, dict) and not data.get("folder"):
+        if isinstance(data, dict) and not data.get("folder") and data.get("name"):
             data = {**data, "folder": f"{data['name']}s"}
         return data
 

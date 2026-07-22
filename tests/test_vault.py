@@ -57,6 +57,23 @@ def test_entity_paths_discovers_and_prunes(tmp_path):
     assert rels == {"problems/a.md", "notes/b.md", "top.md"}
 
 
+def test_entity_paths_skips_dot_files(tmp_path):
+    vault = Vault(tmp_path)
+    for rel in ("problems/real.md", ".hidden.md", "problems/.tmp-attention.md"):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x")
+    rels = {p.relative_to(tmp_path).as_posix() for p in vault.entity_paths()}
+    assert rels == {"problems/real.md"}
+
+
+def test_init_writes_lf_bytes(tmp_path):
+    Vault.init(tmp_path)
+    mem = tmp_path / ".mem"
+    assert (mem / ".gitignore").read_bytes() == b"index.db*\nops.db*\n"
+    assert b"\r" not in (mem / "config.toml").read_bytes()
+
+
 def test_path_for_plain(tmp_path):
     vault = Vault(tmp_path)
     spec = CategorySpec(name="paper", external=True)

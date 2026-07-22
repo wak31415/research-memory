@@ -58,7 +58,11 @@ def parse_document(text: str) -> Document:
             break
         i = nl + 1
     if raw_end is None:
-        raise FrontmatterError("unterminated frontmatter: no closing '---' fence")
+        tail = text[i:]  # a closing fence as the final line has no trailing '\n'
+        if (tail[:-1] if tail.endswith("\r") else tail) == "---":
+            raw_end, body = i, ""
+        else:
+            raise FrontmatterError("unterminated frontmatter: no closing '---' fence")
 
     raw = text[start:raw_end]
     try:
