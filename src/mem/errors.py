@@ -21,6 +21,35 @@ class RevisionMismatchError(MemError):
         )
 
 
+class EditMatchError(MemError):
+    """A str_replace patch matched zero or multiple times; nothing was applied.
+    Messages use Anthropic's canonical wording verbatim (research doc §1b)."""
+
+    def __init__(self, message: str, *, old_string: str,
+                 line_numbers: list[int] | None = None):
+        self.old_string = old_string
+        self.line_numbers = line_numbers
+        super().__init__(message)
+
+    @classmethod
+    def not_found(cls, old_string: str, path: str) -> "EditMatchError":
+        return cls(
+            f"No replacement was performed, old_str `{old_string}` "
+            f"did not appear verbatim in {path}.",
+            old_string=old_string,
+        )
+
+    @classmethod
+    def multiple(cls, old_string: str, line_numbers: list[int]) -> "EditMatchError":
+        lines = ", ".join(str(n) for n in line_numbers)
+        return cls(
+            f"No replacement was performed. Multiple occurrences of old_str "
+            f"`{old_string}` in lines: {lines}. Please ensure it is unique",
+            old_string=old_string,
+            line_numbers=line_numbers,
+        )
+
+
 class UnknownCategoryError(MemError):
     """A category name is not declared in the registry."""
 
