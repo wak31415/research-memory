@@ -33,6 +33,9 @@ def _handler(status_code: int):
 
 
 def create_app(service: MemService) -> FastAPI:
+    # Concurrency invariant: keep every route `async def` -- unlocked DB reads are safe
+    # only on the single event-loop thread (see db.connect); a sync/threadpool route
+    # must add a read lock or per-thread connections first.
     app = FastAPI()
     app.state.service = service
     for error_cls, status_code in _ERROR_STATUS.items():

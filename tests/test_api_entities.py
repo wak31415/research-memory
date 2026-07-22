@@ -62,6 +62,22 @@ def test_replace_keeps_omitted_metadata_and_explicit_null_clears(client):
                 headers={"If-Match": f'"{r1.json()["revision"]}"'})
     assert client.get(f"/entities/{data['id']}").json()["project"] is None  # null -> cleared
 
+def test_replace_metadata_only_keeps_body_and_explicit_empty_clears(client):
+    data = _create(client, body="keep\n", project="thesis").json()
+    r1 = client.post("/entities", json={"id": data["id"], "project": "renamed"},
+                     headers={"If-Match": f'"{data["revision"]}"'})  # no body sent
+    assert r1.status_code == 200
+    kept = client.get(f"/entities/{data['id']}").json()
+    assert kept["body"] == "keep\n" and kept["project"] == "renamed"  # omitted body kept
+    client.post("/entities", json={"id": data["id"], "body": ""},
+                headers={"If-Match": f'"{r1.json()["revision"]}"'})
+    assert client.get(f"/entities/{data['id']}").json()["body"] == ""  # explicit "" clears
+
+def test_append_without_body_is_400(client):
+    data = _create(client, body="line1\n").json()
+    r = client.post("/entities", json={"id": data["id"], "append": True})  # append needs a body
+    assert r.status_code == 400
+
 def test_patch_happy_returns_200_with_new_revision_etag(client):
     data = _create(client, body="alpha beta\n").json()
     r = client.patch(f"/entities/{data['id']}", json={"old_string": "alpha", "new_string": "gamma"},
