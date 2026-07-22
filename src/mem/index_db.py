@@ -105,7 +105,12 @@ def get_entity(conn: sqlite3.Connection, id_or_slug: str) -> EntityRow | None:
 
 
 def delete_entity(conn: sqlite3.Connection, entity_id: str) -> None:
+    """Drop the entity and, in the same transaction, its relation footprint: rows
+    it authored, and incoming rows demoted to unresolved (target=NULL) so a later
+    recreate + resolve_pending re-links them."""
     conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
+    conn.execute("DELETE FROM relations WHERE source = ?", (entity_id,))
+    conn.execute("UPDATE relations SET target = NULL WHERE target = ?", (entity_id,))
     conn.commit()
 
 
