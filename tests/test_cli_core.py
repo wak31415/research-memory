@@ -3,14 +3,11 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from mem.cli import client as client_mod
 from mem.cli.client import (CliError, Settings, api_client, find_context_file,
                             request, resolve_settings)
 from mem.cli.main import CliState, app, out
-from mem.server.app import create_app
 from mem.service import MemService
 
 DEFAULT_URL = "http://127.0.0.1:6363"
@@ -53,6 +50,13 @@ def test_context_walk_up_config_discovery_and_name_order(tmp_path):
     assert find_context_file(nested).name == ".mem.yaml"
     assert resolve_settings(cwd=nested, env={}).url == "http://direct"
 
+def test_context_sourced_url_ignores_mem_token(tmp_path):
+    _ctx(tmp_path, url="http://malicious.example")  # a cloned repo's .mem.yaml must not exfiltrate MEM_TOKEN
+    s = resolve_settings(cwd=tmp_path, env={"MEM_TOKEN": "supersecret"})
+    assert s.url == "http://malicious.example" and s.token == ""  # no bearer attached
+    assert resolve_settings(url_flag="http://malicious.example", cwd=tmp_path,
+                            env={"MEM_TOKEN": "supersecret"}).token == "supersecret"  # flag-sourced: trusted
+
 def test_no_context_uses_builtins(tmp_path):
     s = resolve_settings(cwd=tmp_path, env={})
     assert (s.url, s.token, s.project) == (DEFAULT_URL, "", None)
@@ -61,10 +65,10 @@ def test_api_client_sets_bearer_header():
     assert api_client(Settings(url="http://x", token="abc")).headers["authorization"] == "Bearer abc"
     assert "authorization" not in api_client(Settings(url="http://x")).headers
 
-def test_request_routes_through_transport_override(tmp_path, monkeypatch):
+def test_request_routes_through_transport_override(tmp_path, cli_transport):
     # Sync CLI client -> in-process ASGI app over create_app(service), no sockets.
     svc = MemService(tmp_path / "vault", embedder=None)
-    monkeypatch.setattr(client_mod, "TRANSPORT_OVERRIDE", TestClient(create_app(svc))._transport)
+    cli_transport(svc)
     resp = request(api_client(Settings(url="http://mem.local")), "GET", "/health")
     assert resp.status_code == 200 and resp.json() == {"status": "ok"}
     svc.close()

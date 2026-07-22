@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import typer
 
+from mem.cli import admin
 from mem.cli.client import Settings, resolve_settings
 
 app = typer.Typer(help="mem: portable semantic memory CLI.", no_args_is_help=True,
@@ -28,3 +29,6 @@ def main(
 def out(ctx: typer.Context, data, human: Callable[[dict | list], str]) -> None:
     """Render data as JSON when --json was given, else via ``human``."""
     typer.echo(_json.dumps(data) if ctx.obj.json else human(data))
+
+for _name in ("init", "serve", "status", "sync", "reindex"):
+    app.command(_name)(getattr(admin, _name))
