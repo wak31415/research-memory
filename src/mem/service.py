@@ -20,9 +20,10 @@ from mem.frontmatter import parse_document, render_document
 from mem.ids import new_id
 from mem.index_db import all_entities, get_entity, open_index
 from mem.ops_db import mark_op, open_ops, record_op, set_head
+from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
 from mem.slugs import unique_slug
-from mem.sync import index_entity
+from mem.sync import SyncReport, index_entity, sync_vault
 from mem.vault import Vault
 
 logger = logging.getLogger(__name__)
@@ -57,10 +58,17 @@ class MemService:
                 logger.warning("embedder unavailable; search will be keyword-only: %s", exc)
                 embedder = None
         self.embedder = embedder
+        heal_pending(self.vault, self.index, self.ops)  # finish any crash-interrupted write
 
     def close(self) -> None:
         self.index.close()
         self.ops.close()
+
+    def sync(self, rebuild: bool = False) -> tuple[SyncReport, list[str]]:
+        """Rescan the vault, then record human edits as external-change ops."""
+        with self._lock:
+            report = sync_vault(self.vault, self.index, rebuild=rebuild, embedder=self.embedder)
+            return report, absorb_external(self.vault, self.index, self.ops, report)
 
     def save(self, *, category: str | None = None, title: str | None = _UNSET,
              body: str = "", project: str | None = _UNSET, tags: Sequence[str] = _UNSET,

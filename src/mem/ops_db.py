@@ -65,11 +65,12 @@ def open_ops(path: Path | str) -> sqlite3.Connection:
     return conn
 
 def record_op(conn, actor, op, entity_id=None, before_revision=None,
-              after_revision=None, detail=None) -> int:
+              after_revision=None, detail=None, state="pending") -> int:
     cur = conn.execute(
         "INSERT INTO oplog (ts, actor, op, entity_id, before_revision, after_revision, "
-        "detail, state) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')",
-        (_now(), actor, op, entity_id, before_revision, after_revision, json.dumps(detail or {})))
+        "detail, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (_now(), actor, op, entity_id, before_revision, after_revision,
+         json.dumps(detail or {}), state))
     conn.commit()
     return cur.lastrowid
 
