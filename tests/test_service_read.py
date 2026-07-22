@@ -55,6 +55,16 @@ def test_read_with_links_returns_edges(svc):
     assert [(e.target, e.type) for e in result.links] == [(b.id, "cites")]
 
 
+def test_relations_passthrough_resolves_id_then_slug_and_traverses(svc):
+    a = svc.save(category="paper", title="Source")
+    b = svc.save(category="paper", title="Target")
+    svc.link(a.id, b.id, reltype="cites", if_revision=a.revision)
+    assert svc.relations(a.slug) == traverse(svc.index, a.id, "both", None, 1)
+    assert [(e.target, e.type) for e in svc.relations(a.id, rel="cites")] == [(b.id, "cites")]
+    with pytest.raises(NotFoundError):
+        svc.relations("01NONEXISTENT")
+
+
 def test_list_filters_order_and_limit(listed):
     assert {r.id for r in listed.list(category="bug")} == {"01L2", "01L3"}
     assert {r.id for r in listed.list(project="proj")} == {"01L1", "01L2"}  # +NULL, -other
