@@ -22,7 +22,14 @@ def _serialize(vec: list[float]) -> bytes:
     return struct.pack(f"{len(vec)}f", *vec)
 
 def _load(conn: sqlite3.Connection) -> None:
-    """Register the vec0 module on ``conn`` (idempotent); every op on the virtual table needs it."""
+    """Register the vec0 module on ``conn`` once; every op on the virtual table needs it. Probe
+    first: re-loading an already-registered extension mid-transaction fails ('error during
+    initialization'), and callers now share one open transaction, so load strictly once."""
+    try:
+        conn.execute("SELECT vec_version()")
+        return  # already registered on this connection
+    except sqlite3.OperationalError:
+        pass  # no such function yet -- fall through and load it (reached only when unregistered)
     try:
         conn.enable_load_extension(True)
         sqlite_vec.load(conn)
@@ -42,7 +49,6 @@ def ensure_vec_table(conn: sqlite3.Connection, dims: int) -> None:
                  f"block_rowid INTEGER PRIMARY KEY, embedding FLOAT[{dims}], +model TEXT)")
     if cur is None:
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('vec_dims', ?)", (str(dims),))
-    conn.commit()
 
 def upsert_vectors(conn: sqlite3.Connection, embedder: Embedder, rows: list[tuple[int, str]]) -> None:
     """Embed ``rows`` of (block_rowid, embed-text) in batches of 32, stamped with the model id."""
@@ -53,7 +59,6 @@ def upsert_vectors(conn: sqlite3.Connection, embedder: Embedder, rows: list[tupl
             conn.execute("DELETE FROM vectors WHERE block_rowid = ?", (rowid,))
             conn.execute("INSERT INTO vectors (block_rowid, embedding, model) VALUES (?, ?, ?)",
                          (rowid, _serialize(vec), embedder.model_id))
-    conn.commit()
 
 def delete_vectors(conn: sqlite3.Connection, block_rowids: list[int]) -> None:
     """No-op when no embedder was ever configured (the table is absent)."""
@@ -61,7 +66,6 @@ def delete_vectors(conn: sqlite3.Connection, block_rowids: list[int]) -> None:
         return
     _load(conn)
     conn.executemany("DELETE FROM vectors WHERE block_rowid = ?", [(r,) for r in block_rowids])
-    conn.commit()
 
 def search_vector(conn: sqlite3.Connection, embedder: Embedder, query: str,
                   limit: int = 50) -> list[VectorHit]:

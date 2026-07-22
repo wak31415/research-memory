@@ -105,7 +105,6 @@ def upsert_entity(conn: sqlite3.Connection, row: EntityRow) -> None:
         f"ON CONFLICT(id) DO UPDATE SET {updates}",
         values,
     )
-    conn.commit()
 
 
 def _from_row(r: sqlite3.Row) -> EntityRow:
@@ -133,7 +132,6 @@ def delete_entity(conn: sqlite3.Connection, entity_id: str) -> None:
     for rowid in rowids:
         conn.execute("DELETE FROM blocks_fts WHERE rowid = ?", (rowid,))       # before blocks too
     conn.execute("DELETE FROM blocks WHERE entity_id = ?", (entity_id,))
-    conn.commit()
 
 
 def all_entities(conn: sqlite3.Connection) -> list[EntityRow]:

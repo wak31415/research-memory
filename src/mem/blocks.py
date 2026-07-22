@@ -119,4 +119,3 @@ def replace_body_blocks(conn: sqlite3.Connection, row: EntityRow, body: str) -> 
              b.section_path, b.page),
         )
     fts_replace(conn, row.id, "body")
-    conn.commit()

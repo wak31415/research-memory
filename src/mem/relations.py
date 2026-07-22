@@ -34,7 +34,6 @@ def replace_relations(conn: sqlite3.Connection, source_id: str, entity: Entity, 
             "VALUES (?, ?, ?, ?, ?)",
             (source_id, _resolve(conn, target_ref), target_ref, type_, origin),
         )
-    conn.commit()
 
 
 def resolve_pending(conn: sqlite3.Connection) -> int:
