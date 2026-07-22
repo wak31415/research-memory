@@ -44,8 +44,11 @@ CREATE TABLE IF NOT EXISTS blocks (
   section_path TEXT, page INTEGER,
   UNIQUE(entity_id, artifact_id, block_id)
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
+  text, context, content='blocks', content_rowid='rowid'
+);
 """
-_TABLES = ("entities", "meta", "relations", "blocks")
+_TABLES = ("entities", "meta", "relations", "blocks_fts", "blocks")
 _COLS = ("id", "category", "slug", "path", "title", "project", "status", "tags",
          "created", "updated", "frontmatter", "revision", "mtime")
 
@@ -120,7 +123,9 @@ def delete_entity(conn: sqlite3.Connection, entity_id: str) -> None:
     conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
     conn.execute("DELETE FROM relations WHERE source = ?", (entity_id,))
     conn.execute("UPDATE relations SET target = NULL WHERE target = ?", (entity_id,))
-    conn.execute("DELETE FROM blocks WHERE entity_id = ?", (entity_id,))
+    for r in conn.execute("SELECT rowid FROM blocks WHERE entity_id = ?", (entity_id,)).fetchall():
+        conn.execute("DELETE FROM blocks_fts WHERE rowid = ?", (r["rowid"],))  # before blocks
+    conn.execute("DELETE FROM blocks WHERE entity_id = ?", (entity_id,))       # so rowids resolve
     conn.commit()
 
 

@@ -16,6 +16,7 @@ import sqlite3
 
 from pydantic import BaseModel
 
+from mem.fts import fts_replace
 from mem.index_db import EntityRow
 from mem.slugs import slugify
 
@@ -83,6 +84,12 @@ def split_body(body: str) -> list[Block]:
         for ordinal, text in enumerate(_pack(units, "\n\n")):
             blocks.append(Block(block_id=f"{section_slug}-{ordinal}", ordinal=ordinal,
                                 text=text, section_path=path))
+    seen_ids: dict[str, int] = {}  # final pass: a literal heading can still collide with
+    for b in blocks:               # the occurrence-index scheme (e.g. "Results 0"); suffix it
+        n = seen_ids.get(b.block_id, 0)
+        seen_ids[b.block_id] = n + 1
+        if n:
+            b.block_id = f"{b.block_id}-dup{n}"
     return blocks
 
 
@@ -92,7 +99,15 @@ def context_header(title: str, category: str, artifact_role: str, section_path: 
 
 
 def replace_body_blocks(conn: sqlite3.Connection, row: EntityRow, body: str) -> None:
-    """Rebuild ``row``'s ``body`` blocks (seam after relations); both revisions = row.revision."""
+    """Rebuild ``row``'s ``body`` blocks (seam after relations); both revisions = row.revision.
+    FTS stays in step in the same transaction: old rows' index entries are cleared while
+    their content is still readable (before the rows disappear and rowids may be reused),
+    then the freshly inserted blocks are (re)indexed via ``fts_replace``."""
+    old = conn.execute(
+        "SELECT rowid FROM blocks WHERE entity_id = ? AND artifact_id = 'body'", (row.id,)
+    ).fetchall()
+    for r in old:
+        conn.execute("DELETE FROM blocks_fts WHERE rowid = ?", (r["rowid"],))
     conn.execute("DELETE FROM blocks WHERE entity_id = ? AND artifact_id = 'body'", (row.id,))
     for b in split_body(body):
         conn.execute(
@@ -103,4 +118,5 @@ def replace_body_blocks(conn: sqlite3.Connection, row: EntityRow, body: str) -> 
              context_header(row.title, row.category, "body", b.section_path),
              b.section_path, b.page),
         )
+    fts_replace(conn, row.id, "body")
     conn.commit()
