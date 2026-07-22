@@ -1,0 +1,30 @@
+"""Typer root app + ``mem`` console script (Typer instances are callable). A
+callback resolves --url/--token/--json into a CliState on the ctx for subcommands."""
+import json as _json
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import typer
+
+from mem.cli.client import Settings, resolve_settings
+
+app = typer.Typer(help="mem: portable semantic memory CLI.", no_args_is_help=True,
+                  add_completion=False)
+
+@dataclass
+class CliState:
+    settings: Settings
+    json: bool
+
+@app.callback()
+def main(
+    ctx: typer.Context,
+    url: str | None = typer.Option(None, "--url", help="mem server URL."),
+    token: str | None = typer.Option(None, "--token", help="Bearer token."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON instead of text."),
+) -> None:
+    ctx.obj = CliState(settings=resolve_settings(url_flag=url, token_flag=token), json=json_output)
+
+def out(ctx: typer.Context, data, human: Callable[[dict | list], str]) -> None:
+    """Render data as JSON when --json was given, else via ``human``."""
+    typer.echo(_json.dumps(data) if ctx.obj.json else human(data))
