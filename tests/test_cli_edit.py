@@ -49,6 +49,23 @@ def test_forget_then_read_errors(service):
     assert r.exit_code == 0 and "deleted=True" in r.output
     assert runner.invoke(app, ["read", d["id"]]).exit_code == 1
 
+def test_forget_idempotency_key_replays_instead_of_not_found(service):
+    d = _js("-m", "x")
+    r1 = runner.invoke(app, ["--json", "forget", d["id"], "--if-revision", d["revision"],
+                             "--idempotency-key", "fk"])
+    r2 = runner.invoke(app, ["--json", "forget", d["id"], "--if-revision", d["revision"],
+                             "--idempotency-key", "fk"])
+    assert r1.exit_code == 0 and r2.exit_code == 0 and r1.output == r2.output
+
+def test_link_idempotency_key_replays_without_duplicate_op(service):
+    a, b = _js("--title", "A"), _js("--title", "B")
+    for _ in range(2):
+        r = runner.invoke(app, ["link", a["id"], b["id"], "--type", "cites",
+                                "--if-revision", a["revision"], "--idempotency-key", "lk"])
+        assert r.exit_code == 0
+    n = service.ops.execute("SELECT COUNT(*) FROM oplog WHERE op='entity.link'").fetchone()[0]
+    assert n == 1
+
 def test_category_list_shows_presets(service):
     out = runner.invoke(app, ["category", "list"]).output
     assert "problem" in out and "paper" in out and "external=True" in out
@@ -67,5 +84,8 @@ def test_category_add_json_traits_duplicate_unsafe_and_missing_vault(tmp_path):
     before = (cfg := tmp_path / "vault" / ".mem" / "config.toml").read_text()
     bad = runner.invoke(app, ["category", "add", "x", "--folder", 'x"\ninjected = "pwn', "--vault", v])
     assert bad.exit_code == 1 and cfg.read_text() == before  # rejected before any write landed
+    empty = runner.invoke(app, ["category", "add", "", "--vault", v])
+    assert empty.exit_code == 1 and cfg.read_text() == before  # empty name rejected, no [categories.]
+    load_config(tmp_path / "vault")  # config.toml still parses -- vault not bricked
     nov = runner.invoke(app, ["category", "add", "x", "--vault", str(tmp_path / "novault")])
     assert nov.exit_code == 1 and "mem init" in nov.output
