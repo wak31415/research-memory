@@ -2,16 +2,22 @@
 is driven synchronously (no sleeps); the worker test uses asyncio.run since
 pytest-asyncio is intentionally absent."""
 import asyncio
+import json
 import logging
 import threading
 from datetime import UTC, datetime
 
 import pytest
+from typer.testing import CliRunner
 
+from mem.cli.main import app
 from mem.entity import format_ts
 from mem.errors import IdempotencyConflictError
 from mem.jobs import MAX_ATTEMPTS, JobQueue
 from mem.ops_db import open_ops
+from mem.service import MemService
+
+runner = CliRunner()
 
 
 @pytest.fixture
@@ -67,6 +73,20 @@ def test_idempotent_enqueue_replays_same_id_and_conflicts_on_change(q):
     assert a == b and q.ops.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
     with pytest.raises(IdempotencyConflictError):  # same key, different request -> conflict
         q.enqueue("t", {"x": 2}, idempotency_key="k")
+
+
+def test_jobs_list_route_and_retry_via_cli(tmp_path, cli_transport):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    svc.jobs.register("t", lambda p: None)
+    jid = svc.jobs.enqueue("t", {"a": 1})
+    data = json.loads(runner.invoke(app, ["--json", "jobs", "list"]).output)
+    assert data[0]["id"] == jid and data[0]["type"] == "t" and data[0]["status"] == "queued"
+    svc.jobs.ops.execute("UPDATE jobs SET status='failed' WHERE id=?", (jid,))
+    svc.jobs.ops.commit()
+    assert runner.invoke(app, ["jobs", "retry", str(jid)]).exit_code == 0
+    assert svc.jobs.list()[0]["status"] == "queued"
+    svc.close()
 
 
 def test_worker_runs_a_job_then_stops_cleanly(q):

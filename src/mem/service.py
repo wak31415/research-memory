@@ -23,6 +23,7 @@ from mem.events import EventBus
 from mem.frontmatter import parse_document, render_document
 from mem.idempotency import run_idempotent
 from mem.ids import new_id
+from mem.jobs import JobQueue
 from mem.index_db import EntityRow, _from_row, all_entities, delete_entity, get_entity, open_index
 from mem.ops_db import delete_head, log_search, mark_op, open_ops, pending_ops, record_op, set_head
 from mem.reconcile import absorb_external, heal_pending
@@ -106,6 +107,7 @@ class MemService:
         self.index = open_index(self.vault.mem_dir() / "index.db")
         self.ops = open_ops(self.vault.mem_dir() / "ops.db")
         self.events = EventBus(self.ops)
+        self.jobs = JobQueue(self.ops)  # enqueue side uses the service conn; worker gets its own
         self._lock = threading.Lock()
         self.dated_categories = {s.name for s in self.vault.registry.all() if s.dated}
         if embedder == "auto":
