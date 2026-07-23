@@ -98,6 +98,10 @@ def test_save_idempotency_key_lands_as_header_and_replays(service):
     b = _js("-m", "once", "--idempotency-key", "k1")  # same key + request -> server replay
     assert a["id"] == b["id"] and len(list(service.vault.root.rglob("*.md"))) == 1
 
+def test_save_fields_flag_lands_namespaced_block(service):
+    d = _js("--fields", '{"zotero": {"key": "ABCD1234"}}')
+    assert service.read(d["id"]).frontmatter["zotero"] == {"key": "ABCD1234"}  # --fields JSON parsed
+
 ARTS = ("artifacts:\n  - id: fulltext\n    role: full-text\n    path: _ft/a.txt\n"
         "    media_type: text/plain\n    blocks: _ft/a.blocks.jsonl\n")
 SIDE = (b'{"id":"b0","text":"only","section_path":["S"],"page":1}\n'

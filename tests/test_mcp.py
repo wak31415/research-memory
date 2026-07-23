@@ -82,6 +82,12 @@ def test_link_then_forget_lifecycle(mcp):
     assert call(mcp, "forget", id_or_slug=b["id"], if_revision=b["revision"])["deleted"] is True
 
 
+def test_save_fields_lands_namespaced_block(mcp):
+    d = call(mcp, "save", category="paper", title="Z", fields={"zotero": {"key": "ABCD1234"}})
+    got = call(mcp, "read", id_or_slug=d["id"])
+    assert got["frontmatter"]["zotero"] == {"key": "ABCD1234"}  # fields param reached the doc
+
+
 def test_mcp_mount_serves_and_guards_auth(service):
     with TestClient(create_app(service)) as c:  # loopback: the mount serves
         assert c.post("/mcp/", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code != 404

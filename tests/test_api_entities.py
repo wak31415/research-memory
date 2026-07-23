@@ -127,3 +127,25 @@ def test_idempotency_key_conflict_is_409(client):
 def test_unknown_category_create_is_400_with_did_you_mean(client):
     r = client.post("/entities", json={"category": "problm", "title": "X"})
     assert r.status_code == 400 and "Did you mean 'problem'?" in r.json()["detail"]
+
+def test_create_with_fields_writes_namespaced_block(client, service):
+    r = client.post("/entities", json={"category": "paper", "title": "Z",
+                                       "fields": {"zotero": {"key": "ABCD1234"}}})
+    assert r.status_code == 201
+    text = (service.vault.root / r.json()["path"]).read_text()
+    assert "zotero:" in text and "ABCD1234" in text  # fields -> set_fields reached the file
+
+def test_zotero_consumer_replace_keeps_body_and_lands_and_deletes_table(client):
+    data = _create(client, body="keep\n").json()  # mem-zotero: create a paper, then attach a key
+    assert client.post("/entities", json={"id": data["id"],
+        "fields": {"zotero": {"key": "ABCD1234"}}}).status_code == 428  # existing needs If-Match
+    r1 = client.post("/entities", json={"id": data["id"],  # no body sent -> body kept
+                                        "fields": {"zotero": {"key": "ABCD1234"}}},
+                     headers={"If-Match": f'"{data["revision"]}"'})
+    assert r1.status_code == 200
+    got = client.get(f"/entities/{data['id']}").json()  # body preserved + namespaced block landed
+    assert got["body"] == "keep\n" and got["frontmatter"]["zotero"] == {"key": "ABCD1234"}
+    r2 = client.post("/entities", json={"id": data["id"], "fields": {"zotero": None}},
+                     headers={"If-Match": f'"{r1.json()["revision"]}"'})  # null deletes the table
+    assert r2.status_code == 200
+    assert "zotero" not in client.get(f"/entities/{data['id']}").json()["frontmatter"]
