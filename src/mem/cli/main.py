@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import typer
 
-from mem.cli import admin, edit_cmds, verbs
+from mem.cli import action, admin, edit_cmds, verbs
 from mem.cli.client import Settings, resolve_settings
 
 app = typer.Typer(help="mem: portable semantic memory CLI.", no_args_is_help=True,
@@ -51,3 +51,9 @@ jobs_app = typer.Typer(help="Job queue commands.")
 jobs_app.command("list")(admin.jobs_list)
 jobs_app.command("retry")(admin.jobs_retry)
 app.add_typer(jobs_app, name="jobs")
+
+action_app = typer.Typer(help="Plugin action commands.")
+action_app.command("list")(action.action_list)
+action_app.command("describe")(action.action_describe)
+action_app.command("invoke")(action.action_invoke)
+app.add_typer(action_app, name="action")

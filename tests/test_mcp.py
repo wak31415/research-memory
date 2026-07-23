@@ -38,8 +38,9 @@ def call(mcp, name, **args):
     return do(mcp, lambda c: c.call_tool(name, args)).data
 
 
-def test_list_tools_exposes_the_seven_verbs(mcp):
+def test_list_tools_exposes_verbs_and_action_tools(mcp):
     assert sorted(t.name for t in do(mcp, lambda c: c.list_tools())) == [
+        "action_describe", "action_invoke", "action_list",
         "edit", "forget", "link", "list", "read", "save", "search"]
 
 

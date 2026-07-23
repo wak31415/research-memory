@@ -80,5 +80,18 @@ def build_mcp(service: MemService) -> FastMCP:
     def forget(id_or_slug: str, if_revision: str, idempotency_key: str | None = None) -> dict:
         """Revision-guarded hard delete of an entity."""
         return service.forget(id_or_slug, if_revision=if_revision, idempotency_key=idempotency_key)
+    @tool(name="action_list")
+    def action_list() -> list[dict]:
+        """List registered plugin actions with their input/output JSON Schemas."""
+        return service.actions.all()
+    @tool(name="action_describe")
+    def action_describe(name: str) -> dict:
+        """Describe one action: mode, cli_path, and input/output JSON Schemas."""
+        return service.actions.describe(name)
+    @tool(name="action_invoke")
+    def action_invoke(name: str, input: dict | None = None,
+                      idempotency_key: str | None = None) -> dict:
+        """Invoke an action: inline output, or a {job_id} handle for job-mode actions."""
+        return service.actions.invoke(name, input or {}, idempotency_key=idempotency_key)
 
     return mcp
