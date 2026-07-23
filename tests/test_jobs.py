@@ -1,0 +1,85 @@
+"""JobQueue (spec §10): FIFO jobs table, retry-with-backoff, one worker. run_once
+is driven synchronously (no sleeps); the worker test uses asyncio.run since
+pytest-asyncio is intentionally absent."""
+import asyncio
+import logging
+import threading
+from datetime import UTC, datetime
+
+import pytest
+
+from mem.entity import format_ts
+from mem.errors import IdempotencyConflictError
+from mem.jobs import MAX_ATTEMPTS, JobQueue
+from mem.ops_db import open_ops
+
+
+@pytest.fixture
+def q():
+    return JobQueue(open_ops(":memory:"))
+
+
+def _st(q, jid):
+    return q.ops.execute("SELECT status, attempts, run_after FROM jobs WHERE id=?", (jid,)).fetchone()
+
+
+def test_enqueue_runs_handlers_in_fifo_order_marks_done_then_drains(q):
+    order = []
+    q.register("t", lambda p: order.append(p["n"]))
+    ids = [q.enqueue("t", {"n": n}) for n in (1, 2, 3)]
+    while q.run_once():
+        pass
+    assert order == [1, 2, 3]  # FIFO by enqueue id
+    assert all(_st(q, i)["status"] == "done" for i in ids)
+    assert q.run_once() is False  # drained
+
+
+def test_failure_backs_off_is_not_yet_due_then_fails_on_third_attempt(q):
+    q.register("boom", lambda p: (_ for _ in ()).throw(RuntimeError("nope")))
+    jid = q.enqueue("boom", {})
+    for attempt in (1, 2):
+        assert q.run_once() is True  # handler raises -> requeued with backoff
+        row = _st(q, jid)
+        assert row["status"] == "queued" and row["attempts"] == attempt
+        assert row["run_after"] > format_ts(datetime.now(UTC))  # backed off into the future
+        assert q.run_once() is False  # not yet due -> nothing runs
+        q.ops.execute("UPDATE jobs SET run_after=NULL WHERE id=?", (jid,))
+        q.ops.commit()
+    assert q.run_once() is True  # third attempt -> permanent failure
+    assert _st(q, jid)["status"] == "failed" and _st(q, jid)["attempts"] == MAX_ATTEMPTS
+    q.retry(jid)  # failed -> queued, attempts and backoff reset from the top
+    reset = _st(q, jid)
+    assert reset["status"] == "queued" and reset["attempts"] == 0 and reset["run_after"] is None
+
+
+def test_unknown_type_fails_immediately_with_message(q, caplog):
+    jid = q.enqueue("mystery", {})
+    with caplog.at_level(logging.WARNING):
+        assert q.run_once() is True
+    assert _st(q, jid)["status"] == "failed"
+    assert "no handler" in caplog.text and "mystery" in caplog.text
+
+
+def test_idempotent_enqueue_replays_same_id_and_conflicts_on_change(q):
+    q.register("t", lambda p: None)
+    a = q.enqueue("t", {"x": 1}, idempotency_key="k")
+    b = q.enqueue("t", {"x": 1}, idempotency_key="k")  # same key + request -> replay, no new row
+    assert a == b and q.ops.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
+    with pytest.raises(IdempotencyConflictError):  # same key, different request -> conflict
+        q.enqueue("t", {"x": 2}, idempotency_key="k")
+
+
+def test_worker_runs_a_job_then_stops_cleanly(q):
+    ran = threading.Event()
+    q.register("t", lambda p: ran.set())
+    q.enqueue("t", {})
+
+    async def _drive():
+        stop = asyncio.Event()
+        task = asyncio.create_task(q.worker(stop, poll=0.01))
+        await asyncio.to_thread(ran.wait, 2)  # block until the handler ran (or time out)
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)  # stop wakes the loop immediately -> clean exit
+
+    asyncio.run(_drive())
+    assert ran.is_set()
