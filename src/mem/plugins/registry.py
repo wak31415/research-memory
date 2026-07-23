@@ -97,6 +97,8 @@ class PluginContext:
         self.relations = SimpleNamespace(
             link=service.link,
             unlink=lambda *a, **k: service.link(*a, remove=True, **k))
+        self.artifacts = SimpleNamespace(attach=service.attach_artifact,
+                                         read=service.read_artifact)
         self.events = service.events
         self.jobs = service.jobs
         self.logger = logging.getLogger(f"mem.plugin.{name}")
