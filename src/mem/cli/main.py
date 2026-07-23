@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import typer
 
-from mem.cli import action, admin, edit_cmds, verbs
+from mem.cli import action, admin, edit_cmds, plugin_cmds, verbs
 from mem.cli.client import Settings, resolve_settings
 
 app = typer.Typer(help="mem: portable semantic memory CLI.", no_args_is_help=True,
@@ -57,3 +57,10 @@ action_app.command("list")(action.action_list)
 action_app.command("describe")(action.action_describe)
 action_app.command("invoke")(action.action_invoke)
 app.add_typer(action_app, name="action")
+
+plugin_app = typer.Typer(help="Plugin install/list/update/remove commands.")
+plugin_app.command("install")(plugin_cmds.plugin_install)
+plugin_app.command("list")(plugin_cmds.plugin_list)
+plugin_app.command("update")(plugin_cmds.plugin_update)
+plugin_app.command("remove")(plugin_cmds.plugin_remove)
+app.add_typer(plugin_app, name="plugin")
