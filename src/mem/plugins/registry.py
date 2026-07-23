@@ -1,0 +1,98 @@
+"""Plugin registry + runtime context (spec §11). A plugin package exposes a
+``mem.plugins`` entry point whose object has ``.register(registry)`` and may
+contribute categories, relation types, embedders, event handlers, job types, and
+actions (opaque until Task 48). Each loaded plugin gets a ``PluginContext``."""
+import logging
+import os
+from importlib.metadata import entry_points
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Callable
+
+from mem.categories import CategorySpec
+from mem.embed import register_embedder
+from mem.errors import MemError
+
+if TYPE_CHECKING:
+    from mem.service import MemService
+
+
+class PluginRegistry:
+    """Routes plugin contributions to the live vault/events/jobs/embedder targets."""
+
+    def __init__(self, categories, events, jobs):
+        self._categories = categories  # CategoryRegistry (vault.registry)
+        self._events = events          # EventBus
+        self._jobs = jobs              # JobQueue
+        self.relation_types: list[str] = []
+        self.actions: list[Any] = []
+
+    def add_category(self, spec: CategorySpec) -> None:
+        self._categories.add(spec)  # DuplicateCategoryError on a name clash
+
+    def add_relation_types(self, *names: str) -> None:
+        self.relation_types.extend(names)
+
+    def add_action(self, spec: Any) -> None:  # opaque ActionSpec until Task 48
+        self.actions.append(spec)
+
+    def add_embedder(self, prefix: str, factory: Callable[[str], Any]) -> None:
+        register_embedder(prefix, factory)  # -> global embedder provider registry
+
+    def add_job_type(self, job_type: str, handler: Callable[[dict], None]) -> None:
+        self._jobs.register(job_type, handler)  # -> JobQueue, before the worker drains
+
+    def on_event(self, name: str, handler: Callable[[dict], None],
+                 handler_name: str | None = None) -> None:
+        self._events.register(name, handler, handler_name)  # -> EventBus, in order
+
+
+def load_plugins(registry: PluginRegistry, group: str = "mem.plugins") -> list[str]:
+    """Run each entry point's ``.register(registry)``; a failure aborts startup
+    with a MemError naming the plugin. Returns the loaded plugin names."""
+    loaded: list[str] = []
+    for ep in entry_points(group=group):
+        try:
+            ep.load().register(registry)
+        except Exception as exc:
+            raise MemError(f"plugin '{ep.name}' failed to register: {exc}") from exc
+        loaded.append(ep.name)
+    return loaded
+
+
+class _Secrets:  # a plugin's [plugin.<name>] config table plus a process-env helper
+    def __init__(self, table: dict):
+        self._table = table
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._table.get(key, default)
+
+    def env(self, key: str, default: str | None = None) -> str | None:
+        return os.environ.get(key, default)
+
+
+class PluginContext:
+    """Runtime access for a plugin's handlers/jobs (spec §11): service-bound
+    entity/relation verbs, shared events/jobs, a lazy ``.mem/blobs/<name>/``, secrets."""
+
+    def __init__(self, name: str, service: "MemService"):
+        self.name = name
+        self._service = service
+        self.entities = SimpleNamespace(save=service.save, read=service.read,
+                                        list=service.list, search=service.search)
+        self.relations = SimpleNamespace(
+            link=service.link,
+            unlink=lambda *a, **k: service.link(*a, remove=True, **k))
+        self.events = service.events
+        self.jobs = service.jobs
+        self.logger = logging.getLogger(f"mem.plugin.{name}")
+
+    @property
+    def blobs(self) -> Path:
+        path = self._service.vault.blobs_dir() / self.name
+        path.mkdir(parents=True, exist_ok=True)  # lazy: created on first access
+        return path
+
+    @property
+    def secrets(self) -> _Secrets:
+        return _Secrets(self._service.vault.config.plugin.get(self.name, {}))

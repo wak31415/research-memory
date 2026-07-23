@@ -26,6 +26,7 @@ from mem.ids import new_id
 from mem.jobs import JobQueue
 from mem.index_db import EntityRow, _from_row, all_entities, delete_entity, get_entity, open_index
 from mem.ops_db import delete_head, log_search, mark_op, open_ops, pending_ops, record_op, set_head
+from mem.plugins.registry import PluginContext, PluginRegistry, load_plugins
 from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
 from mem.search import Locator, SearchFilters, SearchResult, _filter_clause, search as run_search
@@ -101,7 +102,8 @@ class ReadResult(BaseModel):
 
 
 class MemService:
-    def __init__(self, vault_root: Path, embedder: Embedder | None | str = "auto"):
+    def __init__(self, vault_root: Path, embedder: Embedder | None | str = "auto",
+                 plugins: bool = True):
         self.vault = Vault(vault_root)
         self.vault.mem_dir().mkdir(parents=True, exist_ok=True)
         self.index = open_index(self.vault.mem_dir() / "index.db")
@@ -109,6 +111,11 @@ class MemService:
         self.events = EventBus(self.ops)
         self.jobs = JobQueue(self.ops)  # enqueue side uses the service conn; worker gets its own
         self._lock = threading.Lock()
+        # Apply plugin contributions before dated_categories/embedder/save read them:
+        # categories -> vault.registry, handlers -> events, job types -> queue.
+        self.plugin_registry = PluginRegistry(self.vault.registry, self.events, self.jobs)
+        self.plugins = load_plugins(self.plugin_registry) if plugins else []
+        self.plugin_contexts = {name: PluginContext(name, self) for name in self.plugins}
         self.dated_categories = {s.name for s in self.vault.registry.all() if s.dated}
         if embedder == "auto":
             try:
