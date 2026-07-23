@@ -13,14 +13,16 @@ from mem.sync import sync_vault
 ARTS = ("artifacts:\n  - id: fulltext\n    role: full-text\n"
         "    path: _ft/att.txt\n    media_type: text/plain\n"
         "    blocks: _ft/att.blocks.jsonl\n")
+ARTS_NO_SIDECAR = ("artifacts:\n  - id: fulltext\n    role: full-text\n"
+                   "    path: _ft/att.txt\n    media_type: text/plain\n")
 SIDE = (b'{"id":"p0","text":"scaled dot product attention",'
         b'"section_path":["Methods","Sublayers"],"page":3,"parent_id":"root","start":0}\n')
 
 
-def we(vault, *, body="plain body\n"):
+def we(vault, *, body="plain body\n", arts=ARTS):
     vault.atomic_write(vault.root / "papers/att.md",
         f"---\nid: 01A\ncategory: paper\ntitle: Att\ncreated: 2026-07-01T00:00:00Z\n"
-        f"updated: 2026-07-01T00:00:00Z\n{ARTS}---\n{body}")
+        f"updated: 2026-07-01T00:00:00Z\n{arts}---\n{body}")
 
 def sc(vault, data: bytes):  # write artifact bytes + sidecar bytes
     for rel, blob in (("_ft/att.txt", b"full text\n"), ("_ft/att.blocks.jsonl", data)):
@@ -102,3 +104,18 @@ def test_sidecar_change_verify_locator_and_fts_integrity(vault, index_conn):
     assert search_keyword(index_conn, "alpha") == []  # old content gone (insert-only held)
     new = search(index_conn, "epsilon")[0].locator
     assert new.block_id == "p1" and verify_locator(index_conn, new) is True
+
+
+def test_dropped_sidecar_declaration_clears_stale_blocks(vault, index_conn):
+    """Re-attaching the same artifact id WITHOUT its former ``blocks:`` declaration must
+    drop the old sidecar's blocks -- a dangling locator must never stay searchable."""
+    sc(vault, SIDE)
+    we(vault)
+    sync_vault(vault, index_conn)
+    assert search_keyword(index_conn, "scaled dot product") != []  # sanity: was indexed
+    we(vault, body="touch\n", arts=ARTS_NO_SIDECAR)  # same artifact id, sidecar decl dropped
+    sync_vault(vault, index_conn)
+    q = "SELECT COUNT(*) FROM blocks WHERE entity_id='01A' AND artifact_id='fulltext'"
+    assert index_conn.execute(q).fetchone()[0] == 0
+    assert search_keyword(index_conn, "scaled dot product") == []
+    index_conn.execute("INSERT INTO blocks_fts(blocks_fts) VALUES('integrity-check')")  # raises if corrupt
