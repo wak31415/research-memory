@@ -1,5 +1,7 @@
 """Tests for the app factory: /health, /status, error->status mapping, and auth."""
 import asyncio
+import time
+import types
 
 import pytest
 from fastapi import HTTPException
@@ -96,6 +98,47 @@ def test_require_auth_non_loopback_wrong_or_missing_token_401(app, service):
         with pytest.raises(HTTPException) as exc_info:
             asyncio.run(require_auth(_request(app, "1.2.3.4", headers)))
         assert exc_info.value.status_code == 401
+
+
+def test_worker_local_service_processes_job_calling_ctx_entities_save(tmp_path, monkeypatch):
+    """serve(start_worker=True) drives the queue off a WORKER-LOCAL MemService, so a job
+    handler's ctx.entities.save runs on the worker thread against that service's own conns
+    -- never the main loop-owned ones. The entity lands and shutdown stays clean."""
+    saved = {}
+
+    def handler(payload, ctx):  # plugin job handlers receive (payload, ctx)
+        saved["ops"] = ctx.jobs.ops  # the conn this handler's writes actually run on
+        saved["id"] = ctx.entities.save(category="paper", title=payload["title"]).id
+
+    class _Plugin:
+        name = "worker-test"
+
+        @staticmethod
+        def register(reg):
+            reg.add_job_type("test.save", handler)
+
+    ep = types.SimpleNamespace(name="worker-test", load=lambda: _Plugin)
+    monkeypatch.setattr("mem.plugins.registry.entry_points",
+                        lambda group=None: [ep] if group == "mem.plugins" else [])
+
+    svc = MemService(tmp_path / "vault", embedder=None)  # plugins=True (default)
+    try:
+        with TestClient(create_app(svc, start_worker=True)):  # lifespan starts the worker
+            job_id = svc.jobs.enqueue("test.save", {"title": "From Worker"})
+            row, deadline = None, time.time() + 5
+            while time.time() < deadline:
+                row = svc.jobs.ops.execute(
+                    "SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if row["status"] in ("done", "failed"):
+                    break
+                time.sleep(0.02)
+            assert row is not None and row["status"] == "done"  # no cross-thread failure
+        # clean shutdown reached here; the worker's write is visible on the main service
+        assert saved.get("id")
+        assert saved["ops"] is not svc.ops  # worker ran on its OWN conn, not the loop-owned one
+        assert svc.read(saved["id"]).title == "From Worker"
+    finally:
+        svc.close()
 
 
 def test_require_auth_non_loopback_no_token_configured_403(app, service):

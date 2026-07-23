@@ -5,6 +5,7 @@ import logging
 import re
 import threading
 from collections.abc import Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -112,6 +113,7 @@ class MemService:
         self.events = EventBus(self.ops)
         self.jobs = JobQueue(self.ops)  # enqueue side uses the service conn; worker gets its own
         self._lock = threading.Lock()
+        self._lock_owner: int | None = None  # thread holding _lock -> reentrancy guard
         # Apply plugin contributions before dated_categories/embedder/save read them:
         # categories -> vault.registry, handlers -> events, job types -> queue.
         self.plugin_registry = PluginRegistry(self.vault.registry, self.events, self.jobs)
@@ -144,13 +146,30 @@ class MemService:
         for pname, spec in reg.actions:
             self.actions.add(spec, self.plugin_contexts[pname])
 
+    @contextmanager
+    def _write_lock(self):
+        """The single-writer lock, guarded against re-entry. ``_lock`` is NOT reentrant,
+        so a write-path event handler that writes synchronously (its ``emit`` runs while
+        THIS thread already holds the lock) would deadlock; detect the owning thread and
+        refuse with a clear error instead. Containment routes the raised error to the
+        events log and the outer write still lands -- handlers must enqueue a job."""
+        if self._lock_owner == threading.get_ident():
+            raise MemError("write-path event handlers must not write synchronously; "
+                           "enqueue a job instead")
+        with self._lock:
+            self._lock_owner = threading.get_ident()
+            try:
+                yield
+            finally:
+                self._lock_owner = None
+
     def close(self) -> None:
         self.index.close()
         self.ops.close()
 
     def sync(self, rebuild: bool = False) -> tuple[SyncReport, list[str]]:
         """Rescan the vault, then record human edits as external-change ops."""
-        with self._lock:
+        with self._write_lock():
             report = sync_vault(self.vault, self.index, rebuild=rebuild, embedder=self.embedder)
             return report, absorb_external(self.vault, self.index, self.ops, report)
 
@@ -172,7 +191,7 @@ class MemService:
                    "project": _jsonable(project), "tags": _jsonable(tags),
                    "links": [list(x) for x in links], "status": _jsonable(status),
                    "actor": actor, "id": id, "if_revision": if_revision, "append": append}
-        with self._lock:
+        with self._write_lock():
             result, _ = run_idempotent(self.ops, scope, "save", idempotency_key,
                                        request, _run, SaveResult)
             return result
@@ -265,7 +284,7 @@ class MemService:
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "old_string": old_string,
                    "new_string": new_string, "if_revision": if_revision, "actor": actor}
-        with self._lock:
+        with self._write_lock():
             result, _ = run_idempotent(self.ops, scope, "edit", idempotency_key,
                                        request, _run, SaveResult)
             return result
@@ -317,7 +336,7 @@ class MemService:
                               path=row.path, created=False)
         request = {"source": source, "target": target, "reltype": reltype, "remove": remove,
                    "if_revision": if_revision, "actor": actor}
-        with self._lock:
+        with self._write_lock():
             result, _ = run_idempotent(self.ops, scope, "link", idempotency_key,
                                        request, _run, SaveResult)
             return result
@@ -354,7 +373,7 @@ class MemService:
                                exc_info=True)
             return ForgetResult(id=row.id, slug=row.slug, deleted=True)
         request = {"id_or_slug": id_or_slug, "if_revision": if_revision, "actor": actor}
-        with self._lock:
+        with self._write_lock():
             result, _ = run_idempotent(self.ops, scope, "forget", idempotency_key,
                                        request, _run, ForgetResult)
             return result.model_dump()

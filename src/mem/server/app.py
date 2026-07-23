@@ -11,7 +11,6 @@ from fastapi.responses import JSONResponse
 
 from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
                         NotFoundError, RevisionMismatchError, UnknownCategoryError)
-from mem.ops_db import open_ops
 from mem.server.admin_routes import router as admin_router
 from mem.server.artifacts_routes import router as artifacts_router
 from mem.server.auth import require_auth
@@ -64,17 +63,23 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         async with mcp_app.lifespan(app):  # nest so the /mcp mount still serves
-            worker, task, stop = None, None, asyncio.Event()
-            if start_worker:  # own ops conn: run_once runs off-loop, HTTP uses service.ops
-                worker = service.jobs.for_worker(open_ops(service.vault.mem_dir() / "ops.db"))
-                task = asyncio.create_task(worker.worker(stop))
+            worker_svc, task, stop = None, None, asyncio.Event()
+            if start_worker:
+                # A WORKER-LOCAL MemService over the same vault: its OWN index+ops conns,
+                # so a job handler's ctx.entities.*/events/jobs run entirely off-loop on the
+                # worker thread against these conns -- never the main service's loop-owned
+                # ones (db.connect forbids cross-thread conn use). plugins=True re-registers
+                # the same handlers/job types/actions (entry points are idempotent); the
+                # shared embedder avoids loading the model twice.
+                worker_svc = MemService(service.vault.root, embedder=service.embedder)
+                task = asyncio.create_task(worker_svc.jobs.worker(stop))
             try:
                 yield
             finally:
                 if task is not None:
                     stop.set()
                     await task
-                    worker.ops.close()
+                    worker_svc.close()
 
     app = FastAPI(lifespan=lifespan)                  # combine so the /mcp mount serves
     app.state.service = service

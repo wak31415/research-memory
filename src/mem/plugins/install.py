@@ -79,7 +79,10 @@ def remove(vault: Path, name: str) -> dict:
 def list_plugins(vault: Path) -> list[dict]:
     _require_vault(vault)
     pins = _read_pins(vault)
-    loaded = {ep.name for ep in entry_points(group="mem.plugins")}
+    loaded = set()  # key by DISTRIBUTION name (the pin key), not the entry-point name,
+    for ep in entry_points(group="mem.plugins"):  # so one dist never splits into two rows
+        dist = getattr(ep, "dist", None)  # EntryPoint.dist (3.10+); may be None -> fall back
+        loaded.add(dist.name if dist is not None else ep.name)
     return [{"name": n, "source": pins.get(n, {}).get("source"),
             "version": pins.get(n, {}).get("version"), "loaded": n in loaded}
            for n in sorted(set(pins) | loaded)]

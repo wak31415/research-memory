@@ -59,6 +59,16 @@ def test_list_merges_pins_and_loaded_entry_points(vault, calls, monkeypatch):
     assert rows["dev-plugin"] == {
         "name": "dev-plugin", "source": None, "version": None, "loaded": True}
 
+def test_list_merges_entry_point_by_distribution_name_not_entry_point_name(vault, calls, monkeypatch):
+    core.install(vault, "mem-zotero")  # pinned under its distribution name
+    dist = types.SimpleNamespace(name="mem-zotero")
+    ep = types.SimpleNamespace(name="zotero", dist=dist)  # entry-point name != dist name
+    monkeypatch.setattr(core, "entry_points",
+                        lambda group: [ep] if group == "mem.plugins" else [])
+    assert core.list_plugins(vault) == [  # ONE merged row, source/version preserved
+        {"name": "mem-zotero", "source": "mem-zotero", "version": "1.2.3", "loaded": True}]
+
+
 def test_failure_and_invalid_inputs_rejected_before_or_without_any_write(vault, monkeypatch, tmp_path):
     monkeypatch.setattr(core.subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(
         returncode=1, stderr="no matching distribution", stdout=""))

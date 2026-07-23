@@ -47,6 +47,11 @@ class PluginRegistry:
 
     def on_event(self, name: str, handler: Callable[[dict], None],
                  handler_name: str | None = None) -> None:
+        """Register a handler for event ``name``. Handlers run synchronously on the
+        write path (inside the single-writer lock), so a handler MUST NOT call a write
+        verb (``ctx.entities.save``/``link``/...) synchronously -- that would re-enter
+        the non-reentrant lock and is refused with an error. To react with a write,
+        enqueue a job via ``ctx.jobs`` instead."""
         self.event_handlers.append((self._current, name, handler, handler_name))
 
 
@@ -78,7 +83,11 @@ class _Secrets:  # a plugin's [plugin.<name>] config table plus a process-env he
 
 class PluginContext:
     """Runtime access for a plugin's handlers/jobs (spec §11): service-bound
-    entity/relation verbs, shared events/jobs, a lazy ``.mem/blobs/<name>/``, secrets."""
+    entity/relation verbs, shared events/jobs, a lazy ``.mem/blobs/<name>/``, secrets.
+
+    Write-path event handlers must not call the entity/relation verbs synchronously
+    (the write lock is not reentrant -- a synchronous nested write is refused); enqueue
+    a job via ``self.jobs`` to react with a write instead. Job handlers may write freely."""
 
     def __init__(self, name: str, service: "MemService"):
         self.name = name
