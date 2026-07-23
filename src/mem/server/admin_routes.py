@@ -22,3 +22,7 @@ async def admin_sync(body: SyncBody, request: Request) -> dict:
 @router.post("/admin/reindex")
 async def admin_reindex(body: ReindexBody, request: Request) -> dict:
     return _sync_response(request, rebuild=True)
+
+@router.get("/admin/events")
+async def admin_events(request: Request, limit: int = 50) -> list[dict]:
+    return request.app.state.service.events.recent(limit=limit)
