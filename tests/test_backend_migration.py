@@ -1,0 +1,93 @@
+import hashlib
+
+import pytest
+
+from mem.backend_migration import migrate
+from mem.errors import MemError
+from mem.storage import StoredContent
+from mem.vault import Vault
+
+
+TEXT = """\
+---
+id: 01TESTPAPER0000000000000000
+category: paper
+title: Test
+created: 2026-01-01T00:00:00Z
+updated: 2026-01-01T00:00:00Z
+relations:
+  - {type: references, target: 01OTHER000000000000000000}
+artifacts:
+  - id: source-pdf
+    role: source
+    uri: artifact:papers/test/source-pdf
+    revision: abc123
+---
+Body.
+"""
+
+
+class Backend:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+
+    @staticmethod
+    def revision(content):
+        return hashlib.sha256(content.encode()).hexdigest()
+
+    def scan(self):
+        return [
+            StoredContent(ref, self.revision(content))
+            for ref, content in sorted(self.values.items())
+        ]
+
+    def read(self, ref):
+        content = self.values[ref]
+        return StoredContent(ref, self.revision(content), content)
+
+    def create(self, ref, content):
+        self.values[ref] = content
+        return self.read(ref)
+
+    def delete(self, ref, if_revision):
+        assert self.read(ref).revision == if_revision
+        del self.values[ref]
+
+
+def test_copy_verify_cutover_keeps_source_and_prints_cleanup(tmp_path):
+    vault = Vault.init(tmp_path / "vault")
+    source, target = Backend({"papers/test.md": TEXT}), Backend()
+    result = migrate(
+        vault, source, target, source_name="file", target_name="notion",
+        copy=True, verify=True, cutover=True,
+    )
+    assert source.values == target.values
+    assert result["copied"] == result["verified"] == 1
+    assert f"--migration {result['migration_id']} --source --confirm " in (
+        result["cleanup_command"]
+    )
+    assert 'backend = "notion"' in (vault.mem_dir() / "config.toml").read_text()
+
+def test_migration_requires_all_explicit_phases(tmp_path):
+    vault = Vault.init(tmp_path / "vault")
+    with pytest.raises(MemError, match="--copy --verify --cutover"):
+        migrate(
+            vault, Backend(), Backend(), source_name="file", target_name="notion",
+            copy=True, verify=False, cutover=True,
+        )
+
+
+def test_verification_catches_artifact_revision_mismatch(tmp_path):
+    vault = Vault.init(tmp_path / "vault")
+
+    class CorruptingBackend(Backend):
+        def create(self, ref, content):
+            return super().create(ref, content.replace("abc123", "different"))
+
+    with pytest.raises(MemError, match="target already|artifact revisions"):
+        migrate(
+            vault, Backend({"papers/test.md": TEXT}), CorruptingBackend(),
+            source_name="file", target_name="notion",
+            copy=True, verify=True, cutover=True,
+        )
+    assert 'backend = "file"' in (vault.mem_dir() / "config.toml").read_text()

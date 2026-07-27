@@ -194,6 +194,10 @@ def load_provider(name: str, group: str):
 
 def open_storage_backend(vault: Vault) -> StorageBackend:
     name = vault.config.storage.backend
+    return open_storage_backend_named(vault, name)
+
+
+def open_storage_backend_named(vault: Vault, name: str) -> StorageBackend:
     provider = FileStorageBackend if name == "file" else load_provider(name, STORAGE_ENTRY_POINT)
     return provider(vault)
 
