@@ -16,9 +16,11 @@ from pydantic import BaseModel
 
 from mem.actions import ActionRegistry
 from mem.artifacts import validate_artifact_path
+from mem.backend_migration import cleanup as cleanup_backend
+from mem.backend_migration import migrate as migrate_backend
 from mem.blocks_v1 import verify_locator
 from mem.categories import CategorySpec
-from mem.config import load_config
+from mem.config import DEFAULT_CONFIG_TOML, load_config
 from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
 from mem.entity import (KNOWN_FIELDS, ArtifactDecl, Entity, Provenance, Relation,
@@ -37,7 +39,8 @@ from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
 from mem.search import Locator, SearchFilters, SearchResult, _filter_clause, search as run_search
 from mem.slugs import unique_slug
-from mem.storage import FileStorageBackend, open_artifact_store, open_storage_backend
+from mem.storage import (FileStorageBackend, open_artifact_store,
+                         open_storage_backend, open_storage_backend_named)
 from mem.sync import SyncReport, _json_safe, index_entity, sync_backend
 from mem.traversal import Edge, traverse
 from mem.vault import Vault
@@ -536,6 +539,69 @@ class MemService:
         method = getattr(self.storage, "schema_repair", None)
         return (method(self.portable_schema(), confirmed=True) if method
                 else {"repaired": [], "legacy_retained": True})
+
+    def schema_category_add(self, name: str, *, folder: str | None = None,
+                            dated: bool = False, external: bool = False,
+                            status: Sequence[str] = ()) -> dict:
+        tokens = [name, folder, *status]
+        if any(value is not None and not _FIELD_SLUG.fullmatch(value) for value in tokens):
+            raise MemError("category names, folders, and statuses must be slug tokens")
+        spec = CategorySpec(
+            name=name, folder=folder, dated=dated, external=external,
+            status=list(status) or None)
+        self.vault.registry.add(spec)
+        path = self.vault.mem_dir() / "config.toml"
+        text = (path.read_text(encoding="utf-8")
+                if path.exists() else DEFAULT_CONFIG_TOML)
+        addition = f"\n[categories.{name}]\nfolder = \"{spec.folder}\"\n"
+        if dated:
+            addition += "dated = true\n"
+        if external:
+            addition += "external = true\n"
+        if status:
+            addition += "status = [" + ", ".join(f'"{item}"' for item in status) + "]\n"
+        self.vault.atomic_write(path, text + addition)
+        self.vault.config = load_config(self.vault.root)
+        self.dated_categories = {
+            item.name for item in self.vault.registry.all() if item.dated}
+        return spec.model_dump()
+
+    def schema_relation_add(self, type: str, *, source: str, target: str) -> dict:
+        if any(not _FIELD_SLUG.fullmatch(value) for value in (type, source, target)):
+            raise MemError("relation type and categories must be slug tokens")
+        self.vault.registry.get(source)
+        self.vault.registry.get(target)
+        item = {"type": type, "source": source, "target": target}
+        if item in [shape.model_dump() for shape in self.vault.config.relations.declared]:
+            raise MemError("relation shape is already declared")
+        path = self.vault.mem_dir() / "config.toml"
+        text = (path.read_text(encoding="utf-8")
+                if path.exists() else DEFAULT_CONFIG_TOML)
+        text += (f'\n[[relations.declared]]\ntype = "{type}"\n'
+                 f'source = "{source}"\ntarget = "{target}"\n')
+        self.vault.atomic_write(path, text)
+        self.vault.config = load_config(self.vault.root)
+        return item
+
+    def backend_migrate(self, *, to: str, copy: bool, verify: bool,
+                        cutover: bool) -> dict:
+        source_name = self.vault.config.storage.backend
+        return migrate_backend(
+            self.vault, self.storage, open_storage_backend_named(self.vault, to),
+            source_name=source_name, target_name=to, copy=copy,
+            verify=verify, cutover=cutover)
+
+    def backend_cleanup(self, *, migration: str, source: bool,
+                        confirm: str) -> dict:
+        record_path = self.vault.mem_dir() / "migrations" / f"{migration}.json"
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise MemError(f"unknown migration '{migration}'") from exc
+        backend = open_storage_backend_named(self.vault, record["source"])
+        return cleanup_backend(
+            self.vault, backend, migration_id=migration,
+            confirm=confirm, source_flag=source)
 
     def read_artifact(self, id_or_slug: str, artifact_id: str) -> ArtifactContent:
         """Fetch a declared artifact through its owning store.

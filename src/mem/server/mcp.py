@@ -95,4 +95,52 @@ def build_mcp(service: MemService) -> FastMCP:
         """Invoke an action: inline output, or a {job_id} handle for job-mode actions."""
         return service.actions.invoke(name, input or {}, idempotency_key=idempotency_key)
 
+    @tool(name="schema_diff")
+    def schema_diff() -> dict:
+        """Read-only structured diff between portable and backend schema."""
+        return service.schema_diff()
+
+    @tool(name="schema_apply")
+    def schema_apply() -> dict:
+        """Create missing managed backend structures without destructive changes."""
+        return service.schema_apply()
+
+    @tool(name="schema_import")
+    def schema_import() -> dict:
+        """Adopt representable backend structures into the portable schema."""
+        return service.schema_import()
+
+    @tool(name="schema_repair")
+    def schema_repair(confirmed: bool = False) -> dict:
+        """Repair incompatible managed schema; requires explicit confirmation."""
+        return service.schema_repair(confirmed=confirmed)
+
+    @tool(name="schema_category_add")
+    def schema_category_add(name: str, folder: str | None = None,
+                            dated: bool = False, external: bool = False,
+                            status: list[str] | None = None) -> dict:
+        """Declare a portable category."""
+        return service.schema_category_add(
+            name, folder=folder, dated=dated, external=external,
+            status=status or ())
+
+    @tool(name="schema_relation_add")
+    def schema_relation_add(type: str, source: str, target: str) -> dict:
+        """Declare an allowed typed category-pair relation."""
+        return service.schema_relation_add(type, source=source, target=target)
+
+    @tool(name="backend_migrate")
+    def backend_migrate(to: str, copy: bool = False, verify: bool = False,
+                        cutover: bool = False) -> dict:
+        """Copy, verify, and cut over canonical storage."""
+        return service.backend_migrate(
+            to=to, copy=copy, verify=verify, cutover=cutover)
+
+    @tool(name="backend_cleanup")
+    def backend_cleanup(migration: str, source: bool = False,
+                        confirm: str = "") -> dict:
+        """Delete a verified migration source with exact workspace confirmation."""
+        return service.backend_cleanup(
+            migration=migration, source=source, confirm=confirm)
+
     return mcp
