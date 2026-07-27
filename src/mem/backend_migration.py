@@ -83,11 +83,14 @@ def migrate(vault, source, target, *, source_name: str, target_name: str,
     record = {
         "id": migration_id, "workspace_id": workspace_id(vault),
         "source": source_name, "target": target_name, "refs": revisions,
-        "created": datetime.now(UTC).isoformat(), "verified": True, "cleaned": False,
+        "created": datetime.now(UTC).isoformat(), "verified": True,
+        "cutover": False, "cleaned": False,
     }
     record_path = _record_path(vault, migration_id)
     vault.atomic_write(record_path, json.dumps(record, indent=2, sort_keys=True) + "\n")
     _cutover(vault, target_name)
+    record["cutover"] = True
+    vault.atomic_write(record_path, json.dumps(record, indent=2, sort_keys=True) + "\n")
     command = (
         f"mem backend cleanup --migration {migration_id} --source "
         f"--confirm {record['workspace_id']}"
@@ -107,6 +110,8 @@ def cleanup(vault, source, *, migration_id: str, confirm: str, source_flag: bool
     expected = workspace_id(vault)
     if confirm != expected or record["workspace_id"] != expected:
         raise MemError("workspace confirmation does not match")
+    if not record.get("cutover"):
+        raise MemError("migration did not complete cutover; cleanup refused")
     if record.get("cleaned"):
         return {"migration_id": migration_id, "deleted": 0, "already_cleaned": True}
     for ref, revision in record["refs"].items():

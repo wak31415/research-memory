@@ -1,4 +1,5 @@
 import hashlib
+import json
 
 import pytest
 
@@ -118,6 +119,26 @@ def test_cleanup_deletes_only_recorded_source_revisions(tmp_path):
         confirm=workspace, source_flag=True,
     )
     assert again["already_cleaned"] is True
+
+
+def test_cleanup_refuses_a_migration_without_completed_cutover(tmp_path):
+    vault = Vault.init(tmp_path / "vault")
+    source = Backend({"papers/test.md": TEXT})
+    result = migrate(
+        vault, source, Backend(), source_name="file", target_name="notion",
+        copy=True, verify=True, cutover=True,
+    )
+    path = vault.mem_dir() / "migrations" / f"{result['migration_id']}.json"
+    record = json.loads(path.read_text())
+    record["cutover"] = False
+    path.write_text(json.dumps(record))
+    workspace = result["cleanup_command"].rsplit(" ", 1)[-1]
+    with pytest.raises(MemError, match="did not complete cutover"):
+        cleanup(
+            vault, source, migration_id=result["migration_id"],
+            confirm=workspace, source_flag=True,
+        )
+    assert source.values
 
 
 def test_verification_catches_artifact_revision_mismatch(tmp_path):
