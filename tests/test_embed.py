@@ -6,6 +6,7 @@ import pytest
 
 from mem.embed import get_embedder, register_embedder
 from mem.embed.fake import FakeEmbedder
+from mem.embed.openai import ONLINE_MODEL_DIMS
 from mem.errors import MemError
 
 
@@ -37,13 +38,23 @@ def test_openai_missing_api_key_raises(monkeypatch):
         get_embedder("openai:text-embedding-3-small")
 
 
+def test_openai_rejects_unknown_model_with_supported_list(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    with pytest.raises(MemError) as exc_info:
+        get_embedder("openai:unknown-model")
+    message = str(exc_info.value)
+    assert "Unsupported online embedding model 'unknown-model'" in message
+    assert all(model in message for model in ONLINE_MODEL_DIMS)
+
+
 def test_openai_embed_posts_expected_request_and_parses_response(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("MEM_OPENAI_BASE_URL", "https://example.test/v1")
     captured = {}
+    expected = [0.1] * ONLINE_MODEL_DIMS["text-embedding-3-small"]
     response = SimpleNamespace(
         raise_for_status=lambda: None,
-        json=lambda: {"data": [{"embedding": [0.1, 0.2, 0.3]}]},
+        json=lambda: {"data": [{"embedding": expected}]},
     )
 
     def fake_post(self, url, *, json=None, headers=None):
@@ -57,7 +68,19 @@ def test_openai_embed_posts_expected_request_and_parses_response(monkeypatch):
     assert captured["url"] == "https://example.test/v1/embeddings"
     assert captured["json"] == {"model": "text-embedding-3-small", "input": ["hello"]}
     assert captured["headers"]["Authorization"] == "Bearer sk-test"
-    assert vectors == [[0.1, 0.2, 0.3]] and embedder.dims == 3
+    assert vectors == [expected] and embedder.dims == 1536
+
+
+def test_openai_rejects_response_width_mismatch(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    response = SimpleNamespace(
+        raise_for_status=lambda: None,
+        json=lambda: {"data": [{"embedding": [0.1, 0.2, 0.3]}]},
+    )
+    monkeypatch.setattr("httpx.Client.post", lambda *args, **kwargs: response)
+    embedder = get_embedder("openai:text-embedding-3-small")
+    with pytest.raises(MemError, match="expected 1536"):
+        embedder.embed(["hello"])
 
 
 def test_local_missing_sentence_transformers_raises_with_install_hint(monkeypatch):

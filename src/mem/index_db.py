@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from mem.db import connect
+from mem.vectors import _load, delete_vectors
 
 INDEX_SCHEMA_VERSION = 1
 
@@ -72,6 +73,9 @@ class EntityRow(BaseModel):
 def wipe_index(conn: sqlite3.Connection) -> None:
     """Drop and recreate every derived table, reasserting the schema version --
     the clean slate a ``rebuild`` starts from (nothing in the index is truth)."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='vectors'").fetchone():
+        _load(conn)  # register vec0 to DROP its table; skipped keyword-only so no extension needed
+        conn.execute("DROP TABLE IF EXISTS vectors")  # dynamic width, so not in _SCHEMA
     for table in _TABLES:
         conn.execute(f"DROP TABLE IF EXISTS {table}")
     conn.executescript(_SCHEMA)
@@ -123,9 +127,12 @@ def delete_entity(conn: sqlite3.Connection, entity_id: str) -> None:
     conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
     conn.execute("DELETE FROM relations WHERE source = ?", (entity_id,))
     conn.execute("UPDATE relations SET target = NULL WHERE target = ?", (entity_id,))
-    for r in conn.execute("SELECT rowid FROM blocks WHERE entity_id = ?", (entity_id,)).fetchall():
-        conn.execute("DELETE FROM blocks_fts WHERE rowid = ?", (r["rowid"],))  # before blocks
-    conn.execute("DELETE FROM blocks WHERE entity_id = ?", (entity_id,))       # so rowids resolve
+    rowids = [r["rowid"] for r
+              in conn.execute("SELECT rowid FROM blocks WHERE entity_id = ?", (entity_id,)).fetchall()]
+    delete_vectors(conn, rowids)  # vectors before their blocks, while rowids still resolve
+    for rowid in rowids:
+        conn.execute("DELETE FROM blocks_fts WHERE rowid = ?", (rowid,))       # before blocks too
+    conn.execute("DELETE FROM blocks WHERE entity_id = ?", (entity_id,))
     conn.commit()
 
 

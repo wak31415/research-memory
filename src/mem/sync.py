@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from mem.blocks import replace_body_blocks
+from mem.embed import Embedder
 from mem.entity import Entity, entity_from_document, format_ts
 from mem.errors import FrontmatterError
 from mem.frontmatter import Document, parse_document
@@ -16,6 +17,7 @@ from mem.index_db import EntityRow, all_entities, delete_entity, upsert_entity, 
 from mem.relations import replace_relations, resolve_pending
 from mem.revision import compute_revision
 from mem.vault import Vault
+from mem.vectors import delete_vectors, ensure_vec_table, upsert_vectors
 
 _DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}-")
 
@@ -39,8 +41,14 @@ def _json_safe(v: Any) -> Any:
     return v.isoformat() if isinstance(v, date) else v
 
 
+def _embed_rows(conn: sqlite3.Connection, embedder: Embedder, sql: str, params: tuple) -> None:
+    """Embed the (rowid, context, text) rows ``sql`` selects, as ``context + "\\n" + text``."""
+    upsert_vectors(conn, embedder, [(r["rowid"], f'{r["context"]}\n{r["text"]}')
+                                    for r in conn.execute(sql, params).fetchall()])
+
+
 def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
-                 doc: Document, entity: Entity) -> EntityRow:
+                 doc: Document, entity: Entity, embedder: Embedder | None = None) -> EntityRow:
     """Build and upsert one EntityRow. The single indexing seam (blocks/FTS/vectors)."""
     stem = path.stem  # the filename is the human handle; drop the date prefix if dated
     if vault.registry.get(entity.category).dated:
@@ -55,7 +63,14 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
     )
     upsert_entity(conn, row)
     replace_relations(conn, entity.id, entity, entity.body)
+    where = "entity_id = ? AND artifact_id = 'body'"
+    if embedder is not None:  # drop the replaced blocks' now-orphaned vectors first
+        delete_vectors(conn, [r["rowid"] for r
+                              in conn.execute(f"SELECT rowid FROM blocks WHERE {where}", (entity.id,))])
     replace_body_blocks(conn, row, entity.body)
+    if embedder is not None:
+        _embed_rows(conn, embedder, f"SELECT rowid, context, text FROM blocks WHERE {where}",
+                    (entity.id,))
     return row
 
 
@@ -65,10 +80,13 @@ def _post_scan(conn: sqlite3.Connection) -> None:
     resolve_pending(conn)
 
 
-def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False) -> SyncReport:
+def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
+               embedder: Embedder | None = None) -> SyncReport:
     report = SyncReport()
     if rebuild:
         wipe_index(conn)
+    if embedder is not None:  # create the vec table now so delete/re-embed paths can touch it
+        ensure_vec_table(conn, embedder.dims)
     prior = {r.id: r for r in all_entities(conn)}
     seen: dict[str, str] = {}  # id -> vault-relative path; first by sorted path wins
     for path in vault.entity_paths():
@@ -94,7 +112,7 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False) ->
                     and was.mtime == path.stat().st_mtime
                     and was.revision == compute_revision(text)):
                 continue  # unchanged: path + mtime + revision all match
-            index_entity(vault, conn, path, text, doc, entity)
+            index_entity(vault, conn, path, text, doc, entity, embedder)
             (report.added if was is None else report.updated).append(rel)
         except Exception as exc:  # containment: one bad file never aborts the scan
             report.errors.append(f"{rel}: {exc}")
@@ -103,4 +121,9 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False) ->
         delete_entity(conn, entity_id)
         report.removed.append(entity_id)
     _post_scan(conn)
+    if embedder is not None:  # lazy migration: re-embed rows stamped with a stale model
+        _embed_rows(conn, embedder,
+                    "SELECT v.block_rowid AS rowid, b.context AS context, b.text AS text "
+                    "FROM vectors v JOIN blocks b ON b.rowid = v.block_rowid WHERE v.model != ?",
+                    (embedder.model_id,))
     return report
