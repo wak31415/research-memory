@@ -290,7 +290,9 @@ class MemService:
         op_id = record_op(self.ops, actor=actor, op=op, entity_id=entity.id,
                           before_revision=before, after_revision=after,
                           detail={"path": row.path, "slug": row.slug})
-        stored = self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
+        stored = self._commit(
+            op_id, path, text, doc, entity, row.path, after, row.slug, actor,
+            expected_revision=before)
         return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                           path=row.path, created=False)
 
@@ -322,7 +324,8 @@ class MemService:
                               before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug})
             stored = self._commit(
-                op_id, path, text, doc, entity, row.path, after, row.slug, actor)
+                op_id, path, text, doc, entity, row.path, after, row.slug, actor,
+                expected_revision=before)
             return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "old_string": old_string,
@@ -375,7 +378,8 @@ class MemService:
                               detail={"path": row.path, "slug": row.slug,
                                       "target": target_row.id, "reltype": reltype})
             stored = self._commit(
-                op_id, path, text, doc, entity, row.path, after, row.slug, actor)
+                op_id, path, text, doc, entity, row.path, after, row.slug, actor,
+                expected_revision=before)
             return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"source": source, "target": target, "reltype": reltype, "remove": remove,
@@ -584,7 +588,8 @@ class MemService:
                               entity_id=entity.id, before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug, "artifact_id": artifact.id})
             stored = self._commit(
-                op_id, path, text, doc, entity, row.path, after, row.slug, actor)
+                op_id, path, text, doc, entity, row.path, after, row.slug, actor,
+                expected_revision=before)
             return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "artifact": artifact.model_dump(),
@@ -692,7 +697,7 @@ class MemService:
             id=entity_id, slug=slug, revision=stored.revision, path=rel, created=True)
 
     def _commit(self, op_id, path, text, doc, entity, rel, revision, slug, actor,
-               created=False):
+               created=False, expected_revision=None):
         """A file that never wrote -> op ``failed`` and the exception propagates (the verb
         failed). Once the file + applied-op + head land, a derived-index-only failure is a
         SUCCESS: roll back the index txn, warn, and return normally so the caller records a
@@ -702,8 +707,7 @@ class MemService:
             if created:
                 stored = self.storage.create(rel, text)
             else:
-                current = self.storage.read(rel)
-                stored = self.storage.replace(rel, text, current.revision)
+                stored = self.storage.replace(rel, text, expected_revision)
         except Exception:
             mark_op(self.ops, op_id, "failed")  # file never landed -> genuine failure, re-raise
             raise
