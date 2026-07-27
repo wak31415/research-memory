@@ -6,7 +6,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 class VaultSection(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -37,7 +37,7 @@ class NotionStorageSection(BaseModel):
 class StorageSection(BaseModel):
     model_config = ConfigDict(extra="ignore")
     backend: Literal["file", "notion", "obsidian"] = "file"
-    sync_interval_seconds: int = 300
+    sync_interval_seconds: int = Field(default=300, ge=0)
     notion: NotionStorageSection = NotionStorageSection()
 
 class ArtifactsSection(BaseModel):

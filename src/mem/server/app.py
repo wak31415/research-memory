@@ -4,6 +4,7 @@ dependency on every route but ``/health``. Entity/search/artifact routers
 are mounted under the auth-gated router built here.
 """
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
@@ -18,6 +19,8 @@ from mem.server.entities import router as entities_router
 from mem.server.mcp import build_mcp
 from mem.server.search_routes import router as search_router
 from mem.service import MemService
+
+logger = logging.getLogger(__name__)
 
 # Every MemError subclass the API translates explicitly; MemError itself is
 # the catch-all for any other member of the hierarchy (400 -- bad request).
@@ -64,6 +67,19 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
     async def lifespan(app: FastAPI):
         async with mcp_app.lifespan(app):  # nest so the /mcp mount still serves
             worker_svc, task, stop = None, None, asyncio.Event()
+            sync_task = None
+            interval = service.vault.config.storage.sync_interval_seconds
+            if interval > 0:
+                async def periodic_sync() -> None:
+                    while not stop.is_set():
+                        try:
+                            await asyncio.wait_for(stop.wait(), timeout=interval)
+                        except TimeoutError:
+                            try:
+                                service.sync()
+                            except Exception:
+                                logger.exception("periodic storage sync failed")
+                sync_task = asyncio.create_task(periodic_sync())
             if start_worker:
                 # A WORKER-LOCAL MemService over the same vault: its OWN index+ops conns,
                 # so a job handler's ctx.entities.*/events/jobs run entirely off-loop on the
@@ -76,8 +92,10 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
             try:
                 yield
             finally:
+                stop.set()
+                if sync_task is not None:
+                    await sync_task
                 if task is not None:
-                    stop.set()
                     await task
                     worker_svc.close()
 

@@ -390,7 +390,6 @@ class MemService:
             row = get_entity(self.index, id_or_slug)  # id then slug
             if row is None:
                 raise NotFoundError(f"entity '{id_or_slug}' not found")
-            path = self.vault.root / row.path
             before = self.storage.read(row.path).revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # nothing deleted

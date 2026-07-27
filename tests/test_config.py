@@ -78,6 +78,11 @@ def test_invalid_port_raises_validation_error(tmp_path):
     with pytest.raises(ValidationError):
         load_config(tmp_path)
 
+def test_negative_sync_interval_is_rejected(tmp_path):
+    _write(tmp_path, "[storage]\nsync_interval_seconds = -1\n")
+    with pytest.raises(ValidationError):
+        load_config(tmp_path)
+
 def test_unknown_keys_ignored(tmp_path):
     _write(tmp_path, '[vault]\nlink_style = "wikilink"\nbogus = "nope"\n')
     cfg = load_config(tmp_path)
