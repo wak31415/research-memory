@@ -2,7 +2,7 @@ import hashlib
 
 import pytest
 
-from mem.backend_migration import migrate
+from mem.backend_migration import cleanup, migrate
 from mem.errors import MemError
 from mem.storage import StoredContent
 from mem.vault import Vault
@@ -75,6 +75,49 @@ def test_migration_requires_all_explicit_phases(tmp_path):
             vault, Backend(), Backend(), source_name="file", target_name="notion",
             copy=True, verify=False, cutover=True,
         )
+
+
+def test_cleanup_requires_confirmation_and_unchanged_source(tmp_path):
+    vault = Vault.init(tmp_path / "vault")
+    source = Backend({"papers/test.md": TEXT})
+    result = migrate(
+        vault, source, Backend(), source_name="file", target_name="notion",
+        copy=True, verify=True, cutover=True,
+    )
+    with pytest.raises(MemError, match="confirmation"):
+        cleanup(
+            vault, source, migration_id=result["migration_id"],
+            confirm="wrong", source_flag=True,
+        )
+    source.values["papers/test.md"] = TEXT + "\nchanged"
+    workspace = result["cleanup_command"].rsplit(" ", 1)[-1]
+    with pytest.raises(MemError, match="source changed"):
+        cleanup(
+            vault, source, migration_id=result["migration_id"],
+            confirm=workspace, source_flag=True,
+        )
+    assert source.values
+
+
+def test_cleanup_deletes_only_recorded_source_revisions(tmp_path):
+    vault = Vault.init(tmp_path / "vault")
+    source = Backend({"papers/test.md": TEXT})
+    result = migrate(
+        vault, source, Backend(), source_name="file", target_name="notion",
+        copy=True, verify=True, cutover=True,
+    )
+    workspace = result["cleanup_command"].rsplit(" ", 1)[-1]
+    cleaned = cleanup(
+        vault, source, migration_id=result["migration_id"],
+        confirm=workspace, source_flag=True,
+    )
+    assert cleaned["deleted"] == 1
+    assert source.values == {}
+    again = cleanup(
+        vault, source, migration_id=result["migration_id"],
+        confirm=workspace, source_flag=True,
+    )
+    assert again["already_cleaned"] is True
 
 
 def test_verification_catches_artifact_revision_mismatch(tmp_path):

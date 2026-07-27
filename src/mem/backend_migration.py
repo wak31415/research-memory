@@ -95,3 +95,27 @@ def migrate(vault, source, target, *, source_name: str, target_name: str,
     return {"migration_id": migration_id, "copied": len(refs), "verified": len(refs),
             "backend": target_name, "cleanup_command": command}
 
+
+def cleanup(vault, source, *, migration_id: str, confirm: str, source_flag: bool) -> dict:
+    if not source_flag:
+        raise MemError("cleanup requires --source")
+    path = _record_path(vault, migration_id)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise MemError(f"unknown migration '{migration_id}'") from exc
+    expected = workspace_id(vault)
+    if confirm != expected or record["workspace_id"] != expected:
+        raise MemError("workspace confirmation does not match")
+    if record.get("cleaned"):
+        return {"migration_id": migration_id, "deleted": 0, "already_cleaned": True}
+    for ref, revision in record["refs"].items():
+        current = source.read(ref)
+        if current.revision != revision:
+            raise MemError(f"source changed since migration at '{ref}'; cleanup refused")
+    for ref, revision in record["refs"].items():
+        source.delete(ref, revision)
+    record["cleaned"] = True
+    vault.atomic_write(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    return {"migration_id": migration_id, "deleted": len(record["refs"]),
+            "already_cleaned": False}
