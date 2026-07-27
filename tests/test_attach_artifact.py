@@ -161,3 +161,26 @@ def test_ctx_artifacts_attach_and_read_under_harness(tmp_path):
         got = h.ctx.artifacts.read(r.id, "fulltext")
         assert got.text == "hello\n"
         assert got.revision == hashlib.sha256(b"hello\n").hexdigest()
+
+
+def test_link_remote_directory_records_metadata_without_copy(svc):
+    eid, rev = _entity(svc)
+    decl = ArtifactDecl(id="evals", role="evaluation-gallery",
+                        uri="ssh://gpu-box/runs/42/images", kind="directory",
+                        revision="sha256:manifest")
+    result = svc.link_artifact(eid, artifact=decl, if_revision=rev)
+    entity = svc.read(result.id)
+    assert entity.frontmatter["artifacts"][0]["uri"] == decl.uri
+    row = svc.index.execute(
+        "SELECT path, revision FROM artifacts WHERE entity_id=? AND artifact_id='evals'",
+        (eid,)).fetchone()
+    assert (row["path"], row["revision"]) == (decl.uri, "sha256:manifest")
+
+
+def test_include_image_puts_backend_asset_and_appends_markdown(svc):
+    eid, rev = _entity(svc)
+    result = svc.include_image(eid, name="plot.png", content=b"PNG", alt="loss curve",
+                               if_revision=rev)
+    assert "![loss curve](_assets/" in svc.read(eid).body
+    assert (svc.vault.root / "problems" / "_assets" / "attention" / "plot.png").read_bytes() == b"PNG"
+    assert result.revision == svc.read(eid).revision

@@ -29,11 +29,28 @@ class RelationsSection(BaseModel):
     ]
     max_traversal_depth: int = 5
 
+class NotionStorageSection(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    token_env: str = "NOTION_API_TOKEN"
+    parent_page_id_env: str = "NOTION_PARENT_PAGE_ID"
+
+class StorageSection(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    backend: Literal["file", "notion", "obsidian"] = "file"
+    sync_interval_seconds: int = 300
+    notion: NotionStorageSection = NotionStorageSection()
+
+class ArtifactsSection(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    backend: Literal["local", "notion"] = "local"
+
 class Config(BaseModel):
     vault: VaultSection
     server: ServerSection
     search: SearchSection
     relations: RelationsSection
+    storage: StorageSection = StorageSection()
+    artifacts: ArtifactsSection = ArtifactsSection()
     categories: dict[str, dict[str, Any]] = {}  # raw [categories.X] tables (Task 7 parses)
     plugin: dict[str, dict[str, Any]] = {}       # raw [plugin.X] tables
 
@@ -48,6 +65,8 @@ def load_config(vault_root: Path) -> Config:
         server=ServerSection(**data.get("server", {})),
         search=SearchSection(**data.get("search", {})),
         relations=RelationsSection(**data.get("relations", {})),
+        storage=StorageSection(**data.get("storage", {})),
+        artifacts=ArtifactsSection(**data.get("artifacts", {})),
         categories=data.get("categories", {}),
         plugin=data.get("plugin", {}),
     )
@@ -55,6 +74,17 @@ def load_config(vault_root: Path) -> Config:
 DEFAULT_CONFIG_TOML = """\
 [vault]
 link_style = "wikilink"
+
+[storage]
+backend = "file"
+sync_interval_seconds = 300
+
+[storage.notion]
+token_env = "NOTION_API_TOKEN"
+parent_page_id_env = "NOTION_PARENT_PAGE_ID"
+
+[artifacts]
+backend = "local"
 
 [server]
 host = "127.0.0.1"

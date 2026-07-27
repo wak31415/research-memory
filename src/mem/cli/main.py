@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import typer
 
-from mem.cli import action, admin, edit_cmds, plugin_cmds, verbs
+from mem.cli import action, admin, artifact_cmds, edit_cmds, plugin_cmds, verbs
 from mem.cli.client import Settings, resolve_settings
 
 app = typer.Typer(help="mem: portable semantic memory CLI.", no_args_is_help=True,
@@ -64,3 +64,8 @@ plugin_app.command("list")(plugin_cmds.plugin_list)
 plugin_app.command("update")(plugin_cmds.plugin_update)
 plugin_app.command("remove")(plugin_cmds.plugin_remove)
 app.add_typer(plugin_app, name="plugin")
+
+artifact_app = typer.Typer(help="Link research artifacts or include report images.")
+artifact_app.command("link")(artifact_cmds.link)
+artifact_app.command("include-image")(artifact_cmds.include_image)
+app.add_typer(artifact_app, name="artifact")

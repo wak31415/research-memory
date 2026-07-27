@@ -35,6 +35,7 @@ from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
 from mem.search import Locator, SearchFilters, SearchResult, _filter_clause, search as run_search
 from mem.slugs import unique_slug
+from mem.storage import open_artifact_store, open_storage_backend
 from mem.sync import SyncReport, _json_safe, index_entity, sync_vault
 from mem.traversal import Edge, traverse
 from mem.vault import Vault
@@ -138,6 +139,8 @@ class MemService:
                  plugins: bool = True):
         self.vault = Vault(vault_root)
         self.vault.mem_dir().mkdir(parents=True, exist_ok=True)
+        self.storage = open_storage_backend(self.vault)
+        self.artifact_store = open_artifact_store(self.vault)
         self.index = open_index(self.vault.mem_dir() / "index.db")
         self.ops = open_ops(self.vault.mem_dir() / "ops.db")
         self.events = EventBus(self.ops)
@@ -483,7 +486,8 @@ class MemService:
             row = get_entity(self.index, id_or_slug)  # id then slug -- NotFoundError
             if row is None:
                 raise NotFoundError(f"entity '{id_or_slug}' not found")
-            art_path = validate_artifact_path(self.vault.root, artifact.path)  # containment first
+            art_path = (validate_artifact_path(self.vault.root, artifact.path)
+                        if artifact.path is not None else None)
             blocks_path = (validate_artifact_path(self.vault.root, artifact.blocks)
                            if artifact.blocks is not None else None)
             if if_revision is None:
@@ -493,6 +497,8 @@ class MemService:
             before = compute_revision(current)  # file text is the revision authority
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # nothing written
+            if content is not None and art_path is None:
+                raise MemError("artifact bytes require a vault-relative path")
             if content is not None:  # bytes land BEFORE the manifest (readers never see a partial)
                 self.vault.atomic_write_bytes(art_path, content)
             if blocks_content is not None:
@@ -522,6 +528,33 @@ class MemService:
             result, _ = run_idempotent(self.ops, scope, "attach-artifact", idempotency_key,
                                        request, _run, SaveResult)
             return result
+
+    def link_artifact(self, id_or_slug: str, *, artifact: ArtifactDecl,
+                      if_revision: str | None = None, actor: str = "user",
+                      idempotency_key: str | None = None,
+                      scope: str = "local") -> SaveResult:
+        """Link existing file/directory/URI metadata without copying its contents."""
+        return self.attach_artifact(
+            id_or_slug, artifact=artifact, if_revision=if_revision, actor=actor,
+            idempotency_key=idempotency_key, scope=scope)
+
+    def include_image(self, id_or_slug: str, *, name: str, content: bytes,
+                      alt: str = "", media_type: str = "image/png",
+                      if_revision: str | None = None, actor: str = "user") -> SaveResult:
+        """Store a report image in the canonical backend and append its Markdown."""
+        with self._write_lock():
+            row = get_entity(self.index, id_or_slug)
+            if row is None:
+                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            current = self.storage.read(row.path)
+            if if_revision is None:
+                raise MemError("--if-revision is required to include an image")
+            if current.revision != if_revision:
+                raise RevisionMismatchError(if_revision, current.revision)
+            asset = self.storage.put_inline_asset(row.path, name, content, media_type)
+            markdown = f"![{alt}]({asset.markdown_url})"
+            return self._write_existing(row.id, None, _UNSET, markdown, _UNSET, _UNSET,
+                                        _UNSET, None, True, None, actor)
 
     def read_block(self, id_or_slug: str, artifact_id: str, block_id: str,
                    context: int = 0) -> BlockRead:

@@ -35,6 +35,9 @@ def _write(tmp_path, text):
 
 def test_missing_file_yields_all_defaults(tmp_path):
     cfg = load_config(tmp_path)
+    assert (cfg.storage.backend, cfg.storage.sync_interval_seconds) == ("file", 300)
+    assert cfg.storage.notion.parent_page_id_env == "NOTION_PARENT_PAGE_ID"
+    assert cfg.artifacts.backend == "local"
     assert cfg.vault.link_style == "wikilink"
     assert (cfg.server.host, cfg.server.port, cfg.server.token) == ("127.0.0.1", 6363, "")
     assert cfg.search.embedder == "local:bge-small-en-v1.5"

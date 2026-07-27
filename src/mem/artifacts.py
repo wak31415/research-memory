@@ -32,6 +32,15 @@ def _revision(vault_root: Path, path: str) -> str:
     return hashlib.sha256(resolved.read_bytes()).hexdigest() if resolved.exists() else ""
 
 
+def _decl_revision(vault_root: Path, artifact) -> str:
+    if artifact.path is None:
+        return artifact.revision or ""
+    resolved = validate_artifact_path(vault_root, artifact.path)
+    if resolved.is_dir():
+        return artifact.revision or ""
+    return _revision(vault_root, artifact.path)
+
+
 def index_artifacts(vault: Vault, conn: sqlite3.Connection, entity: Entity, row: EntityRow) -> None:
     """Rewrite the entity's declared-artifact rows inside index_entity's txn (never commits
     itself). Each artifact and any declared blocks sidecar gets its byte-derived revision."""
@@ -41,6 +50,6 @@ def index_artifacts(vault: Vault, conn: sqlite3.Connection, entity: Entity, row:
         conn.execute(
             "INSERT INTO artifacts (entity_id, artifact_id, role, path, media_type, "
             "revision, blocks_path, blocks_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (entity.id, a.id, a.role, a.path, a.media_type,
-             _revision(vault.root, a.path), a.blocks, blocks_revision),
+            (entity.id, a.id, a.role, a.location, a.media_type,
+             _decl_revision(vault.root, a), a.blocks, blocks_revision),
         )

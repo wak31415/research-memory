@@ -4,7 +4,7 @@ keys become typed fields, unknown top-level keys stay untouched as ``Entity.extr
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import BaseModel, ValidationError, field_validator, model_validator
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
@@ -32,9 +32,24 @@ class Relation(BaseModel):
 class ArtifactDecl(BaseModel):
     id: str
     role: str
-    path: str
+    path: str | None = None
+    uri: str | None = None
+    kind: str = "file"
     media_type: str = "text/markdown"
     blocks: str | None = None
+    revision: str | None = None
+
+    @model_validator(mode="after")
+    def _one_location(self):
+        if (self.path is None) == (self.uri is None):
+            raise ValueError("artifact requires exactly one of path or uri")
+        if self.kind not in {"file", "directory"}:
+            raise ValueError("artifact kind must be 'file' or 'directory'")
+        return self
+
+    @property
+    def location(self) -> str:
+        return self.path or self.uri or ""  # validated above
 
 class Provenance(BaseModel):
     writer: str = "user"
