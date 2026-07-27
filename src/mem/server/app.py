@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
                         NotFoundError, RevisionMismatchError, UnknownCategoryError)
+from mem.server.admin_routes import router as admin_router
 from mem.server.artifacts_routes import router as artifacts_router
 from mem.server.auth import require_auth
 from mem.server.entities import router as entities_router
@@ -54,5 +55,6 @@ def create_app(service: MemService) -> FastAPI:
     api.include_router(entities_router)   # entity routes inherit the auth gate
     api.include_router(search_router)     # list/search/relations routes, same auth gate
     api.include_router(artifacts_router)  # artifact/block/category routes, same auth gate
+    api.include_router(admin_router)      # /admin/sync, /admin/reindex, same auth gate
     app.include_router(api)
     return app

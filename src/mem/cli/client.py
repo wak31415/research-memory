@@ -4,9 +4,11 @@ flags > MEM_URL/MEM_TOKEN env > context file (walk-up .mem.yaml / .config/mem.ya
 create_app(service) -- real end-to-end, no sockets."""
 import os
 from collections.abc import Mapping
+from functools import wraps
 from pathlib import Path
 
 import httpx
+import typer
 from pydantic import BaseModel
 from ruamel.yaml import YAML
 
@@ -40,12 +42,16 @@ def load_context(path: Path) -> dict:
 
 def resolve_settings(url_flag: str | None = None, token_flag: str | None = None,
                      cwd: Path | None = None, env: Mapping[str, str] | None = None) -> Settings:
-    """token via env[token_env]; project comes ONLY from context; env defaults to os.environ."""
+    """token via env[token_env]; project comes ONLY from context; env defaults to os.environ.
+    Security: MEM_TOKEN is skipped when the URL came from a (possibly malicious) context file."""
     env = os.environ if env is None else env
     path = find_context_file(Path.cwd() if cwd is None else cwd)
     ctx = load_context(path) if path is not None else {}
-    url = url_flag or env.get("MEM_URL") or ctx.get("url") or _DEFAULT_URL
-    token = token_flag or env.get("MEM_TOKEN") or ""
+    env_url = env.get("MEM_URL")
+    url_from_context = not url_flag and not env_url and bool(ctx.get("url"))
+    url = url_flag or env_url or ctx.get("url") or _DEFAULT_URL
+    mem_token = "" if url_from_context else env.get("MEM_TOKEN") or ""
+    token = token_flag or mem_token
     if not token and ctx.get("token_env"):
         token = env.get(ctx["token_env"], "")  # indirection: file names the env var
     return Settings(url=url, token=token, project=ctx.get("project"))
@@ -71,3 +77,14 @@ def request(client: httpx.Client, method: str, path: str, *, json_body=None,
     if resp.status_code >= 400:
         raise CliError(1, f"error: {_detail(resp)}")
     return resp
+
+def cli_guard(fn):
+    """Turn a command's CliError into a stderr message + matching exit code (no traceback)."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except CliError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(exc.exit_code) from exc
+    return wrapped

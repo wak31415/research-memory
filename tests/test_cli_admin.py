@@ -1,0 +1,62 @@
+"""init/serve/status/sync/reindex CLI commands: init/serve are local vault
+ops; status/sync/reindex go through the in-process ASGI transport."""
+import json
+
+import pytest
+from typer.testing import CliRunner
+
+from mem.cli import admin
+from mem.cli.client import CliError
+from mem.cli.main import app
+from mem.service import MemService
+from mem.vault import Vault
+
+runner = CliRunner()
+
+def we(vault, rel):
+    vault.atomic_write(vault.root / rel, "---\nid: 01A\ncategory: paper\ntitle: T\ncreated: 2026-07-01T00:00:00Z\nupdated: 2026-07-01T00:00:00Z\n---\nbody\n")
+
+@pytest.fixture
+def service(tmp_path, cli_transport):  # a MemService already routed through the ASGI transport
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    yield svc
+    svc.close()
+
+def test_init_creates_vault_idempotently_and_supports_json(tmp_path):
+    target = tmp_path / "myvault"
+    result = runner.invoke(app, ["init", str(target)])
+    assert result.exit_code == 0 and str(target) in result.output
+    assert (target / ".mem" / "config.toml").exists() and runner.invoke(app, ["init", str(target)]).exit_code == 0
+    assert json.loads(runner.invoke(app, ["--json", "init", str(target)]).output) == {"vault_root": str(target)}
+
+def test_status_human_and_json(service):
+    assert "vault_root:" in runner.invoke(app, ["status"]).output
+    assert json.loads(runner.invoke(app, ["--json", "status"]).output) == service.status()
+
+@pytest.mark.parametrize("args", [["sync"], ["sync", "--rebuild"], ["reindex"]])
+def test_sync_and_reindex_report_externally_added_file(service, args):
+    we(service.vault, "papers/added.md")
+    data = json.loads((result := runner.invoke(app, ["--json", *args])).output)
+    assert result.exit_code == 0 and data["sync"]["added"] == data["reconcile"] == ["papers/added.md"]  # no prior head -> external, too
+
+def test_sync_human_output_shows_counts(service):
+    we(service.vault, "papers/added.md")
+    assert runner.invoke(app, ["sync"]).output.strip() == "added: 1\nupdated: 0\nremoved: 0\nunmanaged: 0\nerrors: 0"
+
+def test_serve_resolves_host_port_then_refuses_non_localhost_without_token(tmp_path, monkeypatch):
+    Vault.init(tmp_path / "vault")
+    captured = {}
+    monkeypatch.setattr(admin.uvicorn, "run", lambda a, **kw: captured.update(kw))
+    result = runner.invoke(app, ["serve", "--host", "127.0.0.1", "--port", "9999", "--vault", str(tmp_path / "vault")])
+    assert result.exit_code == 0 and captured == {"host": "127.0.0.1", "port": 9999}
+    monkeypatch.setattr(admin.uvicorn, "run", lambda a, **kw: pytest.fail("must not bind"))
+    result = runner.invoke(app, ["serve", "--host", "0.0.0.0", "--vault", str(tmp_path / "vault")])
+    assert result.exit_code == 1 and "token" in result.output.lower()
+
+def test_http_commands_map_clierror_to_matching_exit_code_without_traceback(monkeypatch):
+    result = runner.invoke(app, ["--url", "http://127.0.0.1:1", "status"])  # nothing listens there
+    assert result.exit_code == 2 and "cannot reach" in result.output and "Traceback" not in result.output
+    monkeypatch.setattr(admin, "request", lambda *a, **k: (_ for _ in ()).throw(CliError(1, "boom")))
+    result = runner.invoke(app, ["sync"])
+    assert result.exit_code == 1 and "boom" in result.output and "Traceback" not in result.output
