@@ -47,19 +47,25 @@ class EntityRow(BaseModel):
     mtime: float
 
 
+def wipe_index(conn: sqlite3.Connection) -> None:
+    """Drop and recreate every derived table, reasserting the schema version --
+    the clean slate a ``rebuild`` starts from (nothing in the index is truth)."""
+    for table in _TABLES:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    conn.executescript(_SCHEMA)
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+        (str(INDEX_SCHEMA_VERSION),),
+    )
+    conn.commit()
+
+
 def open_index(path: Path | str) -> sqlite3.Connection:
     conn = connect(path)
     conn.executescript(_SCHEMA)
     row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     if row is None or row["value"] != str(INDEX_SCHEMA_VERSION):
-        for table in _TABLES:
-            conn.execute(f"DROP TABLE IF EXISTS {table}")
-        conn.executescript(_SCHEMA)
-        conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
-            (str(INDEX_SCHEMA_VERSION),),
-        )
-        conn.commit()
+        wipe_index(conn)
     return conn
 
 

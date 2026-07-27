@@ -1,0 +1,100 @@
+"""Reconcile the derived index with the vault through ``index_entity`` (the seam
+later tasks extend); a malformed file is contained to ``report.errors``, never aborting."""
+import re
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from mem.entity import Entity, entity_from_document, format_ts
+from mem.errors import FrontmatterError
+from mem.frontmatter import Document, parse_document
+from mem.index_db import EntityRow, all_entities, delete_entity, upsert_entity, wipe_index
+from mem.revision import compute_revision
+from mem.vault import Vault
+
+_DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}-")
+
+
+class SyncReport(BaseModel):
+    added: list[str] = []
+    updated: list[str] = []
+    removed: list[str] = []          # entity ids of vanished files
+    unmanaged: list[str] = []        # md paths without valid id frontmatter
+    errors: list[str] = []           # "path: message"
+
+
+def _json_safe(v: Any) -> Any:
+    """Deep-convert ruamel nodes, datetimes, and dates to JSON-serializable primitives."""
+    if isinstance(v, dict):
+        return {k: _json_safe(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_json_safe(x) for x in v]
+    if isinstance(v, datetime):  # subclass of date -- must precede the date branch
+        return format_ts(v)
+    return v.isoformat() if isinstance(v, date) else v
+
+
+def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
+                 doc: Document, entity: Entity) -> EntityRow:
+    """Build and upsert one EntityRow. The single indexing seam (blocks/FTS/vectors)."""
+    stem = path.stem  # the filename is the human handle; drop the date prefix if dated
+    if vault.registry.get(entity.category).dated:
+        stem = _DATE_PREFIX.sub("", stem, count=1)
+    row = EntityRow(
+        id=entity.id, category=entity.category, slug=stem,
+        path=path.relative_to(vault.root).as_posix(),
+        title=entity.title, project=entity.project, status=entity.status,
+        created=format_ts(entity.created), updated=format_ts(entity.updated),
+        frontmatter=_json_safe(doc.frontmatter), tags=list(entity.tags),
+        revision=compute_revision(text), mtime=path.stat().st_mtime,
+    )
+    upsert_entity(conn, row)
+    return row
+
+
+def _post_scan(conn: sqlite3.Connection) -> None:
+    """Hook for Task 12: re-resolve pending relation targets. No-op in v1."""
+
+
+def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False) -> SyncReport:
+    report = SyncReport()
+    if rebuild:
+        wipe_index(conn)
+    prior = {r.id: r for r in all_entities(conn)}
+    seen: dict[str, str] = {}  # id -> vault-relative path; first by sorted path wins
+    for path in vault.entity_paths():
+        rel = path.relative_to(vault.root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        try:
+            doc = parse_document(text)
+        except FrontmatterError:
+            report.unmanaged.append(rel)
+            continue
+        if "id" not in doc.frontmatter:
+            report.unmanaged.append(rel)
+            continue
+        try:
+            entity = entity_from_document(doc)
+            vault.registry.get(entity.category)  # unknown category raises
+            if entity.id in seen:
+                report.errors.append(f"{rel}: duplicate id {entity.id} (kept {seen[entity.id]})")
+                continue
+            seen[entity.id] = rel
+            was = prior.get(entity.id)
+            if (not rebuild and was is not None and was.path == rel
+                    and was.mtime == path.stat().st_mtime
+                    and was.revision == compute_revision(text)):
+                continue  # unchanged: path + mtime + revision all match
+            index_entity(vault, conn, path, text, doc, entity)
+            (report.added if was is None else report.updated).append(rel)
+        except Exception as exc:  # containment: one bad file never aborts the scan
+            report.errors.append(f"{rel}: {exc}")
+            continue
+    for entity_id in sorted(prior.keys() - seen.keys()):
+        delete_entity(conn, entity_id)
+        report.removed.append(entity_id)
+    _post_scan(conn)
+    return report
