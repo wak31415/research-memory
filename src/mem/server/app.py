@@ -11,7 +11,8 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
-                        NotFoundError, RevisionMismatchError, UnknownCategoryError)
+                        NotFoundError, RevisionMismatchError, StorageConflictError,
+                        UnknownCategoryError)
 from mem.server.admin_routes import router as admin_router
 from mem.server.artifacts_routes import router as artifacts_router
 from mem.server.auth import require_auth
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 _ERROR_STATUS: dict[type[MemError], int] = {
     NotFoundError: 404,
     RevisionMismatchError: 412,   # stale If-Match / --if-revision
+    StorageConflictError: 412,
     EditMatchError: 422,          # patch didn't match the current body
     IdempotencyConflictError: 409,
     UnknownCategoryError: 400,
