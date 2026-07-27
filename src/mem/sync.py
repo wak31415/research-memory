@@ -12,6 +12,7 @@ from mem.entity import Entity, entity_from_document, format_ts
 from mem.errors import FrontmatterError
 from mem.frontmatter import Document, parse_document
 from mem.index_db import EntityRow, all_entities, delete_entity, upsert_entity, wipe_index
+from mem.relations import replace_relations, resolve_pending
 from mem.revision import compute_revision
 from mem.vault import Vault
 
@@ -52,11 +53,14 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
         revision=compute_revision(text), mtime=path.stat().st_mtime,
     )
     upsert_entity(conn, row)
+    replace_relations(conn, entity.id, entity, entity.body)
     return row
 
 
 def _post_scan(conn: sqlite3.Connection) -> None:
-    """Hook for Task 12: re-resolve pending relation targets. No-op in v1."""
+    """Re-resolve relation targets left dangling by an earlier sync -- e.g. a
+    wikilink to an entity that only gets created later in this walk or a future one."""
+    resolve_pending(conn)
 
 
 def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False) -> SyncReport:
