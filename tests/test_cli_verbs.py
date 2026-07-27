@@ -97,3 +97,29 @@ def test_save_idempotency_key_lands_as_header_and_replays(service):
     a = _js("-m", "once", "--idempotency-key", "k1")
     b = _js("-m", "once", "--idempotency-key", "k1")  # same key + request -> server replay
     assert a["id"] == b["id"] and len(list(service.vault.root.rglob("*.md"))) == 1
+
+ARTS = ("artifacts:\n  - id: fulltext\n    role: full-text\n    path: _ft/a.txt\n"
+        "    media_type: text/plain\n    blocks: _ft/a.blocks.jsonl\n")
+SIDE = (b'{"id":"b0","text":"only","section_path":["S"],"page":1}\n'
+        b'{"id":"b1","text":"next","section_path":["S"],"page":1}\n')
+
+def test_read_artifact_and_block_routes(service):
+    v = service.vault
+    (v.root / "_ft").mkdir()
+    (v.root / "_ft/a.txt").write_text("full text\n")
+    (v.root / "_ft/a.blocks.jsonl").write_bytes(SIDE)
+    v.atomic_write(v.root / "papers/a.md", f"---\nid: 01A\ncategory: paper\ntitle: A\n"
+                   f"created: 2026-07-01T00:00:00Z\nupdated: 2026-07-01T00:00:00Z\n{ARTS}---\nbody\n")
+    service.sync()
+    art = json.loads(runner.invoke(app, ["--json", "read", "01A", "--artifact", "fulltext"]).output)
+    assert art["text"] == "full text\n"
+    assert "full text" in runner.invoke(app, ["read", "01A", "--artifact", "fulltext"]).output
+    blk = json.loads(runner.invoke(
+        app, ["--json", "read", "01A", "--artifact", "fulltext", "--block", "b0"]).output)
+    assert blk["block"]["text"] == "only" and blk["locator"]["block_id"] == "b0"
+    human = runner.invoke(app, ["read", "01A", "--artifact", "fulltext", "--block", "b0",
+                                "--context", "1"]).output
+    assert "b0" in human and "only" in human and "  ~ next" in human  # context sibling text
+
+def test_read_block_without_artifact_errors(service):
+    assert runner.invoke(app, ["read", "01A", "--block", "b0"]).exit_code != 0

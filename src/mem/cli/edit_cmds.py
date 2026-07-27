@@ -1,0 +1,70 @@
+"""edit/link/forget: revision-guarded server routes, errors verbatim; category add is LOCAL-ONLY."""
+import re
+import tomllib
+from pathlib import Path
+
+import typer
+
+from mem.cli.client import CliError, cli_guard
+from mem.cli.verbs import _call, _q
+from mem.config import load_config
+
+_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")  # name/folder/status tokens: safe to splice into TOML
+
+@cli_guard
+def edit(ctx: typer.Context, id: str = typer.Argument(...),
+         replace: tuple[str, str] = typer.Option((None, None), "--replace"),
+         if_revision: str = typer.Option(None, "--if-revision"),
+         idempotency_key: str = typer.Option(None, "--idempotency-key")) -> None:
+    old, new = replace
+    headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
+                    "Idempotency-Key": idempotency_key})
+    _call(ctx, "PATCH", f"/entities/{id}", lambda d: f"{d['id']} rev {d['revision'][:12]}",
+          json_body={"old_string": old, "new_string": new}, headers=headers)
+
+@cli_guard
+def link(ctx: typer.Context, a: str = typer.Argument(...), b: str = typer.Argument(...),
+         type: str = typer.Option("relates-to", "--type"),
+         remove: bool = typer.Option(False, "--remove"),
+         if_revision: str = typer.Option(None, "--if-revision")) -> None:
+    headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None})
+    _call(ctx, "POST", "/relations", lambda d: f"{d['id']} rev {d['revision'][:12]}",
+          json_body={"source": a, "target": b, "type": type, "remove": remove}, headers=headers)
+
+@cli_guard
+def forget(ctx: typer.Context, id: str = typer.Argument(...),
+          if_revision: str = typer.Option(None, "--if-revision")) -> None:
+    headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None})
+    _call(ctx, "DELETE", f"/entities/{id}", lambda d: f"{d['id']} deleted={d['deleted']}",
+          headers=headers)
+
+@cli_guard
+def category_list(ctx: typer.Context) -> None:
+    _call(ctx, "GET", "/categories", lambda cs: "\n".join(
+        f"{c['name']:<12} {c['folder']:<14} dated={c['dated']} external={c['external']} "
+        f"status={','.join(c['status'] or [])}" for c in cs))
+
+@cli_guard
+def category_add(ctx: typer.Context, name: str = typer.Argument(...),
+                 status: str = typer.Option(None, "--status"),
+                 dated: bool = typer.Option(False, "--dated"),
+                 external: bool = typer.Option(False, "--external"),
+                 folder: str = typer.Option(None, "--folder"),
+                 vault: Path = typer.Option(Path("."), "--vault")) -> None:
+    from mem.cli.main import out
+    config_path = vault / ".mem" / "config.toml"
+    if not config_path.exists():
+        raise CliError(1, f"error: no vault at {vault}; run 'mem init' first")
+    tokens = [name, folder, *(status.split(",") if status else [])]
+    if (bad := next((t for t in tokens if t and not _SLUG.match(t)), None)):
+        raise CliError(1, f"error: invalid category token '{bad}' (slug chars only)")
+    if name in tomllib.loads(config_path.read_text()).get("categories", {}):
+        raise CliError(1, f"error: Category '{name}' is already declared")
+    traits = {"folder": folder and f'"{folder}"', "dated": dated and "true", "external": external and "true",
+             "status": status and "[" + ", ".join(f'"{s}"' for s in status.split(",")) + "]"}
+    body = "".join(f"{k} = {v}\n" for k, v in traits.items() if v)
+    with config_path.open("a", encoding="utf-8") as f:
+        f.write(f"\n[categories.{name}]\n{body}")
+    load_config(vault)  # belt-and-braces: unreachable once the slug guard above holds
+    out(ctx, {"name": name, "added": True, "hint": "restart the server to pick it up"},
+       lambda d: f"added category '{d['name']}'; {d['hint']}")

@@ -35,6 +35,12 @@ def _link(spec):
     return [target, reltype or "relates-to"]
 
 def _read_human(d):
+    if "block" in d:
+        b, loc = d["block"], d["locator"]
+        ctx = "".join(f"\n  ~ {s['text']}" for s in d.get("context") or [])
+        return f"{loc['entity_id']}/{loc['artifact_id']}#{b['block_id']}\n{b['text']}{ctx}"
+    if "media_type" in d:
+        return f"{d['path']} ({d['media_type']}) rev {d['revision'][:12]}\n{d['text']}"
     links = "".join(f"\nlink: {e['type']} -> {e['target']}" for e in d.get("links") or [])
     return (f"{d['id']} {d['category']}/{d['slug']} rev {d['revision'][:12]}\n"
             f"{d['title']}{links}\n\n{d['body']}")
@@ -90,6 +96,16 @@ def list_(ctx: typer.Context, category: str = typer.Argument(None),
 def read(ctx: typer.Context, id_or_slug: str = typer.Argument(...),
          with_links: bool = typer.Option(False, "--with-links"),
          direction: str = typer.Option("both", "--direction"), rel: str = typer.Option(None, "--rel"),
-         depth: int = typer.Option(1, "--depth")) -> None:
-    params = _q(with_links=with_links or None, direction=direction, rel=rel, depth=depth)
-    _call(ctx, "GET", f"/entities/{id_or_slug}", _read_human, params=params)
+         depth: int = typer.Option(1, "--depth"),
+         artifact: str = typer.Option(None, "--artifact"),
+         block: str = typer.Option(None, "--block"), context: int = typer.Option(0, "--context")) -> None:
+    if block and not artifact:
+        raise typer.BadParameter("--block requires --artifact", param_hint="--block")
+    if artifact and block:
+        path, params = f"/entities/{id_or_slug}/artifacts/{artifact}/blocks/{block}", {"context": context}
+    elif artifact:
+        path, params = f"/entities/{id_or_slug}/artifacts/{artifact}", {}
+    else:
+        path = f"/entities/{id_or_slug}"
+        params = _q(with_links=with_links or None, direction=direction, rel=rel, depth=depth)
+    _call(ctx, "GET", path, _read_human, params=params)
