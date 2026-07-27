@@ -35,7 +35,7 @@ from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
 from mem.search import Locator, SearchFilters, SearchResult, _filter_clause, search as run_search
 from mem.slugs import unique_slug
-from mem.storage import open_artifact_store, open_storage_backend
+from mem.storage import FileStorageBackend, open_artifact_store, open_storage_backend
 from mem.sync import SyncReport, _json_safe, index_entity, sync_backend
 from mem.traversal import Edge, traverse
 from mem.vault import Vault
@@ -245,8 +245,8 @@ class MemService:
         if row is None:
             raise NotFoundError(f"entity '{id}' not found")
         path = self.vault.root / row.path
-        current = path.read_text(encoding="utf-8")
-        before = compute_revision(current)  # current file text is the revision authority
+        stored = self.storage.read(row.path)
+        current, before = stored.content or "", stored.revision
         doc = parse_document(current)
         entity = entity_from_document(doc)
         if append:
@@ -305,8 +305,8 @@ class MemService:
             if if_revision is None:
                 raise MemError("--if-revision is required to edit")
             path = self.vault.root / row.path
-            current = path.read_text(encoding="utf-8")
-            before = compute_revision(current)  # file text is the revision authority
+            stored = self.storage.read(row.path)
+            current, before = stored.content or "", stored.revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # before any matching
             doc = parse_document(current)
@@ -343,8 +343,8 @@ class MemService:
             if target_row is None:
                 raise NotFoundError(f"link target '{target}' not found")
             path = self.vault.root / row.path
-            current = path.read_text(encoding="utf-8")
-            before = compute_revision(current)  # file text is the revision authority
+            stored = self.storage.read(row.path)
+            current, before = stored.content or "", stored.revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # nothing written
             doc = parse_document(current)
@@ -391,13 +391,13 @@ class MemService:
             if row is None:
                 raise NotFoundError(f"entity '{id_or_slug}' not found")
             path = self.vault.root / row.path
-            before = compute_revision(path.read_text(encoding="utf-8"))
+            before = self.storage.read(row.path).revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # nothing deleted
             op_id = record_op(self.ops, actor=actor, op="entity.forget", entity_id=row.id,
                               before_revision=before, detail={"path": row.path, "slug": row.slug})
             try:
-                self.vault.delete(path)
+                self.storage.delete(row.path, before)
             except Exception:
                 mark_op(self.ops, op_id, "failed")  # file never removed
                 raise
@@ -424,13 +424,14 @@ class MemService:
         row = get_entity(self.index, id_or_slug)  # id then slug
         if row is None:
             raise NotFoundError(f"entity '{id_or_slug}' not found")
-        text = (self.vault.root / row.path).read_text(encoding="utf-8")
+        stored = self.storage.read(row.path)
+        text = stored.content or ""
         doc = parse_document(text)
         entity = entity_from_document(doc)
         links = (traverse(self.index, entity.id, direction, [rel] if rel else None, depth)
                 if with_links else None)
         return ReadResult(id=entity.id, slug=row.slug, category=entity.category,
-                          title=entity.title, revision=compute_revision(text),
+                          title=entity.title, revision=stored.revision,
                           project=entity.project, tags=entity.tags, status=entity.status,
                           created=format_ts(entity.created), updated=format_ts(entity.updated),
                           body=entity.body, frontmatter=_json_safe(doc.frontmatter), links=links)
@@ -494,8 +495,8 @@ class MemService:
             if if_revision is None:
                 raise MemError("--if-revision is required to attach an artifact")
             path = self.vault.root / row.path
-            current = path.read_text(encoding="utf-8")
-            before = compute_revision(current)  # file text is the revision authority
+            stored = self.storage.read(row.path)
+            current, before = stored.content or "", stored.revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # nothing written
             if content is not None and art_path is None:
@@ -630,16 +631,23 @@ class MemService:
         completed idempotency response (a same-key retry replays; sync heals the index).
         Event emits after op-applied + head (per spec §7 ordering), before the index leg."""
         try:
-            self.vault.atomic_write(path, text)
+            if created:
+                stored = self.storage.create(rel, text)
+            else:
+                current = self.storage.read(rel)
+                stored = self.storage.replace(rel, text, current.revision)
         except Exception:
             mark_op(self.ops, op_id, "failed")  # file never landed -> genuine failure, re-raise
             raise
         mark_op(self.ops, op_id, "applied")
+        revision = stored.revision
         set_head(self.ops, entity.id, rel, revision)
         self.events.emit("entity.saved", {"id": entity.id, "slug": slug, "category": entity.category,
                                           "revision": revision, "created": created, "actor": actor})
         try:
-            index_entity(self.vault, self.index, path, text, doc, entity, self.embedder)
+            kwargs = {} if isinstance(self.storage, FileStorageBackend) else {
+                "ref": rel, "mtime": 0, "backend_revision": revision}
+            index_entity(self.vault, self.index, path, text, doc, entity, self.embedder, **kwargs)
         except Exception:
             self.index.rollback()  # durable write landed; op stays applied, sync heals
             logger.warning("index leg failed for %s; op applied, sync will heal", entity.id,
