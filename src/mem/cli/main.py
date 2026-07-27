@@ -6,7 +6,8 @@ from dataclasses import dataclass
 
 import typer
 
-from mem.cli import action, admin, artifact_cmds, edit_cmds, plugin_cmds, schema_cmds, verbs
+from mem.cli import (action, admin, artifact_cmds, backend_cmds, edit_cmds,
+                     plugin_cmds, schema_cmds, verbs)
 from mem.cli.client import Settings, resolve_settings
 
 app = typer.Typer(help="mem: portable semantic memory CLI.", no_args_is_help=True,
@@ -82,3 +83,8 @@ artifact_app = typer.Typer(help="Link research artifacts or include report image
 artifact_app.command("link")(artifact_cmds.link)
 artifact_app.command("include-image")(artifact_cmds.include_image)
 app.add_typer(artifact_app, name="artifact")
+
+backend_app = typer.Typer(help="Storage backend migration commands.")
+backend_app.command("migrate")(backend_cmds.migrate)
+backend_app.command("cleanup")(backend_cmds.cleanup)
+app.add_typer(backend_app, name="backend")
