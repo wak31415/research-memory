@@ -1,0 +1,82 @@
+import pytest
+from pydantic import ValidationError
+
+from mem.config import DEFAULT_CONFIG_TOML, load_config
+
+FULL_TOML = """
+[vault]
+link_style = "markdown"
+
+[server]
+host = "0.0.0.0"
+port = 9999
+token = "secret"
+
+[search]
+embedder = "openai:text-embedding-3-small"
+
+[relations]
+suggested = ["custom"]
+max_traversal_depth = 3
+
+[categories.problem]
+status = ["open", "resolved"]
+
+[plugin.zotero]
+library_id = "1234567"
+api_key_env = "ZOTERO_API_KEY"
+"""
+
+def _write(tmp_path, text):
+    mem_dir = tmp_path / ".mem"
+    mem_dir.mkdir()
+    (mem_dir / "config.toml").write_text(text)
+    return tmp_path
+
+def test_missing_file_yields_all_defaults(tmp_path):
+    cfg = load_config(tmp_path)
+    assert cfg.vault.link_style == "wikilink"
+    assert (cfg.server.host, cfg.server.port, cfg.server.token) == ("127.0.0.1", 6363, "")
+    assert cfg.search.embedder == "local:bge-small-en-v1.5"
+    assert cfg.relations.suggested == [
+        "addresses", "tests", "resolves", "based-on", "references", "relates-to",
+    ]
+    assert cfg.relations.max_traversal_depth == 5
+    assert cfg.categories == {} and cfg.plugin == {}
+
+def test_full_parse_every_section_and_plugin_passthrough(tmp_path):
+    root = _write(tmp_path, FULL_TOML)
+    cfg = load_config(root)
+    assert cfg.vault.link_style == "markdown"
+    assert (cfg.server.host, cfg.server.port, cfg.server.token) == ("0.0.0.0", 9999, "secret")
+    assert cfg.search.embedder == "openai:text-embedding-3-small"
+    assert cfg.relations.suggested == ["custom"] and cfg.relations.max_traversal_depth == 3
+    assert cfg.categories["problem"] == {"status": ["open", "resolved"]}
+    assert cfg.plugin["zotero"] == {"library_id": "1234567", "api_key_env": "ZOTERO_API_KEY"}
+
+def test_default_config_toml_round_trips_to_defaults_and_presets(tmp_path):
+    root = _write(tmp_path, DEFAULT_CONFIG_TOML)
+    cfg = load_config(root)
+    assert cfg.vault.link_style == "wikilink"
+    assert cfg.server.port == 6363
+    assert cfg.plugin == {}
+    assert set(cfg.categories) == {"problem", "bug", "hypothesis", "experiment", "paper", "dataset"}
+    assert cfg.categories["problem"] == {"status": ["open", "resolved"]}
+    assert cfg.categories["bug"] == {"status": ["open", "fixed"]}
+    assert cfg.categories["hypothesis"] == {
+        "status": ["untested", "testing", "supported", "refuted"], "folder": "hypotheses",
+    }
+    assert cfg.categories["experiment"] == {"dated": True}
+    assert cfg.categories["paper"] == {"external": True}
+    assert cfg.categories["dataset"] == {"external": True}
+
+def test_invalid_port_raises_validation_error(tmp_path):
+    _write(tmp_path, '[server]\nport = "abc"\n')
+    with pytest.raises(ValidationError):
+        load_config(tmp_path)
+
+def test_unknown_keys_ignored(tmp_path):
+    _write(tmp_path, '[vault]\nlink_style = "wikilink"\nbogus = "nope"\n')
+    cfg = load_config(tmp_path)
+    assert cfg.vault.link_style == "wikilink"
+    assert not hasattr(cfg.vault, "bogus")
