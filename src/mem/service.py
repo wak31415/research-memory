@@ -216,7 +216,8 @@ class MemService:
                     pass
             report = sync_backend(
                 self.vault, self.storage, self.index, rebuild=rebuild,
-                embedder=self.embedder, cursor=cursor)
+                embedder=self.embedder, cursor=cursor,
+                artifact_store=self.artifact_store)
             if report.next_cursor is not None and not report.errors:
                 self.vault.atomic_write(cursor_path, report.next_cursor)
             return report, absorb_external(self.vault, self.index, self.ops, report)
@@ -754,7 +755,8 @@ class MemService:
                 "ref": rel, "mtime": 0, "backend_revision": revision}
             index_entity(
                 self.vault, self.index, path, canonical_text, canonical_doc,
-                canonical_entity, self.embedder, **kwargs)
+                canonical_entity, self.embedder,
+                artifact_store=self.artifact_store, **kwargs)
         except Exception:
             self.index.rollback()  # durable write landed; op stays applied, sync heals
             logger.warning("index leg failed for %s; op applied, sync will heal", entity.id,

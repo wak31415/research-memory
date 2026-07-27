@@ -32,7 +32,12 @@ def _revision(vault_root: Path, path: str) -> str:
     return hashlib.sha256(resolved.read_bytes()).hexdigest() if resolved.exists() else ""
 
 
-def _decl_revision(vault_root: Path, artifact) -> str:
+def _decl_revision(vault_root: Path, artifact, artifact_store=None) -> str:
+    if artifact.uri is not None and artifact.uri.startswith("artifact:") and artifact_store:
+        try:
+            return artifact_store.stat(artifact.uri.removeprefix("artifact:")).revision
+        except Exception:
+            return artifact.revision or ""
     if artifact.path is None:
         return artifact.revision or ""
     resolved = validate_artifact_path(vault_root, artifact.path)
@@ -41,7 +46,54 @@ def _decl_revision(vault_root: Path, artifact) -> str:
     return _revision(vault_root, artifact.path)
 
 
-def index_artifacts(vault: Vault, conn: sqlite3.Connection, entity: Entity, row: EntityRow) -> None:
+def artifact_revisions(vault: Vault, entity: Entity, artifact_store=None) -> dict[str, tuple[str, str]]:
+    """Return live artifact/sidecar revisions without mutating the derived index."""
+    return {
+        artifact.id: (
+            _decl_revision(vault.root, artifact, artifact_store),
+            _revision(vault.root, artifact.blocks) if artifact.blocks is not None else "",
+        )
+        for artifact in entity.artifacts
+    }
+
+
+def artifacts_changed(vault: Vault, conn: sqlite3.Connection, entity: Entity,
+                      artifact_store=None) -> bool:
+    indexed = {
+        row["artifact_id"]: (row["revision"], row["blocks_revision"])
+        for row in conn.execute(
+            "SELECT artifact_id, revision, blocks_revision FROM artifacts "
+            "WHERE entity_id = ?", (entity.id,)).fetchall()
+    }
+    return indexed != artifact_revisions(vault, entity, artifact_store)
+
+
+def indexed_artifacts_changed(vault: Vault, conn: sqlite3.Connection, entity_id: str,
+                              artifact_store=None) -> bool:
+    """Check live revisions using only declarations already in the derived index."""
+    for row in conn.execute(
+        "SELECT path, revision, blocks_path, blocks_revision FROM artifacts "
+        "WHERE entity_id = ?", (entity_id,)).fetchall():
+        location = row["path"]
+        if location.startswith("artifact:") and artifact_store is not None:
+            try:
+                revision = artifact_store.stat(
+                    location.removeprefix("artifact:")).revision
+            except Exception:
+                revision = row["revision"]
+        elif "://" in location:
+            revision = row["revision"]
+        else:
+            revision = _revision(vault.root, location)
+        blocks_revision = (
+            _revision(vault.root, row["blocks_path"]) if row["blocks_path"] else "")
+        if (revision, blocks_revision) != (row["revision"], row["blocks_revision"]):
+            return True
+    return False
+
+
+def index_artifacts(vault: Vault, conn: sqlite3.Connection, entity: Entity, row: EntityRow,
+                    artifact_store=None) -> None:
     """Rewrite the entity's declared-artifact rows inside index_entity's txn (never commits
     itself). Each artifact and any declared blocks sidecar gets its byte-derived revision."""
     conn.execute("DELETE FROM artifacts WHERE entity_id = ?", (entity.id,))
@@ -51,5 +103,5 @@ def index_artifacts(vault: Vault, conn: sqlite3.Connection, entity: Entity, row:
             "INSERT INTO artifacts (entity_id, artifact_id, role, path, media_type, "
             "revision, blocks_path, blocks_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (entity.id, a.id, a.role, a.location, a.media_type,
-             _decl_revision(vault.root, a), a.blocks, blocks_revision),
+             _decl_revision(vault.root, a, artifact_store), a.blocks, blocks_revision),
         )

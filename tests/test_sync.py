@@ -1,3 +1,5 @@
+import hashlib
+
 from mem.fts import search_keyword
 from mem.embed.fake import FakeEmbedder
 from mem.index_db import all_entities, get_entity
@@ -170,6 +172,38 @@ def test_service_persists_cursor_only_after_successful_batch(tmp_path):
         assert backend.cursors == [None, "cursor-1"]
     finally:
         service.close()
+
+
+def test_backend_sync_reindexes_changed_artifact_store_revision(vault, index_conn):
+    from mem.storage import LocalArtifactStore
+
+    store = LocalArtifactStore(vault)
+    info = store.put("remote/fulltext", b"v1", "text/plain")
+    text = ("---\nid: 01A\ncategory: paper\ntitle: Remote\n"
+            "created: 2026-07-01T00:00:00Z\nupdated: 2026-07-01T00:00:00Z\n"
+            "artifacts:\n  - id: fulltext\n    role: full-text\n"
+            f"    uri: artifact:remote/fulltext\n    revision: {info.revision}\n"
+            "---\nremote\n")
+
+    class Backend:
+        reads = 0
+
+        def scan(self, cursor=None):
+            return [StoredContent("remote/a", "entity-r1")]
+
+        def read(self, ref):
+            self.reads += 1
+            return StoredContent(ref, "entity-r1", text)
+
+    backend = Backend()
+    sync_backend(vault, backend, index_conn, artifact_store=store)
+    assert backend.reads == 1
+    store.put("remote/fulltext", b"v2", "text/plain")
+    report = sync_backend(vault, backend, index_conn, artifact_store=store)
+    assert report.updated == ["remote/a"] and backend.reads == 2
+    row = index_conn.execute(
+        "SELECT revision FROM artifacts WHERE entity_id='01A'").fetchone()
+    assert row["revision"] == hashlib.sha256(b"v2").hexdigest()
 
 
 def test_rename_updates_path_then_delete_removes_by_id(vault, index_conn):

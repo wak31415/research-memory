@@ -8,7 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from mem.artifacts import index_artifacts, validate_artifact_path
+from mem.artifacts import (artifacts_changed, index_artifacts,
+                           indexed_artifacts_changed, validate_artifact_path)
 from mem.blocks import replace_body_blocks
 from mem.blocks_v1 import ingest_sidecar_blocks
 from mem.embed import Embedder
@@ -54,7 +55,7 @@ def _embed_rows(conn: sqlite3.Connection, embedder: Embedder, sql: str, params: 
 def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
                  doc: Document, entity: Entity, embedder: Embedder | None = None,
                  *, ref: str | None = None, mtime: float | None = None,
-                 backend_revision: str | None = None) -> EntityRow:
+                 backend_revision: str | None = None, artifact_store=None) -> EntityRow:
     """Build and upsert one EntityRow. The single indexing seam (blocks/FTS/vectors)."""
     stem = path.stem  # the filename is the human handle; drop the date prefix if dated
     if vault.registry.get(entity.category).dated:
@@ -79,7 +80,8 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
     if embedder is not None:
         _embed_rows(conn, embedder, f"SELECT rowid, context, text FROM blocks WHERE {where}",
                     (entity.id,))
-    index_artifacts(vault, conn, entity, row)  # declared artifacts, still inside this txn
+    index_artifacts(
+        vault, conn, entity, row, artifact_store)  # declared artifacts, still inside this txn
     declared = {a["artifact_id"] for a in conn.execute(  # currently declares a live sidecar
         "SELECT artifact_id FROM artifacts WHERE entity_id = ? AND blocks_path IS NOT NULL",
         (entity.id,)).fetchall()}
@@ -104,7 +106,7 @@ def _post_scan(conn: sqlite3.Connection) -> None:
 
 
 def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
-               embedder: Embedder | None = None) -> SyncReport:
+               embedder: Embedder | None = None, artifact_store=None) -> SyncReport:
     report = SyncReport()
     if rebuild:
         wipe_index(conn)
@@ -140,9 +142,12 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
             was = prior.get(entity.id)
             if (not rebuild and was is not None and was.path == rel
                     and was.mtime == path.stat().st_mtime
-                    and was.revision == compute_revision(text)):
+                    and was.revision == compute_revision(text)
+                    and not artifacts_changed(vault, conn, entity, artifact_store)):
                 continue  # unchanged: path + mtime + revision all match
-            index_entity(vault, conn, path, text, doc, entity, embedder)
+            index_entity(
+                vault, conn, path, text, doc, entity, embedder,
+                artifact_store=artifact_store)
             (report.added if was is None else report.updated).append(rel)
         except Exception as exc:  # containment: one bad file never aborts the scan
             conn.rollback()  # discard the half-built entity so its partial rows never commit
@@ -168,10 +173,11 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
 
 
 def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool = False,
-                 embedder: Embedder | None = None, cursor: str | None = None) -> SyncReport:
+                 embedder: Embedder | None = None, cursor: str | None = None,
+                 artifact_store=None) -> SyncReport:
     """Incrementally reconcile any canonical backend into the derived index."""
     if isinstance(backend, __import__("mem.storage", fromlist=["FileStorageBackend"]).FileStorageBackend):
-        return sync_vault(vault, conn, rebuild, embedder)
+        return sync_vault(vault, conn, rebuild, embedder, artifact_store)
     report = SyncReport()
     if rebuild:
         wipe_index(conn)
@@ -198,8 +204,12 @@ def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool 
                 report.removed.append(old.id)
             continue
         if old is not None and old.revision == item.revision and not rebuild:
-            seen.add(old.id)
-            continue
+            if indexed_artifacts_changed(
+                    vault, conn, old.id, artifact_store):
+                old = None  # fetch and reindex below
+            else:
+                seen.add(old.id)
+                continue
         try:
             stored = backend.read(item.ref)
             doc = parse_document(stored.content or "")
@@ -214,7 +224,7 @@ def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool 
             seen.add(entity.id)
             index_entity(vault, conn, Path(item.ref), stored.content or "", doc, entity,
                          embedder, ref=item.ref, mtime=0,
-                         backend_revision=stored.revision)
+                         backend_revision=stored.revision, artifact_store=artifact_store)
             (report.added if entity.id not in prior else report.updated).append(item.ref)
         except Exception as exc:
             conn.rollback()
