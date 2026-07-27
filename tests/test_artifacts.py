@@ -3,6 +3,7 @@ import hashlib
 import pytest
 
 from mem.artifacts import validate_artifact_path
+from mem.entity import ArtifactDecl
 from mem.errors import MemError, NotFoundError
 from mem.index_db import get_entity
 from mem.service import MemService
@@ -114,3 +115,21 @@ def test_read_undeclared_artifact_raises_notfound(svc):
     svc.sync()
     with pytest.raises(NotFoundError):
         svc.read_artifact("01A", "nope")
+
+
+def test_read_artifact_uri_uses_configured_store(svc):
+    saved = svc.save(category="paper", title="Stored", body="body")
+    info = svc.artifact_store.put(
+        "papers/stored/full-text.md", b"canonical stored text\n", "text/markdown")
+    decl = ArtifactDecl(
+        id="fulltext", role="full-text",
+        uri="artifact:papers/stored/full-text.md", revision=info.revision,
+        media_type="text/markdown",
+    )
+    svc.link_artifact(saved.id, artifact=decl, if_revision=saved.revision)
+
+    got = svc.read_artifact(saved.id, "fulltext")
+
+    assert got.path == "artifact:papers/stored/full-text.md"
+    assert got.text == "canonical stored text\n"
+    assert got.revision == svc.artifact_store.stat("papers/stored/full-text.md").revision

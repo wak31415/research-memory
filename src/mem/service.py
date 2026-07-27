@@ -526,9 +526,11 @@ class MemService:
                 else {"repaired": [], "legacy_retained": True})
 
     def read_artifact(self, id_or_slug: str, artifact_id: str) -> ArtifactContent:
-        """Fetch a declared artifact's content + index-derived revision (entity resolved
-        id-then-slug). NotFoundError for an unknown entity, an undeclared artifact id, or
-        a declared file that is missing on disk."""
+        """Fetch a declared artifact through its owning store.
+
+        ``artifact:<ref>`` declarations resolve through the configured
+        :class:`ArtifactStore`; vault-relative paths retain the legacy file behavior.
+        """
         row = get_entity(self.index, id_or_slug)  # id then slug
         if row is None:
             raise NotFoundError(f"entity '{id_or_slug}' not found")
@@ -537,10 +539,25 @@ class MemService:
             "WHERE entity_id = ? AND artifact_id = ?", (row.id, artifact_id)).fetchone()
         if art is None:
             raise NotFoundError(f"artifact '{artifact_id}' not declared on '{id_or_slug}'")
-        full = validate_artifact_path(self.vault.root, art["path"])
+        location = art["path"]
+        if location.startswith("artifact:"):
+            ref = location.removeprefix("artifact:")
+            info = self.artifact_store.stat(ref)
+            with self.artifact_store.open(ref) as stream:
+                content = stream.read()
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise MemError(
+                    f"artifact '{artifact_id}' is binary; use ArtifactStore.open"
+                ) from exc
+            return ArtifactContent(
+                path=location, media_type=info.media_type,
+                revision=info.revision, text=text)
+        full = validate_artifact_path(self.vault.root, location)
         if not full.exists():
-            raise NotFoundError(f"artifact file missing: {art['path']}")
-        return ArtifactContent(path=art["path"], media_type=art["media_type"],
+            raise NotFoundError(f"artifact file missing: {location}")
+        return ArtifactContent(path=location, media_type=art["media_type"],
                                revision=art["revision"], text=full.read_text(encoding="utf-8"))
 
     def attach_artifact(self, id_or_slug: str, *, artifact: ArtifactDecl,
