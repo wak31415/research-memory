@@ -5,7 +5,7 @@ import pytest
 from mem.embed.fake import FakeEmbedder
 from mem.errors import MemError
 from mem.index_db import get_entity
-from mem.search import parse_since, search
+from mem.search import SearchFilters, parse_since, search
 from mem.sync import sync_vault
 
 NOW = datetime(2026, 7, 21, tzinfo=UTC)
@@ -62,6 +62,25 @@ def test_hybrid_fuses_semantic_plant_and_logs(corpus):
     p = log[0]
     assert p["query"] and p["keyword"] >= 1 and p["vector"] >= 1
     assert p["returned"] == [r.entity_id for r in res] and isinstance(p["fused"], list)
+
+
+@pytest.mark.parametrize("kw,expected", [
+    ({"categories": ["bug"]}, {"01B1", "01B2"}),
+    ({"categories": ["paper", "experiment"]}, {"01P1", "01P2", "01X1", "01X2"}),
+    ({"tags": ["ml", "nlp"]}, {"01P2"}),                                   # AND semantics
+    ({"tags": ["ml"]}, {"01P1", "01P2", "01B1"}),
+    ({"project": "castle"}, {"01P1", "01P2", "01B1", "01X1", "01X2"}),     # +project-less, exact
+    ({"all_projects": True}, {"01P1", "01P2", "01B1", "01B2", "01X1", "01X2"}),
+    ({"project": "castledata"}, {"01P1", "01B2"}),                         # explicit, exact +null
+    ({"status": "open"}, {"01B1"}),
+    ({"since": "2w"}, {"01B2", "01X1"}),                                   # created >= 2026-07-07
+    ({"linked_to": "01P1"}, {"01P2"}),                                     # X is edge target
+    ({"linked_to": "01P2"}, {"01P1"}),                                     # X is edge source
+    ({"linked_to": "01P1", "rel": "references"}, {"01P2"}),                # with rel type
+])
+def test_filters_narrow_result_set(corpus, kw, expected):
+    res = search(corpus, "widget", filters=SearchFilters(**kw), now=NOW)
+    assert {r.entity_id for r in res} == expected
 
 
 def test_recency_newer_dated_outranks_older(corpus):
