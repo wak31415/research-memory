@@ -32,11 +32,12 @@ def build_mcp(service: MemService) -> FastMCP:
              project: str | None = None, tags: list[str] | None = None,
              links: list[tuple[str, str]] | None = None, status: str | None = None,
              id: str | None = None, if_revision: str | None = None, append: bool = False,
-             idempotency_key: str | None = None) -> dict:
+             fields: dict | None = None, idempotency_key: str | None = None) -> dict:
         """Create an entity, or update one by id (replace with if_revision, or append=True);
-        omitted fields keep their value on replace; links [[target, reltype], ...] are create-only."""
+        omitted fields keep their value on replace; links [[target, reltype], ...] are create-only;
+        fields {namespace: table} writes namespaced frontmatter tables (a null table deletes it)."""
         opt = {"title": title, "body": body, "project": project, "tags": tags,
-               "status": status, "links": links}
+               "status": status, "links": links, "set_fields": fields}
         return service.save(category=category, id=id, if_revision=if_revision, append=append,
                             idempotency_key=idempotency_key,
                             **{k: v for k, v in opt.items() if v is not None}).model_dump()

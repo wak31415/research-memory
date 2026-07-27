@@ -2,12 +2,13 @@
 cli_guard. Body precedence -m > --file > piped stdin > omitted; an omitted body is
 never sent so a replace keeps it. --project defaults from context on save and is the
 filter default on search/list unless --all-projects or an explicit --project wins."""
+import json
 import sys
 from pathlib import Path
 
 import typer
 
-from mem.cli.client import api_client, cli_guard, request
+from mem.cli.client import CliError, api_client, cli_guard, request
 
 _OMIT: object = object()  # body not sent -> server keep-on-replace / empty-on-create
 
@@ -53,6 +54,7 @@ def save(ctx: typer.Context, category: str = typer.Option(None, "--category"),
          id: str = typer.Option(None, "--id"), append: bool = typer.Option(False, "--append"),
          if_revision: str = typer.Option(None, "--if-revision"),
          status: str = typer.Option(None, "--status"),
+         fields: str = typer.Option(None, "--fields"),
          idempotency_key: str = typer.Option(None, "--idempotency-key")) -> None:
     payload = {"category": category, "title": title, "id": id, "append": append, "status": status,
                "project": project or ctx.obj.settings.project, "tags": tag,
@@ -60,6 +62,11 @@ def save(ctx: typer.Context, category: str = typer.Option(None, "--category"),
     payload = {k: v for k, v in payload.items() if v not in (None, [], False)}
     if (body := _body(message, file)) is not _OMIT:
         payload["body"] = body
+    if fields is not None:  # --fields JSON -> namespaced frontmatter tables (server: set_fields)
+        try:
+            payload["fields"] = json.loads(fields)
+        except json.JSONDecodeError as exc:
+            raise CliError(1, f"invalid --fields JSON: {exc}") from exc
     headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
                     "Idempotency-Key": idempotency_key})
     _call(ctx, "POST", "/entities", lambda d: f"{d['id']} {d['slug']} rev {d['revision'][:12]}",

@@ -1,10 +1,11 @@
 """MemService: single-writer entry to a vault. Task 23 is ``save``'s create leg:
 validate -> record pending op -> atomic write -> mark applied + set head -> index,
 all under one lock so vault/ops.db/index.db never interleave across writers."""
+import json
 import logging
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +19,7 @@ from mem.blocks_v1 import verify_locator
 from mem.categories import CategorySpec
 from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
-from mem.entity import (Entity, Provenance, Relation, apply_entity_to_document,
+from mem.entity import (KNOWN_FIELDS, Entity, Provenance, Relation, apply_entity_to_document,
                         entity_from_document, format_ts)
 from mem.errors import MemError, NotFoundError, RevisionMismatchError
 from mem.events import EventBus
@@ -48,6 +49,34 @@ def _kept(value: Any, empty: Any) -> Any:  # omitted (_UNSET) arg -> its create 
 
 def _jsonable(value: Any) -> Any:  # _UNSET arg -> a stable sentinel in the request hash
     return "\x00unset" if value is _UNSET else value
+
+
+_FIELD_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")  # namespaced key: the category-add token rule
+
+
+def _validate_set_fields(fields: Mapping[str, Any]) -> None:
+    """Reject bad namespaced keys BEFORE any write: slug-shaped, not colliding with a
+    known field or ``body``, and (unless None -> delete) JSON-serializable."""
+    for key, value in fields.items():
+        if not _FIELD_SLUG.match(key):
+            raise MemError(f"invalid namespaced field '{key}': slug chars only ([a-z0-9-])")
+        if key in KNOWN_FIELDS or key == "body":
+            raise MemError(f"namespaced field '{key}' collides with a reserved field")
+        if value is not None:
+            try:
+                json.dumps(value)
+            except (TypeError, ValueError) as exc:
+                raise MemError(f"namespaced field '{key}' value is not JSON-serializable") from exc
+
+
+def _apply_set_fields(doc, fields: Mapping[str, Any]) -> None:
+    """Set/delete ONLY the named namespaced keys on the parsed doc (a None value deletes
+    the table); every other frontmatter key and comment is left byte-untouched."""
+    for key, value in fields.items():
+        if value is None:
+            doc.frontmatter.pop(key, None)
+        else:
+            doc.frontmatter[key] = value
 
 
 class SaveResult(BaseModel):
@@ -178,26 +207,30 @@ class MemService:
              links: Sequence[tuple[str, str]] = (), status: str | None = _UNSET,
              actor: str = "user", id: str | None = None,
              if_revision: str | None = None, append: bool = False,
+             set_fields: Mapping[str, Any] | None = None,
              idempotency_key: str | None = None, scope: str = "local") -> SaveResult:
+        if set_fields is not None:  # slug/collision/serializable checks BEFORE any write
+            _validate_set_fields(set_fields)
         def _run() -> SaveResult:
             if append or id is not None:
                 if links:  # links are frontmatter relations set at create time only
                     raise MemError("links are only accepted on create; use the link verb")
                 return self._write_existing(id, category, title, body, project, tags,
-                                            status, if_revision, append, actor)
+                                            status, if_revision, append, set_fields, actor)
             return self._create(category, _kept(title, None), _kept(body, ""), _kept(project, None),
-                                _kept(tags, ()), links, _kept(status, None), actor)
+                                _kept(tags, ()), links, _kept(status, None), set_fields, actor)
         request = {"category": category, "title": _jsonable(title), "body": _jsonable(body),
                    "project": _jsonable(project), "tags": _jsonable(tags),
                    "links": [list(x) for x in links], "status": _jsonable(status),
-                   "actor": actor, "id": id, "if_revision": if_revision, "append": append}
+                   "actor": actor, "id": id, "if_revision": if_revision, "append": append,
+                   "set_fields": set_fields}
         with self._write_lock():
             result, _ = run_idempotent(self.ops, scope, "save", idempotency_key,
                                        request, _run, SaveResult)
             return result
 
     def _write_existing(self, id, category, title, body, project, tags, status,
-                        if_revision, append, actor) -> SaveResult:
+                        if_revision, append, set_fields, actor) -> SaveResult:
         """Upsert an existing entity: conditional replace or blind append. The file is
         truth -- mutate the entity parsed from disk in place (unknown frontmatter and
         comments survive; provenance is never reset)."""
@@ -212,8 +245,8 @@ class MemService:
         doc = parse_document(current)
         entity = entity_from_document(doc)
         if append:
-            if if_revision is not None or category is not None or any(
-                    v is not _UNSET for v in (title, project, tags, status)):
+            if (if_revision is not None or category is not None or set_fields is not None
+                    or any(v is not _UNSET for v in (title, project, tags, status))):
                 raise MemError("append cannot change metadata or take --if-revision")
             if body is _UNSET:  # append has nothing to append without a body
                 raise MemError("append requires a body")
@@ -243,6 +276,8 @@ class MemService:
             op = "entity.replace"
         entity.updated = datetime.now(UTC)
         apply_entity_to_document(entity, doc)  # in place: preserves unknown fields byte-exact
+        if set_fields:  # namespaced writes: only the named keys touched (replace requires if_rev)
+            _apply_set_fields(doc, set_fields)
         text = render_document(doc)
         after = compute_revision(text)
         op_id = record_op(self.ops, actor=actor, op=op, entity_id=entity.id,
@@ -473,7 +508,8 @@ class MemService:
             raise NotFoundError(f"entity '{id_or_slug}' not found")
         return traverse(self.index, row.id, direction, [rel] if rel else None, depth)
 
-    def _create(self, category, title, body, project, tags, links, status, actor) -> SaveResult:
+    def _create(self, category, title, body, project, tags, links, status, set_fields,
+                actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)
         if not title:
             raise MemError("title is required to create")
@@ -487,6 +523,8 @@ class MemService:
                         tags=list(tags), created=now, updated=now, status=status,
                         provenance=Provenance(writer=actor), relations=relations, body=body)
         doc = apply_entity_to_document(entity, None)
+        if set_fields:  # namespaced writes appended after the known fields
+            _apply_set_fields(doc, set_fields)
         text = render_document(doc)
         revision = compute_revision(text)
         op_id = record_op(self.ops, actor=actor, op="entity.create", entity_id=entity_id,

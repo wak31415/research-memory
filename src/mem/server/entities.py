@@ -4,6 +4,8 @@ GET/POST/PATCH reply carries a quoted ``ETag: "<revision>"``. Service errors
 propagate to the app-level handlers. Handlers stay ``async def`` so DB access
 stays serialized on the event loop.
 """
+from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
@@ -24,6 +26,7 @@ class EntityCreate(BaseModel):
     status: str | None = None
     id: str | None = None
     append: bool = False
+    fields: dict[str, Any] | None = None  # namespaced frontmatter tables -> save(set_fields=)
 
 
 class EntityEdit(BaseModel):
@@ -43,6 +46,8 @@ def _require_if_match(request: Request) -> str:
 async def create_entity(payload: EntityCreate, request: Request, response: Response,
                         scope: str = Depends(require_auth)):
     kwargs = payload.model_dump(include=payload.model_fields_set)  # sent fields only
+    if "fields" in kwargs:  # HTTP body field `fields` -> service kwarg `set_fields`
+        kwargs["set_fields"] = kwargs.pop("fields")
     if payload.id is not None and not payload.append:  # replace: If-Match required
         kwargs["if_revision"] = _require_if_match(request)
     result = request.app.state.service.save(
