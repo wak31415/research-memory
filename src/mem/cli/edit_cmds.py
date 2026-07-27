@@ -26,15 +26,19 @@ def edit(ctx: typer.Context, id: str = typer.Argument(...),
 def link(ctx: typer.Context, a: str = typer.Argument(...), b: str = typer.Argument(...),
          type: str = typer.Option("relates-to", "--type"),
          remove: bool = typer.Option(False, "--remove"),
-         if_revision: str = typer.Option(None, "--if-revision")) -> None:
-    headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None})
+         if_revision: str = typer.Option(None, "--if-revision"),
+         idempotency_key: str = typer.Option(None, "--idempotency-key")) -> None:
+    headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
+                    "Idempotency-Key": idempotency_key})
     _call(ctx, "POST", "/relations", lambda d: f"{d['id']} rev {d['revision'][:12]}",
           json_body={"source": a, "target": b, "type": type, "remove": remove}, headers=headers)
 
 @cli_guard
 def forget(ctx: typer.Context, id: str = typer.Argument(...),
-          if_revision: str = typer.Option(None, "--if-revision")) -> None:
-    headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None})
+          if_revision: str = typer.Option(None, "--if-revision"),
+          idempotency_key: str = typer.Option(None, "--idempotency-key")) -> None:
+    headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
+                    "Idempotency-Key": idempotency_key})
     _call(ctx, "DELETE", f"/entities/{id}", lambda d: f"{d['id']} deleted={d['deleted']}",
           headers=headers)
 
@@ -55,16 +59,24 @@ def category_add(ctx: typer.Context, name: str = typer.Argument(...),
     config_path = vault / ".mem" / "config.toml"
     if not config_path.exists():
         raise CliError(1, f"error: no vault at {vault}; run 'mem init' first")
-    tokens = [name, folder, *(status.split(",") if status else [])]
+    if not name or not _SLUG.match(name):  # unconditional: never fall through on a falsy/bad name
+        raise CliError(1, f"error: invalid category token '{name}' (slug chars only)")
+    tokens = [folder, *(status.split(",") if status else [])]  # optional: "t and" filter is fine here
     if (bad := next((t for t in tokens if t and not _SLUG.match(t)), None)):
         raise CliError(1, f"error: invalid category token '{bad}' (slug chars only)")
-    if name in tomllib.loads(config_path.read_text()).get("categories", {}):
+    existing = config_path.read_text()
+    if name in tomllib.loads(existing).get("categories", {}):
         raise CliError(1, f"error: Category '{name}' is already declared")
     traits = {"folder": folder and f'"{folder}"', "dated": dated and "true", "external": external and "true",
              "status": status and "[" + ", ".join(f'"{s}"' for s in status.split(",")) + "]"}
     body = "".join(f"{k} = {v}\n" for k, v in traits.items() if v)
+    addition = f"\n[categories.{name}]\n{body}"
+    try:
+        tomllib.loads(existing + addition)  # validate in memory BEFORE any write lands
+    except tomllib.TOMLDecodeError as exc:
+        raise CliError(1, f"error: assembled category TOML is invalid: {exc}") from exc
     with config_path.open("a", encoding="utf-8") as f:
-        f.write(f"\n[categories.{name}]\n{body}")
-    load_config(vault)  # belt-and-braces: unreachable once the slug guard above holds
+        f.write(addition)
+    load_config(vault)  # belt-and-braces: unreachable once the guards above hold
     out(ctx, {"name": name, "added": True, "hint": "restart the server to pick it up"},
        lambda d: f"added category '{d['name']}'; {d['hint']}")
