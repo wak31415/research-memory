@@ -96,8 +96,9 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
         return service.actions.all()
 
     @api.post("/actions/{name}")
-    async def invoke_action(name: str, request: Request, body: dict | None = None) -> dict:
-        return service.actions.invoke(name, body or {},
+    async def invoke_action(name: str, request: Request, body: dict | None = None,
+                            scope: str = Depends(require_auth)) -> dict:
+        return service.actions.invoke(name, body or {}, scope=scope,
                                       idempotency_key=request.headers.get("idempotency-key"))
 
     api.include_router(entities_router)   # entity routes inherit the auth gate
