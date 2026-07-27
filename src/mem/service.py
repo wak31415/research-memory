@@ -1,6 +1,7 @@
 """MemService: single-writer entry to a vault. Task 23 is ``save``'s create leg:
 validate -> record pending op -> atomic write -> mark applied + set head -> index,
 all under one lock so vault/ops.db/index.db never interleave across writers."""
+import hashlib
 import json
 import logging
 import re
@@ -19,8 +20,8 @@ from mem.blocks_v1 import verify_locator
 from mem.categories import CategorySpec
 from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
-from mem.entity import (KNOWN_FIELDS, Entity, Provenance, Relation, apply_entity_to_document,
-                        entity_from_document, format_ts)
+from mem.entity import (KNOWN_FIELDS, ArtifactDecl, Entity, Provenance, Relation,
+                        apply_entity_to_document, entity_from_document, format_ts)
 from mem.errors import MemError, NotFoundError, RevisionMismatchError
 from mem.events import EventBus
 from mem.frontmatter import parse_document, render_document
@@ -466,6 +467,61 @@ class MemService:
             raise NotFoundError(f"artifact file missing: {art['path']}")
         return ArtifactContent(path=art["path"], media_type=art["media_type"],
                                revision=art["revision"], text=full.read_text(encoding="utf-8"))
+
+    def attach_artifact(self, id_or_slug: str, *, artifact: ArtifactDecl,
+                        content: bytes | None = None, blocks_content: str | None = None,
+                        if_revision: str | None = None, actor: str = "user",
+                        idempotency_key: str | None = None, scope: str = "local") -> SaveResult:
+        """Write an artifact's bytes (and any declared blocks sidecar) atomically BEFORE
+        the entity manifest (spec §4 producers rule), then op-log the manifest change with
+        replace-by-artifact-id semantics through the shared commit path. index_entity then
+        derives the artifact/sidecar revisions and ingests the sidecar blocks. if_revision is
+        REQUIRED: the manifest write can lose content, so a blind append is never allowed."""
+        if blocks_content is not None and artifact.blocks is None:
+            raise MemError("blocks_content requires the artifact to declare a blocks sidecar")
+        def _run() -> SaveResult:
+            row = get_entity(self.index, id_or_slug)  # id then slug -- NotFoundError
+            if row is None:
+                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            art_path = validate_artifact_path(self.vault.root, artifact.path)  # containment first
+            blocks_path = (validate_artifact_path(self.vault.root, artifact.blocks)
+                           if artifact.blocks is not None else None)
+            if if_revision is None:
+                raise MemError("--if-revision is required to attach an artifact")
+            path = self.vault.root / row.path
+            current = path.read_text(encoding="utf-8")
+            before = compute_revision(current)  # file text is the revision authority
+            if before != if_revision:
+                raise RevisionMismatchError(if_revision, before)  # nothing written
+            if content is not None:  # bytes land BEFORE the manifest (readers never see a partial)
+                self.vault.atomic_write_bytes(art_path, content)
+            if blocks_content is not None:
+                self.vault.atomic_write_bytes(blocks_path, blocks_content.encode("utf-8"))
+            doc = parse_document(current)
+            entity = entity_from_document(doc)
+            if any(a.id == artifact.id for a in entity.artifacts):  # same id -> replace decl
+                entity.artifacts = [artifact if a.id == artifact.id else a for a in entity.artifacts]
+            else:  # new id -> append
+                entity.artifacts = [*entity.artifacts, artifact]
+            entity.updated = datetime.now(UTC)
+            apply_entity_to_document(entity, doc)  # artifacts is a KNOWN field
+            text = render_document(doc)
+            after = compute_revision(text)
+            op_id = record_op(self.ops, actor=actor, op="entity.attach-artifact",
+                              entity_id=entity.id, before_revision=before, after_revision=after,
+                              detail={"path": row.path, "slug": row.slug, "artifact_id": artifact.id})
+            self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
+            return SaveResult(id=entity.id, slug=row.slug, revision=after,
+                              path=row.path, created=False)
+        request = {"id_or_slug": id_or_slug, "artifact": artifact.model_dump(),
+                   "content_sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
+                   "blocks_sha256": (hashlib.sha256(blocks_content.encode("utf-8")).hexdigest()
+                                     if blocks_content is not None else None),
+                   "if_revision": if_revision, "actor": actor}
+        with self._write_lock():
+            result, _ = run_idempotent(self.ops, scope, "attach-artifact", idempotency_key,
+                                       request, _run, SaveResult)
+            return result
 
     def read_block(self, id_or_slug: str, artifact_id: str, block_id: str,
                    context: int = 0) -> BlockRead:

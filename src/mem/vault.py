@@ -52,11 +52,17 @@ class Vault:
         return parse_document(path.read_text(encoding="utf-8"))
 
     def atomic_write(self, path: Path, text: str) -> None:
+        # newline="" made writes byte-faithful, so utf-8 bytes are the identical payload
+        self.atomic_write_bytes(path, text.encode("utf-8"))
+
+    def atomic_write_bytes(self, path: Path, data: bytes) -> None:
+        """Crash-safe bytes write for artifacts: temp in the same dir, flush+fsync,
+        ``os.replace``, temp always unlinked (same discipline as ``atomic_write``)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".tmp-{path.name}")
         try:
-            with open(tmp, "w", encoding="utf-8", newline="") as f:
-                f.write(text)
+            with open(tmp, "wb") as f:
+                f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
