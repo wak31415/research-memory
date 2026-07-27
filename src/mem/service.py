@@ -104,6 +104,8 @@ class MemService:
             if category is not None and category != entity.category:
                 raise MemError(f"cannot change category of '{entity.id}'")
             if title is not _UNSET:
+                if not title:  # explicit clear of a required field -- refuse before any write
+                    raise MemError("title is required")
                 entity.title = title
             if project is not _UNSET:
                 entity.project = project
@@ -119,16 +121,9 @@ class MemService:
         text = render_document(doc)
         after = compute_revision(text)
         op_id = record_op(self.ops, actor=actor, op=op, entity_id=entity.id,
-                          before_revision=before, after_revision=after)
-        try:
-            self.vault.atomic_write(path, text)
-            mark_op(self.ops, op_id, "applied")
-            set_head(self.ops, entity.id, row.path, after)
-            index_entity(self.vault, self.index, path, text, doc, entity, self.embedder)
-        except Exception:
-            self.index.rollback()
-            mark_op(self.ops, op_id, "failed")
-            raise
+                          before_revision=before, after_revision=after,
+                          detail={"path": row.path, "slug": row.slug})
+        self._commit(op_id, path, text, doc, entity, row.path, after)
         return SaveResult(id=entity.id, slug=row.slug, revision=after,
                           path=row.path, created=False)
 
@@ -148,18 +143,26 @@ class MemService:
         doc = apply_entity_to_document(entity, None)
         text = render_document(doc)
         revision = compute_revision(text)
-        op_id = record_op(self.ops, actor=actor, op="entity.create",
-                          entity_id=entity_id, after_revision=revision)
+        op_id = record_op(self.ops, actor=actor, op="entity.create", entity_id=entity_id,
+                          after_revision=revision, detail={"path": rel, "slug": slug})
+        self._commit(op_id, path, text, doc, entity, rel, revision)
+        return SaveResult(id=entity_id, slug=slug, revision=revision, path=rel, created=True)
+
+    def _commit(self, op_id, path, text, doc, entity, rel, revision) -> None:
+        """A file that never wrote -> op ``failed``; once it lands the op is ``applied``
+        and STAYS applied even if the derived index leg raises (sync heals the index)."""
         try:
             self.vault.atomic_write(path, text)
-            mark_op(self.ops, op_id, "applied")
-            set_head(self.ops, entity_id, rel, revision)
+        except Exception:
+            mark_op(self.ops, op_id, "failed")  # file never landed
+            raise
+        mark_op(self.ops, op_id, "applied")
+        set_head(self.ops, entity.id, rel, revision)
+        try:
             index_entity(self.vault, self.index, path, text, doc, entity, self.embedder)
         except Exception:
-            self.index.rollback()
-            mark_op(self.ops, op_id, "failed")
+            self.index.rollback()  # derived-only failure; op stays applied, sync heals
             raise
-        return SaveResult(id=entity_id, slug=slug, revision=revision, path=rel, created=True)
 
     def _check_status(self, spec: CategorySpec, status: str | None) -> None:
         if status is not None and spec.status is None:
