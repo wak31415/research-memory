@@ -1,0 +1,113 @@
+"""Entities REST routes over one TestClient: conditional writes (If-Match -> if_revision,
+428 when required-but-missing), quoted ETags, idempotency, and error-status mapping."""
+import pytest
+from fastapi.testclient import TestClient
+
+from mem.server.app import create_app
+from mem.service import MemService
+
+
+@pytest.fixture
+def service(tmp_path):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    yield svc
+    svc.close()
+
+@pytest.fixture
+def client(service):
+    return TestClient(create_app(service))
+
+def _create(client, **body):
+    return client.post("/entities", json={"category": "paper", "title": "T", "body": "b\n", **body})
+
+def test_create_returns_201_etag_matches_revision_and_file_exists(client, service):
+    r = _create(client)
+    data = r.json()
+    assert r.status_code == 201 and data["created"] is True
+    assert r.headers["etag"] == f'"{data["revision"]}"'  # quoted revision
+    assert (service.vault.root / data["path"]).exists()
+
+def test_replace_stale_if_match_412_and_file_untouched(client, service):
+    data = _create(client).json()
+    path = service.vault.root / data["path"]
+    snapshot = path.read_bytes()
+    r = client.post("/entities", json={"id": data["id"], "body": "new\n"},
+                    headers={"If-Match": '"deadbeef"'})
+    assert r.status_code == 412
+    assert path.read_bytes() == snapshot  # nothing written
+
+def test_conditional_writes_require_if_match_428(client):
+    eid = _create(client, body="a\n").json()["id"]
+    replace = client.post("/entities", json={"id": eid, "body": "new\n"})
+    patch = client.patch(f"/entities/{eid}", json={"old_string": "a", "new_string": "z"})
+    delete = client.delete(f"/entities/{eid}")
+    for r in (replace, patch, delete):  # replace/PATCH/DELETE all require If-Match
+        assert r.status_code == 428
+        assert r.json()["detail"] == "If-Match header is required for this operation"
+
+def test_append_twice_without_if_match_concatenates(client):
+    data = _create(client, body="line1\n").json()
+    r1 = client.post("/entities", json={"id": data["id"], "append": True, "body": "line2\n"})
+    r2 = client.post("/entities", json={"id": data["id"], "append": True, "body": "line3\n"})
+    assert (r1.status_code, r2.status_code) == (200, 200)
+    assert client.get(f"/entities/{data['id']}").json()["body"] == "line1\nline2\nline3\n"
+
+def test_replace_keeps_omitted_metadata_and_explicit_null_clears(client):
+    data = _create(client, project="thesis", tags=["keep"]).json()
+    r1 = client.post("/entities", json={"id": data["id"], "body": "b2\n"},
+                     headers={"If-Match": f'"{data["revision"]}"'})
+    kept = client.get(f"/entities/{data['id']}").json()
+    assert kept["project"] == "thesis" and kept["tags"] == ["keep"]  # omitted -> kept
+    client.post("/entities", json={"id": data["id"], "project": None, "body": "b3\n"},
+                headers={"If-Match": f'"{r1.json()["revision"]}"'})
+    assert client.get(f"/entities/{data['id']}").json()["project"] is None  # null -> cleared
+
+def test_patch_happy_returns_200_with_new_revision_etag(client):
+    data = _create(client, body="alpha beta\n").json()
+    r = client.patch(f"/entities/{data['id']}", json={"old_string": "alpha", "new_string": "gamma"},
+                     headers={"If-Match": f'"{data["revision"]}"'})
+    assert r.status_code == 200
+    new_rev = r.json()["revision"]
+    assert new_rev != data["revision"] and r.headers["etag"] == f'"{new_rev}"'
+
+@pytest.mark.parametrize("body,old,fragment", [
+    ("alpha\n", "missing", "did not appear verbatim"),   # zero-match
+    ("dup dup\n", "dup", "Multiple occurrences"),         # multi-match
+])
+def test_patch_edit_match_errors_are_422(client, body, old, fragment):
+    data = _create(client, body=body).json()
+    r = client.patch(f"/entities/{data['id']}", json={"old_string": old, "new_string": "z"},
+                     headers={"If-Match": f'"{data["revision"]}"'})
+    assert r.status_code == 422 and fragment in r.json()["detail"]
+
+def test_delete_with_if_match_then_get_404(client):
+    data = _create(client).json()
+    r = client.delete(f"/entities/{data['id']}", headers={"If-Match": f'"{data["revision"]}"'})
+    assert r.status_code == 200
+    assert r.json() == {"id": data["id"], "slug": data["slug"], "deleted": True}
+    assert client.get(f"/entities/{data['id']}").status_code == 404
+
+def test_get_with_links_returns_edges(client, service):
+    a = _create(client, title="Source").json()
+    b = _create(client, title="Target").json()
+    service.link(a["id"], b["id"], reltype="cites", if_revision=a["revision"])
+    r = client.get(f"/entities/{a['id']}", params={"with_links": "true"})
+    assert r.status_code == 200
+    assert [(e["target"], e["type"]) for e in r.json()["links"]] == [(b["id"], "cites")]
+
+def test_idempotency_key_create_retry_same_id_one_file(client, service):
+    body = {"category": "paper", "title": "Once", "body": "b\n"}
+    r1 = client.post("/entities", json=body, headers={"Idempotency-Key": "k1"})
+    r2 = client.post("/entities", json=body, headers={"Idempotency-Key": "k1"})
+    assert r1.json()["id"] == r2.json()["id"]
+    assert len(list(service.vault.root.rglob("*.md"))) == 1  # written exactly once
+
+def test_idempotency_key_conflict_is_409(client):
+    hdr = {"Idempotency-Key": "k2"}
+    client.post("/entities", json={"category": "paper", "title": "A"}, headers=hdr)
+    r = client.post("/entities", json={"category": "paper", "title": "B"}, headers=hdr)
+    assert r.status_code == 409
+
+def test_unknown_category_create_is_400_with_did_you_mean(client):
+    r = client.post("/entities", json={"category": "problm", "title": "X"})
+    assert r.status_code == 400 and "Did you mean 'problem'?" in r.json()["detail"]
