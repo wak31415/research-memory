@@ -129,6 +129,8 @@ class MemService:
              idempotency_key: str | None = None, scope: str = "local") -> SaveResult:
         def _run() -> SaveResult:
             if append or id is not None:
+                if links:  # links are frontmatter relations set at create time only
+                    raise MemError("links are only accepted on create; use the link verb")
                 return self._write_existing(id, category, title, body, project, tags,
                                             status, if_revision, append, actor)
             return self._create(category, _kept(title, None), body, _kept(project, None),
@@ -310,8 +312,9 @@ class MemService:
                 delete_entity(self.index, row.id)
                 self.index.commit()
             except Exception:
-                self.index.rollback()  # derived-only failure; op stays applied, sync heals
-                raise
+                self.index.rollback()  # durable delete landed; op stays applied, sync heals
+                logger.warning("index delete failed for %s; op applied, sync will heal", row.id,
+                               exc_info=True)
             return ForgetResult(id=row.id, slug=row.slug, deleted=True)
         request = {"id_or_slug": id_or_slug, "if_revision": if_revision, "actor": actor}
         with self._lock:
@@ -426,20 +429,23 @@ class MemService:
         return SaveResult(id=entity_id, slug=slug, revision=revision, path=rel, created=True)
 
     def _commit(self, op_id, path, text, doc, entity, rel, revision) -> None:
-        """A file that never wrote -> op ``failed``; once it lands the op is ``applied``
-        and STAYS applied even if the derived index leg raises (sync heals the index)."""
+        """A file that never wrote -> op ``failed`` and the exception propagates (the verb
+        failed). Once the file + applied-op + head land, a derived-index-only failure is a
+        SUCCESS: roll back the index txn, warn, and return normally so the caller records a
+        completed idempotency response (a same-key retry replays; sync heals the index)."""
         try:
             self.vault.atomic_write(path, text)
         except Exception:
-            mark_op(self.ops, op_id, "failed")  # file never landed
+            mark_op(self.ops, op_id, "failed")  # file never landed -> genuine failure, re-raise
             raise
         mark_op(self.ops, op_id, "applied")
         set_head(self.ops, entity.id, rel, revision)
         try:
             index_entity(self.vault, self.index, path, text, doc, entity, self.embedder)
         except Exception:
-            self.index.rollback()  # derived-only failure; op stays applied, sync heals
-            raise
+            self.index.rollback()  # durable write landed; op stays applied, sync heals
+            logger.warning("index leg failed for %s; op applied, sync will heal", entity.id,
+                           exc_info=True)
 
     def _check_status(self, spec: CategorySpec, status: str | None) -> None:
         if status is not None and spec.status is None:

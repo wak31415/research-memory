@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+import mem.reconcile as reconcile_mod
 import mem.service as service_mod
 from mem.entity import entity_from_document
 from mem.errors import MemError
@@ -11,6 +12,7 @@ from mem.ops_db import get_head, open_ops, record_op, set_head
 from mem.reconcile import ReconcileReport, heal_pending
 from mem.revision import compute_revision
 from mem.service import MemService
+from mem.sync import sync_vault
 
 
 @pytest.fixture
@@ -103,17 +105,29 @@ def test_record_op_detail_carries_path_and_slug(svc):  # folded #1
     assert detail == {"path": c.path, "slug": c.slug}
 
 
-def test_index_failure_after_write_stays_applied_and_next_sync_heals(svc, monkeypatch):  # folded #2
+def test_index_failure_after_write_returns_success_and_next_sync_heals(svc, monkeypatch):  # C1/folded #2
     monkeypatch.setattr(service_mod, "index_entity", _throw("index leg failed"))
-    with pytest.raises(RuntimeError):
-        svc.save(category="paper", title="Derived Fail", body="b\n")
+    r = svc.save(category="paper", title="Derived Fail", body="b\n")  # derived-only failure IS a success
     monkeypatch.undo()
     op = svc.ops.execute("SELECT * FROM oplog").fetchone()
     assert op["state"] == "applied"  # file + head landed; derived-only failure stays applied
-    assert get_head(svc.ops, op["entity_id"])["revision"] == op["after_revision"]
+    assert get_head(svc.ops, op["entity_id"])["revision"] == op["after_revision"] == r.revision
     assert get_entity(svc.index, op["entity_id"]) is None  # index empty
     svc.sync()
-    assert get_entity(svc.index, op["entity_id"]).id == op["entity_id"]  # sync heals the index
+    assert get_entity(svc.index, op["entity_id"]).id == op["entity_id"] == r.id  # sync heals the index
+
+
+def test_heal_completed_branch_contains_index_failure(vault, index_conn, ops_conn, monkeypatch):  # I2
+    rev = we(vault, "papers/a.md")  # write landed at after_revision -> heal's completed branch
+    op = _pending(ops_conn, "entity.create", "01A", after=rev, rel="papers/a.md")
+    monkeypatch.setattr(reconcile_mod, "index_entity", _throw("heal index fail"))
+    report = heal_pending(vault, index_conn, ops_conn)  # __init__ calls this; MUST NOT raise
+    assert report.completed == [] and report.errors == ["papers/a.md: heal index fail"]
+    assert ops_conn.execute("SELECT state FROM oplog WHERE id=?", (op,)).fetchone()[0] == "applied"
+    assert get_entity(index_conn, "01A") is None  # index empty; failure contained
+    monkeypatch.undo()
+    sync_vault(vault, index_conn)  # next sync indexes the landed-but-unindexed file
+    assert get_entity(index_conn, "01A").id == "01A"
 
 
 def test_replace_explicit_clear_of_required_title_raises_before_write(svc):  # folded #3
