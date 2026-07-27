@@ -61,6 +61,7 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
         frontmatter=_json_safe(doc.frontmatter), tags=list(entity.tags),
         revision=compute_revision(text), mtime=path.stat().st_mtime,
     )
+    # upsert_entity FIRST so replace_relations resolves self-links; lone end commit => atomic build
     upsert_entity(conn, row)
     replace_relations(conn, entity.id, entity, entity.body)
     where = "entity_id = ? AND artifact_id = 'body'"
@@ -71,6 +72,7 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
     if embedder is not None:
         _embed_rows(conn, embedder, f"SELECT rowid, context, text FROM blocks WHERE {where}",
                     (entity.id,))
+    conn.commit()  # the whole entity build commits atomically here, or not at all
     return row
 
 
@@ -115,10 +117,12 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
             index_entity(vault, conn, path, text, doc, entity, embedder)
             (report.added if was is None else report.updated).append(rel)
         except Exception as exc:  # containment: one bad file never aborts the scan
+            conn.rollback()  # discard the half-built entity so its partial rows never commit
             report.errors.append(f"{rel}: {exc}")
             continue
     for entity_id in sorted(prior.keys() - seen.keys()):
         delete_entity(conn, entity_id)
+        conn.commit()  # one committed transaction per removal
         report.removed.append(entity_id)
     _post_scan(conn)
     if embedder is not None:  # lazy migration: embed blocks whose vector is missing or stale --
@@ -127,4 +131,5 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
                     "FROM blocks b LEFT JOIN vectors v ON v.block_rowid = b.rowid "
                     "WHERE v.block_rowid IS NULL OR v.model != ?",
                     (embedder.model_id,))
+    conn.commit()  # persist the lazy re-embed (and the pre-loop vec table on a no-op sync)
     return report

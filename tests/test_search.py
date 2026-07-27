@@ -83,6 +83,20 @@ def test_filters_narrow_result_set(corpus, kw, expected):
     assert {r.entity_id for r in res} == expected
 
 
+class Fake16(FakeEmbedder):  # dims-16 embedder queried against a corpus embedded at dims 8
+    model_id = "fake:v16"
+    dims = 16
+    def embed(self, texts):
+        return [[0.5] * 16 for _ in texts]
+
+
+def test_vector_leg_failure_degrades_to_keyword_only(corpus):
+    log = []
+    res = search(corpus, "gradient", embedder=Fake16(), log_fn=log.append)  # dims mismatch on vec leg
+    assert [r.entity_id for r in res] == ["01P1"]      # keyword results survive; no raise propagates
+    assert log[0]["vector"] == 0 and "vector_leg_error" in log[0]  # degradation noted in the log
+
+
 def test_recency_newer_dated_outranks_older(corpus):
     res = search(corpus, "xylophone", now=NOW, dated_categories=frozenset({"experiment"}))
     ids = [r.entity_id for r in res]

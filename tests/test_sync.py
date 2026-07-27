@@ -1,3 +1,4 @@
+from mem.fts import search_keyword
 from mem.index_db import all_entities, get_entity
 from mem.sync import SyncReport, sync_vault
 
@@ -66,6 +67,25 @@ def test_bad_files_are_contained_and_scan_continues(vault, index_conn):
     assert all(p in " ".join(report.errors)
                for p in ("papers/badcat.md", "papers/keep.md", "papers/rd.md"))
     assert get_entity(index_conn, "01A").frontmatter["published"] == "2017-06-12"
+
+
+def test_crash_mid_index_rolls_back_and_next_sync_recovers(vault, index_conn, monkeypatch):
+    we(vault, "papers/a.md", id="01A", body="# Old\n\ngradient descent method\n")
+    sync_vault(vault, index_conn)
+    rev1 = get_entity(index_conn, "01A").revision
+    we(vault, "papers/a.md", id="01A", body="# New\n\neigenvalue decomposition\n")  # would restamp
+
+    def boom(*a, **k):
+        raise RuntimeError("crash after upsert_entity, before blocks")
+    monkeypatch.setattr("mem.sync.replace_body_blocks", boom)
+    report = sync_vault(vault, index_conn)
+    assert any("papers/a.md" in e for e in report.errors)      # contained, scan not aborted
+    assert get_entity(index_conn, "01A").revision == rev1      # rolled back: OLD revision still stands
+
+    monkeypatch.undo()
+    sync_vault(vault, index_conn)                              # next sync must NOT skip the file
+    assert get_entity(index_conn, "01A").revision != rev1
+    assert search_keyword(index_conn, "eigenvalue")[0].entity_id == "01A"  # blocks + FTS now present
 
 
 def test_rebuild_restores_truth_from_files(vault, index_conn):

@@ -64,6 +64,13 @@ def test_type_filter_applies_at_every_hop(index_conn):
     assert [(e.source, e.target) for e in edges] == [("A", "B")]
 
 
+def test_type_filter_returns_full_path_when_every_hop_matches(index_conn):
+    _graph(index_conn)  # A-addresses->B-tests->C: both hops match the filter -> both returned
+    edges = traverse(index_conn, "A", "out", rel_types=["addresses", "tests"], max_depth=5)
+    assert [(e.source, e.target, e.type, e.depth) for e in edges] == [
+        ("A", "B", "addresses", 1), ("B", "C", "tests", 2)]
+
+
 def test_cycle_terminates_without_revisiting_start(index_conn):
     _graph(index_conn)
     edges = traverse(index_conn, "A", "out", max_depth=5)

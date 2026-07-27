@@ -4,6 +4,7 @@ each result carrying its best block's evidence locator. ``dated_categories`` and
 ``log_fn`` are supplied by the service layer; this module stays self-contained.
 """
 import re
+import sqlite3
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 
@@ -101,7 +102,12 @@ def search(conn, query: str, filters: SearchFilters | None = None,
     filters = filters or SearchFilters()
     now = now or datetime.now(UTC)
     kw = search_keyword(conn, query, limit=50)
-    vec = search_vector(conn, embedder, query, limit=50) if embedder is not None else []
+    vec, vec_error = [], None
+    if embedder is not None:  # a model/dims swap before resync makes the vec leg raise; spec says
+        try:                  # degrade to keyword-only rather than lose the whole query
+            vec = search_vector(conn, embedder, query, limit=50)
+        except sqlite3.OperationalError as e:
+            vec_error = str(e)
     fused = rrf([[h.block_rowid for h in kw], [h.block_rowid for h in vec]])
     snippets = {h.block_rowid: h.snippet for h in kw}
     results: list[SearchResult] = []
@@ -122,9 +128,12 @@ def search(conn, query: str, filters: SearchFilters | None = None,
         results.sort(key=lambda x: x.score, reverse=True)
         results = results[:limit]
     if log_fn is not None:
-        log_fn({"query": query, "filters": filters.model_dump(),
-                "keyword": len(kw), "vector": len(vec),
-                "fused": list(fused), "returned": [r.entity_id for r in results]})
+        payload = {"query": query, "filters": filters.model_dump(),
+                   "keyword": len(kw), "vector": len(vec),
+                   "fused": list(fused), "returned": [r.entity_id for r in results]}
+        if vec_error is not None:  # note the degraded leg so the service layer can surface it
+            payload["vector_leg_error"] = vec_error
+        log_fn(payload)
     return results
 
 
