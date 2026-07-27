@@ -18,6 +18,7 @@ from mem.actions import ActionRegistry
 from mem.artifacts import validate_artifact_path
 from mem.blocks_v1 import verify_locator
 from mem.categories import CategorySpec
+from mem.config import load_config
 from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
 from mem.entity import (KNOWN_FIELDS, ArtifactDecl, Entity, Provenance, Relation,
@@ -29,7 +30,8 @@ from mem.idempotency import run_idempotent
 from mem.ids import new_id
 from mem.jobs import JobQueue
 from mem.index_db import EntityRow, _from_row, all_entities, delete_entity, get_entity, open_index
-from mem.ops_db import delete_head, log_search, mark_op, open_ops, pending_ops, record_op, set_head
+from mem.ops_db import (delete_head, log_search, mark_op, open_ops, pending_ops,
+                        record_op, set_head, set_op_after_revision)
 from mem.plugins.registry import PluginContext, PluginRegistry, load_plugins
 from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
@@ -288,8 +290,8 @@ class MemService:
         op_id = record_op(self.ops, actor=actor, op=op, entity_id=entity.id,
                           before_revision=before, after_revision=after,
                           detail={"path": row.path, "slug": row.slug})
-        self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
-        return SaveResult(id=entity.id, slug=row.slug, revision=after,
+        stored = self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
+        return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                           path=row.path, created=False)
 
     def edit(self, id_or_slug: str, old_string: str, new_string: str, *,
@@ -319,8 +321,9 @@ class MemService:
             op_id = record_op(self.ops, actor=actor, op="entity.edit", entity_id=entity.id,
                               before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug})
-            self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
-            return SaveResult(id=entity.id, slug=row.slug, revision=after,
+            stored = self._commit(
+                op_id, path, text, doc, entity, row.path, after, row.slug, actor)
+            return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "old_string": old_string,
                    "new_string": new_string, "if_revision": if_revision, "actor": actor}
@@ -371,8 +374,9 @@ class MemService:
                               before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug,
                                       "target": target_row.id, "reltype": reltype})
-            self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
-            return SaveResult(id=entity.id, slug=row.slug, revision=after,
+            stored = self._commit(
+                op_id, path, text, doc, entity, row.path, after, row.slug, actor)
+            return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"source": source, "target": target, "reltype": reltype, "remove": remove,
                    "if_revision": if_revision, "actor": actor}
@@ -470,7 +474,44 @@ class MemService:
 
     def schema_import(self) -> dict:
         method = getattr(self.storage, "schema_import", None)
-        return method(self.portable_schema()) if method else {"imported": []}
+        if method is None:
+            return {"imported": []}
+        imported = method(self.portable_schema())
+        categories = imported.get("categories", {})
+        known = {spec.name for spec in self.vault.registry.all()}
+        additions = []
+        for name, values in categories.items():
+            if name in known:
+                continue
+            spec = CategorySpec(name=name, **(values or {}))
+            self.vault.registry.add(spec)
+            additions.append(spec)
+        relations = imported.get("relations", [])
+        existing = {tuple(shape.model_dump().values())
+                    for shape in self.vault.config.relations.declared}
+        new_relations = [shape for shape in relations
+                         if (shape["type"], shape.get("source", shape.get("from")),
+                             shape.get("target", shape.get("to"))) not in existing]
+        if additions or new_relations:
+            path = self.vault.mem_dir() / "config.toml"
+            text = path.read_text(encoding="utf-8")
+            for spec in additions:
+                text += f"\n[categories.{spec.name}]\nfolder = \"{spec.folder}\"\n"
+                if spec.dated:
+                    text += "dated = true\n"
+                if spec.external:
+                    text += "external = true\n"
+                if spec.status:
+                    text += "status = [" + ", ".join(f'"{s}"' for s in spec.status) + "]\n"
+            for shape in new_relations:
+                source, target = shape.get("source", shape.get("from")), shape.get(
+                    "target", shape.get("to"))
+                text += (f'\n[[relations.declared]]\ntype = "{shape["type"]}"\n'
+                         f'source = "{source}"\ntarget = "{target}"\n')
+            self.vault.atomic_write(path, text)
+            self.vault.config = load_config(self.vault.root)
+        return {"imported_categories": [spec.name for spec in additions],
+                "imported_relations": len(new_relations), "schema": imported}
 
     def schema_repair(self, *, confirmed: bool) -> dict:
         if not confirmed:
@@ -542,8 +583,9 @@ class MemService:
             op_id = record_op(self.ops, actor=actor, op="entity.attach-artifact",
                               entity_id=entity.id, before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug, "artifact_id": artifact.id})
-            self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
-            return SaveResult(id=entity.id, slug=row.slug, revision=after,
+            stored = self._commit(
+                op_id, path, text, doc, entity, row.path, after, row.slug, actor)
+            return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "artifact": artifact.model_dump(),
                    "content_sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
@@ -644,11 +686,13 @@ class MemService:
         revision = compute_revision(text)
         op_id = record_op(self.ops, actor=actor, op="entity.create", entity_id=entity_id,
                           after_revision=revision, detail={"path": rel, "slug": slug})
-        self._commit(op_id, path, text, doc, entity, rel, revision, slug, actor, created=True)
-        return SaveResult(id=entity_id, slug=slug, revision=revision, path=rel, created=True)
+        stored = self._commit(
+            op_id, path, text, doc, entity, rel, revision, slug, actor, created=True)
+        return SaveResult(
+            id=entity_id, slug=slug, revision=stored.revision, path=rel, created=True)
 
     def _commit(self, op_id, path, text, doc, entity, rel, revision, slug, actor,
-               created=False) -> None:
+               created=False):
         """A file that never wrote -> op ``failed`` and the exception propagates (the verb
         failed). Once the file + applied-op + head land, a derived-index-only failure is a
         SUCCESS: roll back the index txn, warn, and return normally so the caller records a
@@ -663,19 +707,26 @@ class MemService:
         except Exception:
             mark_op(self.ops, op_id, "failed")  # file never landed -> genuine failure, re-raise
             raise
-        mark_op(self.ops, op_id, "applied")
         revision = stored.revision
+        set_op_after_revision(self.ops, op_id, revision)
+        mark_op(self.ops, op_id, "applied")
         set_head(self.ops, entity.id, rel, revision)
         self.events.emit("entity.saved", {"id": entity.id, "slug": slug, "category": entity.category,
                                           "revision": revision, "created": created, "actor": actor})
         try:
+            canonical_text = stored.content or ""
+            canonical_doc = parse_document(canonical_text)
+            canonical_entity = entity_from_document(canonical_doc)
             kwargs = {} if isinstance(self.storage, FileStorageBackend) else {
                 "ref": rel, "mtime": 0, "backend_revision": revision}
-            index_entity(self.vault, self.index, path, text, doc, entity, self.embedder, **kwargs)
+            index_entity(
+                self.vault, self.index, path, canonical_text, canonical_doc,
+                canonical_entity, self.embedder, **kwargs)
         except Exception:
             self.index.rollback()  # durable write landed; op stays applied, sync heals
             logger.warning("index leg failed for %s; op applied, sync will heal", entity.id,
                            exc_info=True)
+        return stored
 
     def _check_status(self, spec: CategorySpec, status: str | None) -> None:
         if status is not None and spec.status is None:

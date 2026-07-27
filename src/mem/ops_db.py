@@ -78,6 +78,12 @@ def mark_op(conn, op_id, state: Literal["applied", "failed"]) -> None:
     conn.execute("UPDATE oplog SET state = ? WHERE id = ?", (state, op_id))
     conn.commit()
 
+
+def set_op_after_revision(conn, op_id: int, revision: str) -> None:
+    """Replace a predicted revision with the canonical backend's opaque revision."""
+    conn.execute("UPDATE oplog SET after_revision = ? WHERE id = ?", (revision, op_id))
+    conn.commit()
+
 def pending_ops(conn) -> list[sqlite3.Row]:
     return conn.execute("SELECT * FROM oplog WHERE state = 'pending' ORDER BY id").fetchall()
 
