@@ -67,6 +67,8 @@ def test_failure_and_invalid_inputs_rejected_before_or_without_any_write(vault, 
     assert not (vault / ".mem" / "plugins.toml").exists()  # failed install never pins
     with pytest.raises(CliError, match="invalid plugin name"):  # a hostile basename would break
         core.install(vault, 'https://github.com/x/evil"];pwn=1.git')  # the TOML pin header
+    with pytest.raises(CliError, match="must use HTTPS"):
+        core.install(vault, "http://github.com/acme/mem-paper.git")
     with pytest.raises(CliError, match="mem init"):  # same guard reused by list/update/remove
         core.install(tmp_path / "novault", "mem-paper")
 

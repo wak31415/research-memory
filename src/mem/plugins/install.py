@@ -9,7 +9,7 @@ from pathlib import Path
 from mem.cli.client import CliError
 
 _NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")  # dist name: also the TOML key
-_URL = ("http://", "https://", "git+")
+_URL = ("https://", "git+https://")
 RESTART_HINT = "restart the server to pick it up"
 
 def _require_vault(vault: Path) -> None:
@@ -41,6 +41,8 @@ def install(vault: Path, source: str, *, reinstall: bool = False) -> dict:
     _require_vault(vault)
     if not source or not source.strip():
         raise CliError(1, "error: source must not be empty")
+    if source.startswith(("http://", "git+http://")):
+        raise CliError(1, "error: plugin URLs must use HTTPS")
     if not source.startswith(_URL):  # pypi name: also the pip target
         name = target = source
     else:
