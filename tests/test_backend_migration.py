@@ -155,3 +155,17 @@ def test_verification_catches_artifact_revision_mismatch(tmp_path):
             copy=True, verify=True, cutover=True,
         )
     assert 'backend = "file"' in (vault.mem_dir() / "config.toml").read_text()
+
+
+def test_verification_refuses_unresolved_artifact_revisions(tmp_path):
+    vault = Vault.init(tmp_path / "vault")
+    unresolved = TEXT.replace("    revision: abc123\n", "")
+
+    with pytest.raises(MemError, match="revision is unresolved"):
+        migrate(
+            vault, Backend({"papers/test.md": unresolved}), Backend(),
+            source_name="file", target_name="notion",
+            copy=True, verify=True, cutover=True,
+        )
+
+    assert 'backend = "file"' in (vault.mem_dir() / "config.toml").read_text()

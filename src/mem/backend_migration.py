@@ -34,12 +34,24 @@ def _verify(source, target, refs: list[str]) -> None:
         for field in ("id", "body", "relations"):
             if left[field] != right[field]:
                 raise MemError(f"migration verification failed for {field} in '{ref}'")
-        left_artifacts = {a["id"]: a.get("revision") for a in left["artifacts"]}
-        right_artifacts = {a["id"]: a.get("revision") for a in right["artifacts"]}
+        left_artifacts = _artifact_revisions(left["artifacts"], ref, "source")
+        right_artifacts = _artifact_revisions(right["artifacts"], ref, "target")
         if left_artifacts != right_artifacts:
             raise MemError(f"migration verification failed for artifact revisions in '{ref}'")
         if left != right:
             raise MemError(f"migration verification failed for content in '{ref}'")
+
+
+def _artifact_revisions(artifacts: list[dict], ref: str, side: str) -> dict[str, str]:
+    revisions = {}
+    for artifact in artifacts:
+        revision = artifact.get("revision")
+        if not isinstance(revision, str) or not revision.strip():
+            raise MemError(
+                f"migration cannot verify {side} artifact '{artifact['id']}' "
+                f"in '{ref}': revision is unresolved")
+        revisions[artifact["id"]] = revision
+    return revisions
 
 
 def _cutover(vault, backend: str) -> None:
