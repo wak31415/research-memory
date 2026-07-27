@@ -18,7 +18,11 @@ def test_schema_operations_dispatch_portable_schema(tmp_path):
             return {"applied": len(portable["categories"])}
 
         def schema_import(self, portable):
-            return {"imported": []}
+            return {
+                **portable,
+                "categories": {**portable["categories"], "design": {"folder": "designs"}},
+                "relations": [{"type": "implements", "source": "design", "target": "experiment"}],
+            }
 
         def schema_repair(self, portable, confirmed=False):
             return {"repaired": confirmed}
@@ -26,7 +30,12 @@ def test_schema_operations_dispatch_portable_schema(tmp_path):
     svc.storage = Backend()
     assert "paper" in svc.schema_diff()["categories"]
     assert svc.schema_apply()["applied"] == 6
-    assert svc.schema_import() == {"imported": []}
+    imported = svc.schema_import()
+    assert imported["imported_categories"] == ["design"]
+    assert imported["imported_relations"] == 1
+    reloaded = __import__("mem.config", fromlist=["load_config"]).load_config(root)
+    assert "design" in reloaded.categories
+    assert reloaded.relations.declared[0].type == "implements"
     with pytest.raises(MemError, match="confirmation"):
         svc.schema_repair(confirmed=False)
     assert svc.schema_repair(confirmed=True) == {"repaired": True}
