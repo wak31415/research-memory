@@ -1,4 +1,5 @@
 from mem.fts import search_keyword
+from mem.embed.fake import FakeEmbedder
 from mem.index_db import all_entities, get_entity
 from mem.storage import StoredContent
 from mem.sync import SyncReport, sync_backend, sync_vault
@@ -54,6 +55,53 @@ def test_backend_sync_fetches_only_changed_content(vault, index_conn):
     backend.revision = "r2"
     assert sync_backend(vault, backend, index_conn).updated == ["notion/page-1"]
     assert backend.reads == 2
+
+
+def test_backend_sync_reembeds_unchanged_blocks_when_model_changes(vault, index_conn):
+    text = ("---\nid: 01A\ncategory: paper\ntitle: Remote\n"
+            "created: 2026-07-01T00:00:00Z\nupdated: 2026-07-01T00:00:00Z\n"
+            "---\nremote vector content\n")
+
+    class Backend:
+        def scan(self, cursor=None):
+            return [StoredContent("notion/page-1", "r1")]
+
+        def read(self, ref):
+            return StoredContent(ref, "r1", text)
+
+    sync_backend(vault, Backend(), index_conn, embedder=FakeEmbedder())
+    changed = FakeEmbedder()
+    changed.model_id = "fake:remote-v2"
+    sync_backend(vault, Backend(), index_conn, embedder=changed)
+    assert {row[0] for row in index_conn.execute("SELECT model FROM vectors")} == {
+        "fake:remote-v2"
+    }
+
+
+def test_backend_sync_retains_last_good_index_on_transient_read_error(vault, index_conn):
+    text = ("---\nid: 01A\ncategory: paper\ntitle: Remote\n"
+            "created: 2026-07-01T00:00:00Z\nupdated: 2026-07-01T00:00:00Z\n"
+            "---\nlast good content\n")
+
+    class Backend:
+        revision = "r1"
+        broken = False
+
+        def scan(self, cursor=None):
+            return [StoredContent("notion/page-1", self.revision)]
+
+        def read(self, ref):
+            if self.broken:
+                raise RuntimeError("temporary rate limit")
+            return StoredContent(ref, self.revision, text)
+
+    backend = Backend()
+    sync_backend(vault, backend, index_conn)
+    backend.revision, backend.broken = "r2", True
+    report = sync_backend(vault, backend, index_conn)
+    assert report.removed == []
+    assert "temporary rate limit" in report.errors[0]
+    assert get_entity(index_conn, "01A").title == "Remote"
 
 
 def test_rename_updates_path_then_delete_removes_by_id(vault, index_conn):

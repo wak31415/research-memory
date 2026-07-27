@@ -167,7 +167,9 @@ def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool 
     prior = {row.id: row for row in all_entities(conn)}
     by_ref = {row.path: row for row in prior.values()}
     seen: set[str] = set()
+    scanned_refs: set[str] = set()
     for item in backend.scan():
+        scanned_refs.add(item.ref)
         old = by_ref.get(item.ref)
         if old is not None and old.revision == item.revision and not rebuild:
             seen.add(old.id)
@@ -180,6 +182,9 @@ def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool 
             if entity.id in seen:
                 report.errors.append(f"{item.ref}: duplicate id {entity.id}")
                 continue
+            if old is not None and old.id != entity.id:
+                delete_entity(conn, old.id)
+                prior.pop(old.id, None)
             seen.add(entity.id)
             index_entity(vault, conn, Path(item.ref), stored.content or "", doc, entity,
                          embedder, ref=item.ref, mtime=0,
@@ -188,10 +193,24 @@ def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool 
         except Exception as exc:
             conn.rollback()
             report.errors.append(f"{item.ref}: {exc}")
-    for entity_id in sorted(prior.keys() - seen):
+    # A scanned-but-temporarily-unreadable ref retains its last good derived row.
+    # Only absence from a complete backend scan proves canonical deletion.
+    vanished = {
+        entity_id for entity_id, row in prior.items()
+        if entity_id not in seen and row.path not in scanned_refs
+    }
+    for entity_id in sorted(vanished):
         delete_entity(conn, entity_id)
         conn.commit()
         report.removed.append(entity_id)
     _post_scan(conn)
+    if embedder is not None:
+        _embed_rows(
+            conn, embedder,
+            "SELECT b.rowid AS rowid, b.context AS context, b.text AS text "
+            "FROM blocks b LEFT JOIN vectors v ON v.block_rowid = b.rowid "
+            "WHERE v.block_rowid IS NULL OR v.model != ?",
+            (embedder.model_id,),
+        )
     conn.commit()
     return report
