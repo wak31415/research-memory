@@ -1,0 +1,95 @@
+"""save/search/list/read verbs: HTTP calls through the CLI client, each guarded by
+cli_guard. Body precedence -m > --file > piped stdin > omitted; an omitted body is
+never sent so a replace keeps it. --project defaults from context on save and is the
+filter default on search/list unless --all-projects or an explicit --project wins."""
+import sys
+from pathlib import Path
+
+import typer
+
+from mem.cli.client import api_client, cli_guard, request
+
+_OMIT: object = object()  # body not sent -> server keep-on-replace / empty-on-create
+
+def _call(ctx, method, path, human, **kw):
+    from mem.cli.main import out
+    out(ctx, request(api_client(ctx.obj.settings), method, path, **kw).json(), human)
+
+def _q(**kw) -> dict:  # httpx encodes None params as "" instead of dropping them
+    return {k: v for k, v in kw.items() if v is not None}
+
+def _proj(ctx, project, all_projects):
+    return None if all_projects else (project or ctx.obj.settings.project)
+
+def _body(message, file):
+    if message is not None:
+        return message
+    if file is not None:
+        return file.read_text(encoding="utf-8")
+    if not sys.stdin.isatty() and (piped := sys.stdin.read()):  # empty pipe == omitted
+        return piped
+    return _OMIT
+
+def _link(spec):
+    target, _, reltype = spec.partition(":")  # first ':' only; ids/slugs hold none
+    return [target, reltype or "relates-to"]
+
+def _read_human(d):
+    links = "".join(f"\nlink: {e['type']} -> {e['target']}" for e in d.get("links") or [])
+    return (f"{d['id']} {d['category']}/{d['slug']} rev {d['revision'][:12]}\n"
+            f"{d['title']}{links}\n\n{d['body']}")
+
+@cli_guard
+def save(ctx: typer.Context, category: str = typer.Option(None, "--category"),
+         title: str = typer.Option(None, "--title"), project: str = typer.Option(None, "--project"),
+         tag: list[str] = typer.Option([], "--tag"), link: list[str] = typer.Option([], "--link"),
+         message: str = typer.Option(None, "-m"), file: Path = typer.Option(None, "--file"),
+         id: str = typer.Option(None, "--id"), append: bool = typer.Option(False, "--append"),
+         if_revision: str = typer.Option(None, "--if-revision"),
+         status: str = typer.Option(None, "--status"),
+         idempotency_key: str = typer.Option(None, "--idempotency-key")) -> None:
+    payload = {"category": category, "title": title, "id": id, "append": append, "status": status,
+               "project": project or ctx.obj.settings.project, "tags": tag,
+               "links": [_link(x) for x in link]}
+    payload = {k: v for k, v in payload.items() if v not in (None, [], False)}
+    if (body := _body(message, file)) is not _OMIT:
+        payload["body"] = body
+    headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
+                    "Idempotency-Key": idempotency_key})
+    _call(ctx, "POST", "/entities", lambda d: f"{d['id']} {d['slug']} rev {d['revision'][:12]}",
+          json_body=payload, headers=headers)
+
+@cli_guard
+def search(ctx: typer.Context, query: str = typer.Argument(...),
+           category: str = typer.Option(None, "--category"),
+           tag: list[str] = typer.Option([], "--tag"),
+           project: str = typer.Option(None, "--project"),
+           all_projects: bool = typer.Option(False, "--all-projects"),
+           status: str = typer.Option(None, "--status"),
+           linked_to: str = typer.Option(None, "--linked-to"), rel: str = typer.Option(None, "--rel"),
+           since: str = typer.Option(None, "--since"), limit: int = typer.Option(None, "--limit")) -> None:
+    params = _q(q=query, category=category.split(",") if category else None, tag=tag or None,
+                project=_proj(ctx, project, all_projects), all_projects=all_projects or None,
+                status=status, linked_to=linked_to, rel=rel, since=since, limit=limit)
+    _call(ctx, "GET", "/search", lambda hs: "\n".join(
+        f"{h['score']:.3f} {h['category']}/{h['slug']} {h['title']}  {h['snippet']}" for h in hs),
+        params=params)
+
+@cli_guard
+def list_(ctx: typer.Context, category: str = typer.Argument(None),
+          project: str = typer.Option(None, "--project"),
+          all_projects: bool = typer.Option(False, "--all-projects"),
+          tag: list[str] = typer.Option([], "--tag"), status: str = typer.Option(None, "--status"),
+          since: str = typer.Option(None, "--since"), limit: int = typer.Option(None, "--limit")) -> None:
+    params = _q(category=category, tag=tag or None, project=_proj(ctx, project, all_projects),
+                all_projects=all_projects or None, status=status, since=since, limit=limit)
+    _call(ctx, "GET", "/entities", lambda rs: "\n".join(
+        f"{e['updated']} {e['category']}/{e['slug']} {e['title']}" for e in rs), params=params)
+
+@cli_guard
+def read(ctx: typer.Context, id_or_slug: str = typer.Argument(...),
+         with_links: bool = typer.Option(False, "--with-links"),
+         direction: str = typer.Option("both", "--direction"), rel: str = typer.Option(None, "--rel"),
+         depth: int = typer.Option(1, "--depth")) -> None:
+    params = _q(with_links=with_links or None, direction=direction, rel=rel, depth=depth)
+    _call(ctx, "GET", f"/entities/{id_or_slug}", _read_human, params=params)

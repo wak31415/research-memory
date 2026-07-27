@@ -1,0 +1,99 @@
+"""save/search/list/read verbs, end-to-end through the in-process ASGI transport."""
+import json
+
+import pytest
+from typer.testing import CliRunner
+
+from mem.cli.main import app
+from mem.service import MemService
+
+runner = CliRunner()
+
+@pytest.fixture
+def service(tmp_path, cli_transport, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # clean cwd: no context file unless a test writes one
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    yield svc
+    svc.close()
+
+def _js(*args, **kw):  # create via --json save, return the parsed SaveResult
+    return json.loads(runner.invoke(app, ["--json", "save", "--category", "paper",
+                                          "--title", "T", *args], **kw).output)
+
+def test_save_create_prints_id_slug_rev_and_writes_file(service):
+    eid, slug, _, rev12 = runner.invoke(
+        app, ["save", "--category", "paper", "--title", "T", "-m", "hello"]).output.split()
+    r = service.read(eid)
+    assert r.slug == slug and r.revision.startswith(rev12) and "hello" in r.body
+    assert list(service.vault.root.rglob("*.md"))  # file landed on disk
+
+@pytest.mark.parametrize("args,kw,expected", [
+    (["-m", "viamsg"], {}, "viamsg"),                        # -m
+    (["--file", "@"], {}, "viafile"),                        # --file
+    ([], {"input": "viastdin"}, "viastdin"),                 # piped stdin
+    (["-m", "win", "--file", "@"], {"input": "no"}, "win"),  # -m beats --file beats stdin
+])
+def test_save_body_source_precedence(service, tmp_path, args, kw, expected):
+    if "@" in args:
+        (tmp_path / "b.txt").write_text("viafile")
+        args = [str(tmp_path / "b.txt") if a == "@" else a for a in args]
+    assert expected in service.read(_js(*args, **kw)["id"]).body
+
+def test_save_link_lands_typed_relation(service):
+    tgt = _js("--title", "Tgt")
+    src = _js("--link", f"{tgt['slug']}:tests", "-m", "s")
+    e = service.relations(src["id"])[0]
+    assert (e.target, e.type) == (tgt["id"], "tests")
+
+def test_save_replace_keeps_omitted_body_then_append(service):
+    d = _js("-m", "orig")
+    rep = _js("--id", d["id"], "--if-revision", d["revision"], "--title", "New")  # no body sent
+    r = service.read(d["id"])
+    assert rep["created"] is False and r.title == "New" and r.body.strip() == "orig"  # body kept
+    assert runner.invoke(app, ["save", "--id", d["id"], "--append", "-m", "more"]).exit_code == 0
+    assert "orig" in service.read(d["id"]).body and "more" in service.read(d["id"]).body
+
+def test_save_stale_revision_exits_1_with_mismatch(service):
+    d = _js("-m", "x")
+    r = runner.invoke(app, ["save", "--category", "paper", "--title", "T",
+                            "--id", d["id"], "--if-revision", "deadbeef", "-m", "y"])
+    assert r.exit_code == 1 and "revision mismatch" in r.output
+
+def test_save_uses_context_project(service, tmp_path):
+    (tmp_path / ".mem.yaml").write_text("project: ctxproj\n")
+    assert service.read(_js("-m", "x")["id"]).project == "ctxproj"
+
+def test_search_finds_corpus_with_snippet_and_json_locators(service):
+    _js("-m", "gradient descent optimization")
+    hits = json.loads(runner.invoke(app, ["--json", "search", "gradient"]).output)
+    assert hits and set(hits[0]["locator"]) >= {"entity_id", "block_id"} and hits[0]["snippet"]
+    assert "gradient" in runner.invoke(app, ["search", "gradient"]).output.lower()
+
+def test_list_category_filter(service):
+    _js("--title", "P")
+    _js("--category", "bug", "--title", "B")
+    rows = json.loads(runner.invoke(app, ["--json", "list", "bug"]).output)
+    assert {r["category"] for r in rows} == {"bug"}
+    both = runner.invoke(app, ["list"]).output
+    assert "paper/" in both and "bug/" in both
+
+def test_read_entity_json_body_revision_and_human_links(service):
+    tgt = _js("--title", "Tgt")
+    d = _js("--link", f"{tgt['slug']}:cites", "-m", "readbody")
+    rd = json.loads(runner.invoke(app, ["--json", "read", d["id"]]).output)
+    assert "readbody" in rd["body"] and rd["revision"] == d["revision"]  # --json: body + revision
+    out = runner.invoke(app, ["read", d["id"], "--with-links"]).output
+    assert tgt["id"] in out and "cites" in out  # human: --with-links renders the edge
+
+def test_search_category_comma_split_reaches_server_as_repeated_params(service):
+    _js("--title", "P", "-m", "alpha term")
+    _js("--category", "bug", "--title", "B", "-m", "alpha term")
+    hits = json.loads(runner.invoke(
+        app, ["--json", "search", "alpha", "--category", "paper,bug"]).output)
+    assert {h["category"] for h in hits} == {"paper", "bug"}  # both split cats filtered in
+
+def test_save_idempotency_key_lands_as_header_and_replays(service):
+    a = _js("-m", "once", "--idempotency-key", "k1")
+    b = _js("-m", "once", "--idempotency-key", "k1")  # same key + request -> server replay
+    assert a["id"] == b["id"] and len(list(service.vault.root.rglob("*.md"))) == 1

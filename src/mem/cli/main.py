@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import typer
 
-from mem.cli import admin
+from mem.cli import admin, verbs
 from mem.cli.client import Settings, resolve_settings
 
 app = typer.Typer(help="mem: portable semantic memory CLI.", no_args_is_help=True,
@@ -32,3 +32,6 @@ def out(ctx: typer.Context, data, human: Callable[[dict | list], str]) -> None:
 
 for _name in ("init", "serve", "status", "sync", "reindex"):
     app.command(_name)(getattr(admin, _name))
+for _name, _fn in (("save", verbs.save), ("search", verbs.search),
+                   ("list", verbs.list_), ("read", verbs.read)):
+    app.command(_name)(_fn)
