@@ -78,3 +78,58 @@ def test_mutate_keeps_default_provenance_block():
     e.title = "T2"
     out = render_document(apply_entity_to_document(e, doc))
     assert "title: T2" in out and "writer: user  # w" in out
+
+ARTIFACT_NO_MEDIA = """---
+id: 01ABC
+category: paper
+title: T
+created: 2026-07-21T16:40:00Z
+updated: 2026-07-21T16:40:00Z
+artifacts:
+  - id: fulltext
+    role: fulltext
+    path: _fulltext/t.md
+---
+Body.
+"""
+
+def test_noop_apply_preserves_artifact_omitting_media_type():
+    # (a) parse -> apply (zero mutation) -> render is byte-identical to input.
+    doc = parse_document(ARTIFACT_NO_MEDIA)
+    e = entity_from_document(doc)
+    out = render_document(apply_entity_to_document(e, doc))
+    assert out == ARTIFACT_NO_MEDIA
+    assert "media_type" not in out
+
+def test_body_edit_leaves_artifacts_block_bytes_untouched():
+    # (b) body-only edit must not touch the artifacts block.
+    doc = parse_document(ARTIFACT_NO_MEDIA)
+    e = entity_from_document(doc)
+    e.body = "Different body.\n"
+    out = render_document(apply_entity_to_document(e, doc))
+    assert "media_type" not in out
+    assert out == ARTIFACT_NO_MEDIA.replace("Body.\n", "Different body.\n")
+
+def test_explicit_default_media_type_not_churned():
+    # both-directions caveat: an explicit media_type: text/markdown must also survive.
+    text = ARTIFACT_NO_MEDIA.replace(
+        "    path: _fulltext/t.md\n",
+        "    path: _fulltext/t.md\n    media_type: text/markdown\n")
+    doc = parse_document(text)
+    e = entity_from_document(doc)
+    assert render_document(apply_entity_to_document(e, doc)) == text
+
+def test_non_default_media_type_round_trips_and_edits():
+    # (c) a non-default media_type round-trips and edits correctly.
+    text = ARTIFACT_NO_MEDIA.replace(
+        "    path: _fulltext/t.md\n",
+        "    path: _fulltext/t.csv\n    media_type: text/csv\n")
+    doc = parse_document(text)
+    e = entity_from_document(doc)
+    assert render_document(apply_entity_to_document(e, doc)) == text  # no-op round-trip
+    doc2 = parse_document(text)
+    e2 = entity_from_document(doc2)
+    e2.artifacts[0].path = "_fulltext/new.csv"
+    out = render_document(apply_entity_to_document(e2, doc2))
+    assert "media_type: text/csv" in out
+    assert "_fulltext/new.csv" in out and "_fulltext/t.csv" not in out

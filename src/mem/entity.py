@@ -4,7 +4,7 @@ keys become typed fields, unknown top-level keys stay untouched as ``Entity.extr
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ValidationError, field_validator
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
@@ -103,14 +103,35 @@ def _node(key: str, value: Any) -> Any:
         return [_flow(CommentedMap(m)) for m in value]
     return value
 
+_SUBMODEL_KEYS = frozenset({"provenance", "relations", "artifacts"})
+
+def _submodel_matches(key: str, existing: Any, entity: Entity) -> bool:
+    """True if the file's existing frontmatter value already represents the entity's
+    sub-model, so its bytes are left untouched. Compares parsed sub-models rather than
+    serialized dicts, so a default (e.g. artifact ``media_type``) is neither injected
+    when the file omits it nor churned when the file writes it explicitly.
+    """
+    try:
+        if key == "provenance":
+            return Provenance(**_plain(existing)) == entity.provenance
+        if key == "relations":
+            return [Relation(**_plain(m)) for m in existing] == entity.relations
+        return [ArtifactDecl(**_plain(m)) for m in existing] == entity.artifacts
+    except (TypeError, ValidationError):
+        return False
+
 def apply_entity_to_document(entity: Entity, doc: Document | None) -> Document:
     desired = _desired(entity)
     if doc is None:
         return new_document({k: _node(k, v) for k, v in desired.items()}, entity.body)
     fm = doc.frontmatter
     for key, value in desired.items():
-        if key not in fm or _plain(fm[key]) != value:
-            fm[key] = _node(key, value)
+        if key in fm and (
+            _plain(fm[key]) == value
+            or (key in _SUBMODEL_KEYS and _submodel_matches(key, fm[key], entity))
+        ):
+            continue
+        fm[key] = _node(key, value)
     for key in KNOWN_FIELDS - desired.keys() - {"provenance"}:  # provenance is never empty
         fm.pop(key, None)
     doc.body = entity.body

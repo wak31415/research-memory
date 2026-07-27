@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from mem.categories import PRESETS, CategoryRegistry, CategorySpec
 from mem.config import Config, RelationsSection, SearchSection, ServerSection, VaultSection
@@ -38,6 +39,11 @@ def test_folder_defaults_to_name_plus_s_when_not_given():
 def test_explicit_folder_is_kept():
     spec = CategorySpec(name="hypothesis", folder="hypotheses")
     assert spec.folder == "hypotheses"
+
+
+def test_missing_name_raises_validation_error_not_keyerror():
+    with pytest.raises(ValidationError):
+        CategorySpec()
 
 
 def test_get_unknown_category_suggests_close_match():

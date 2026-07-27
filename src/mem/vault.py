@@ -38,7 +38,9 @@ class Vault:
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = [d for d in dirnames if not d.startswith(("_", "."))]
             found.extend(
-                Path(dirpath) / name for name in filenames if name.endswith(".md")
+                Path(dirpath) / name
+                for name in filenames
+                if name.endswith(".md") and not name.startswith(".")
             )
         yield from sorted(found)
 
@@ -73,8 +75,8 @@ class Vault:
         (mem / "blobs").mkdir(parents=True, exist_ok=True)
         config_path = mem / "config.toml"
         if not config_path.exists():  # never overwrite an edited config
-            config_path.write_text(DEFAULT_CONFIG_TOML)
-        (mem / ".gitignore").write_text(_GITIGNORE)
+            config_path.write_text(DEFAULT_CONFIG_TOML, encoding="utf-8", newline="\n")
+        (mem / ".gitignore").write_text(_GITIGNORE, encoding="utf-8", newline="\n")
         vault = Vault(root)
         for spec in vault.registry.all():
             (root / spec.folder).mkdir(parents=True, exist_ok=True)

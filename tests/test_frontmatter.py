@@ -88,6 +88,13 @@ def test_unterminated_frontmatter_raises():
         parse_document("---\nid: X\nno closing fence\n")
 
 
+def test_closing_fence_at_eof_with_or_without_newline():
+    for text in ("---\nid: X\n---", "---\nid: X\n---\n"):
+        doc = parse_document(text)
+        assert doc.frontmatter["id"] == "X"
+        assert doc.body == ""
+
+
 # Guard: extra-spaced field + tz timestamp; a mis-detecting snapshot would re-dump.
 def test_unchanged_frontmatter_emits_raw_bytes_despite_reformatting():
     text = "---\nid: X\ncreated: 2026-07-21T16:40:00Z\nweird:     spaced value\n---\nold\n"
