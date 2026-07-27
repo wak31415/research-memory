@@ -46,12 +46,23 @@ def _decl_revision(vault_root: Path, artifact, artifact_store=None) -> str:
     return _revision(vault_root, artifact.path)
 
 
+def _blocks_revision(vault_root: Path, location: str | None, artifact_store=None) -> str:
+    if location is None:
+        return ""
+    if location.startswith("artifact:") and artifact_store:
+        try:
+            return artifact_store.stat(location.removeprefix("artifact:")).revision
+        except Exception:
+            return ""
+    return _revision(vault_root, location)
+
+
 def artifact_revisions(vault: Vault, entity: Entity, artifact_store=None) -> dict[str, tuple[str, str]]:
     """Return live artifact/sidecar revisions without mutating the derived index."""
     return {
         artifact.id: (
             _decl_revision(vault.root, artifact, artifact_store),
-            _revision(vault.root, artifact.blocks) if artifact.blocks is not None else "",
+            _blocks_revision(vault.root, artifact.blocks, artifact_store),
         )
         for artifact in entity.artifacts
     }
@@ -85,8 +96,7 @@ def indexed_artifacts_changed(vault: Vault, conn: sqlite3.Connection, entity_id:
             revision = row["revision"]
         else:
             revision = _revision(vault.root, location)
-        blocks_revision = (
-            _revision(vault.root, row["blocks_path"]) if row["blocks_path"] else "")
+        blocks_revision = _blocks_revision(vault.root, row["blocks_path"], artifact_store)
         if (revision, blocks_revision) != (row["revision"], row["blocks_revision"]):
             return True
     return False
@@ -98,7 +108,7 @@ def index_artifacts(vault: Vault, conn: sqlite3.Connection, entity: Entity, row:
     itself). Each artifact and any declared blocks sidecar gets its byte-derived revision."""
     conn.execute("DELETE FROM artifacts WHERE entity_id = ?", (entity.id,))
     for a in entity.artifacts:
-        blocks_revision = _revision(vault.root, a.blocks) if a.blocks is not None else ""
+        blocks_revision = _blocks_revision(vault.root, a.blocks, artifact_store)
         conn.execute(
             "INSERT INTO artifacts (entity_id, artifact_id, role, path, media_type, "
             "revision, blocks_path, blocks_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

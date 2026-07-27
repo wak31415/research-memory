@@ -184,3 +184,28 @@ def test_include_image_puts_backend_asset_and_appends_markdown(svc):
     assert "![loss curve](_assets/" in svc.read(eid).body
     assert (svc.vault.root / "problems" / "_assets" / "attention" / "plot.png").read_bytes() == b"PNG"
     assert result.revision == svc.read(eid).revision
+
+
+def test_artifact_store_blocks_sidecar_is_indexed(svc):
+    created = svc.save(category="paper", title="Stored blocks", body="Summary")
+    full_ref = f"{created.path}::full-text.md"
+    blocks_ref = f"{created.path}::mem.blocks.v1.jsonl"
+    full = svc.artifact_store.put(full_ref, b"Extracted text", "text/markdown")
+    svc.artifact_store.put(
+        blocks_ref,
+        b'{"id":"p1","text":"remote sidecar phrase","page":7,'
+        b'"section_path":["Results"]}\n',
+        "application/x-ndjson",
+    )
+    svc.attach_artifact(
+        created.id,
+        artifact=ArtifactDecl(
+            id="full-text", role="full-text", uri=f"artifact:{full.ref}",
+            revision=full.revision, blocks=f"artifact:{blocks_ref}",
+        ),
+        if_revision=created.revision,
+    )
+    [result] = svc.search("remote sidecar phrase")
+    assert result.locator.artifact_id == "full-text"
+    assert svc.read_block(
+        created.id, result.locator.artifact_id, result.locator.block_id).page == 7

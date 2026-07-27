@@ -93,8 +93,14 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
     for a in conn.execute(  # ingest each declared blocks sidecar into the same txn
             "SELECT artifact_id, role, revision, blocks_path, blocks_revision FROM artifacts "
             "WHERE entity_id = ? AND blocks_path IS NOT NULL", (entity.id,)).fetchall():
-        p = validate_artifact_path(vault.root, a["blocks_path"])
-        ingest_sidecar_blocks(conn, row, a, p.read_text(encoding="utf-8") if p.exists() else "")
+        location = a["blocks_path"]
+        if location.startswith("artifact:") and artifact_store is not None:
+            with artifact_store.open(location.removeprefix("artifact:")) as stream:
+                blocks_text = stream.read().decode("utf-8")
+        else:
+            p = validate_artifact_path(vault.root, location)
+            blocks_text = p.read_text(encoding="utf-8") if p.exists() else ""
+        ingest_sidecar_blocks(conn, row, a, blocks_text)
     conn.commit()  # the whole entity build commits atomically here, or not at all
     return row
 
