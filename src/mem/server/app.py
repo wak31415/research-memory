@@ -78,6 +78,12 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
                             await asyncio.wait_for(stop.wait(), timeout=interval)
                         except TimeoutError:
                             try:
+                                # Deliberately stay on the service's owning loop thread.
+                                # SQLite connections and the service's single-flight lock
+                                # cannot safely be moved through asyncio.to_thread. External
+                                # backends are synchronous, so their request latency pauses
+                                # this server loop; deployments needing nonblocking remote
+                                # sync should run `mem sync` from a separate service process.
                                 service.sync()
                             except Exception:
                                 logger.exception("periodic storage sync failed")

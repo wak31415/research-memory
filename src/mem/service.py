@@ -164,7 +164,8 @@ class MemService:
                 logger.warning("embedder unavailable; search will be keyword-only: %s", exc)
                 embedder = None
         self.embedder = embedder
-        heal_pending(self.vault, self.index, self.ops)  # finish any crash-interrupted write
+        heal_pending(
+            self.vault, self.index, self.ops, self.storage)  # finish crash-interrupted writes
 
     def _apply_contributions(self) -> None:
         """Wire buffered plugin contributions with their owning PluginContext. Event
