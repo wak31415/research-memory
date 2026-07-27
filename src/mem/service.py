@@ -457,7 +457,7 @@ class MemService:
     def portable_schema(self) -> dict:
         return {"categories": {
             spec.name: spec.model_dump() for spec in self.vault.registry.all()
-        }}
+        }, "relations": [shape.model_dump() for shape in self.vault.config.relations.declared]}
 
     def schema_diff(self) -> dict:
         portable = self.portable_schema()

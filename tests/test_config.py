@@ -83,6 +83,12 @@ def test_negative_sync_interval_is_rejected(tmp_path):
     with pytest.raises(ValidationError):
         load_config(tmp_path)
 
+def test_declared_relation_shapes_parse(tmp_path):
+    root = _write(tmp_path, '[[relations.declared]]\ntype="tests"\n'
+                  'source="experiment"\ntarget="hypothesis"\n')
+    shape = load_config(root).relations.declared[0]
+    assert (shape.type, shape.source, shape.target) == ("tests", "experiment", "hypothesis")
+
 def test_unknown_keys_ignored(tmp_path):
     _write(tmp_path, '[vault]\nlink_style = "wikilink"\nbogus = "nope"\n')
     cfg = load_config(tmp_path)

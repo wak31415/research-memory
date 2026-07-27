@@ -22,12 +22,18 @@ class SearchSection(BaseModel):
     model_config = ConfigDict(extra="ignore")
     embedder: str = "local:bge-small-en-v1.5"
 
+class RelationDeclaration(BaseModel):
+    type: str
+    source: str
+    target: str
+
 class RelationsSection(BaseModel):
     model_config = ConfigDict(extra="ignore")
     suggested: list[str] = [
         "addresses", "tests", "resolves", "based-on", "references", "relates-to",
     ]
     max_traversal_depth: int = 5
+    declared: list[RelationDeclaration] = []
 
 class NotionStorageSection(BaseModel):
     model_config = ConfigDict(extra="ignore")
