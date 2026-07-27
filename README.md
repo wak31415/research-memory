@@ -1,25 +1,310 @@
 # mem
 
-mem is a portable semantic memory layer for research work: it stores memory
-as markdown files in a folder you own, maintains a derived index for hybrid
-full-text + vector search, and exposes a small stable verb set (`save`,
-`search`, `list`, `read`, `edit`, `link`, `forget`) identically through a
-CLI, an HTTP API, and MCP tools. See
-`docs/superpowers/specs/2026-07-21-mem-v1-design.md` for the full design.
-Status: v1 under construction.
+`mem` is a local-first semantic memory service for research projects. It keeps
+the canonical record as readable Markdown in a directory you own, builds a
+recreatable SQLite full-text/vector index, and exposes the same small verb set
+through a CLI, HTTP API, and MCP server:
 
-## HTTP deployment security
+`save`, `search`, `list`, `read`, `edit`, `link`, and `forget`.
 
-The v1 HTTP server is intended for direct localhost access. For access from
-another machine, keep the server on a trusted private path such as Tailscale or
-an SSH tunnel.
+The vault may be an ordinary folder or an Obsidian vault. Notes remain editable
+with normal tools and suitable for Git; `.mem/index.db` is derived state, while
+`.mem/ops.db` stores durable operational state such as jobs and idempotency
+records.
 
-- Do not expose mem through a local reverse proxy or sidecar unless that proxy
-  independently authenticates every request. The v1 server trusts a loopback
-  socket peer, so proxy-forwarded remote traffic would otherwise appear local.
-- Do not send the bearer token over unencrypted remote HTTP. Use an SSH tunnel,
-  Tailscale, or a TLS-terminating authenticated gateway.
-- A non-localhost bind must have a bearer token configured.
+> **Status:** pre-1.0 and under active development. The core service, CLI,
+> HTTP/MCP transports, hybrid search, artifact indexing, jobs, and plugin SDK
+> are implemented and tested. The planned Marker (`mem-paper`) and Zotero
+> (`mem-zotero`) integrations live in separate packages and are not included in
+> this repository. A Notion storage backend is deferred; Obsidian works today
+> by opening the Markdown vault directly.
 
-Proxy-aware authentication and startup enforcement are tracked in
+## Highlights
+
+- Human-readable Markdown is canonical; databases can be rebuilt.
+- Keyword search works in the base install; local or OpenAI-compatible
+  embeddings add semantic search.
+- Typed links connect problems, hypotheses, experiments, papers, and datasets.
+- Revision guards and idempotency keys protect agent-driven writes.
+- One service exposes HTTP, streamable HTTP MCP at `/mcp`, and a thin CLI.
+- Python entry-point plugins can add actions, event handlers, jobs, categories,
+  relations, and embedding providers.
+
+## Requirements
+
+- Python 3.12 or newer
+- [`uv`](https://docs.astral.sh/uv/)
+- Optional: Git for versioning the vault
+- Optional: Obsidian for browsing and editing the vault
+
+## Installation
+
+For development from this checkout:
+
+```bash
+git clone <repository-url> research-memory
+cd research-memory
+uv sync
+uv run pytest
+uv run mem --help
+```
+
+Install the CLI from a checkout into an isolated `uv` tool environment:
+
+```bash
+uv tool install .
+mem --help
+```
+
+For local semantic embeddings, include the heavier optional dependency:
+
+```bash
+uv sync --extra embed
+# or, for a tool install from this checkout:
+uv tool install '.[embed]'
+```
+
+Without that extra, the default local embedder is unavailable and the service
+falls back to keyword-only search. This is safe and is reported as a warning.
+
+## Quick start
+
+Initialize a vault and start the service:
+
+```bash
+mkdir research-vault
+mem init research-vault
+mem serve --vault research-vault
+```
+
+In another terminal:
+
+```bash
+mem status
+mem save --category hypothesis --title "Hierarchical memory improves recall" \
+  --project pyramid-vidmem --status untested \
+  -m "Test retrieval quality against a flat memory baseline."
+mem search "hierarchical memory" --project pyramid-vidmem
+mem list experiment --project pyramid-vidmem
+```
+
+`mem serve` binds to `127.0.0.1:6363` by default. Run it from a service manager
+for long-lived use, and point clients at it with `MEM_URL`.
+
+## Project context
+
+Add `.mem.yaml` (or `.config/mem.yaml`) to a research repository so CLI calls
+automatically use the right project:
+
+```yaml
+project: pyramid-vidmem
+url: http://127.0.0.1:6363
+token_env: MEM_TOKEN
+```
+
+Configuration precedence is:
+
+1. `--url` and `--token`
+2. `MEM_URL` and `MEM_TOKEN`
+3. the nearest context file found by walking up from the current directory
+4. `http://127.0.0.1:6363`
+
+For safety, `MEM_TOKEN` is not sent to a URL supplied by a context file unless
+that file explicitly names a `token_env` variable.
+
+## Vault configuration
+
+`mem init` creates `<vault>/.mem/config.toml`. The complete built-in shape is:
+
+```toml
+[vault]
+link_style = "wikilink" # "wikilink" or "markdown"
+
+[server]
+host = "127.0.0.1"
+port = 6363
+token = "" # required before binding to a non-loopback address
+
+[search]
+# local:<sentence-transformers model>, openai:<model>, or "" for keyword-only
+embedder = "local:bge-small-en-v1.5"
+
+[relations]
+suggested = ["addresses", "tests", "resolves", "based-on", "references", "relates-to"]
+max_traversal_depth = 5
+
+[categories.problem]
+status = ["open", "resolved"]
+
+[categories.bug]
+status = ["open", "fixed"]
+
+[categories.hypothesis]
+folder = "hypotheses"
+status = ["untested", "testing", "supported", "refuted"]
+
+[categories.experiment]
+dated = true
+
+[categories.paper]
+external = true
+
+[categories.dataset]
+external = true
+```
+
+Category tables support `folder`, `dated`, `external`, and an optional list of
+allowed `status` values. Categories are declared-only: once any category tables
+exist, only those configured categories (plus plugin contributions) are valid.
+
+### Embedding providers
+
+Keyword-only search needs no configuration:
+
+```toml
+[search]
+embedder = ""
+```
+
+Local embeddings require the `embed` extra:
+
+```toml
+[search]
+embedder = "local:bge-small-en-v1.5"
+```
+
+OpenAI-compatible embeddings use environment variables rather than storing a
+key in the vault:
+
+```toml
+[search]
+embedder = "openai:text-embedding-3-small"
+```
+
+```bash
+export OPENAI_API_KEY=...
+# Optional for a compatible self-hosted endpoint:
+export MEM_OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+```
+
+After changing providers, rebuild vectors with:
+
+```bash
+mem reindex --embeddings
+```
+
+### Network and authentication
+
+Loopback clients require no token. To listen on another interface, first set a
+non-empty token in `.mem/config.toml`, then explicitly pass a host:
+
+```toml
+[server]
+host = "0.0.0.0"
+port = 6363
+token = "replace-with-a-long-random-secret"
+```
+
+```bash
+mem serve --vault /path/to/vault --host 0.0.0.0
+export MEM_URL=http://server.example:6363
+export MEM_TOKEN=replace-with-a-long-random-secret
+```
+
+Prefer an SSH tunnel or private overlay network. The server intentionally
+refuses a non-loopback bind without a configured bearer token.
+
+Do not expose `mem` through a local reverse proxy or sidecar unless that proxy
+independently authenticates every request. The v1 server trusts a loopback
+socket peer, so proxy-forwarded remote traffic would otherwise appear local.
+Do not send the bearer token over unencrypted remote HTTP; use an SSH tunnel,
+Tailscale, or a TLS-terminating authenticated gateway. Proxy-aware
+authentication and startup enforcement are tracked in
 [issue #72](https://github.com/wak31415/research-memory/issues/72).
+
+## Obsidian
+
+Use an Obsidian vault itself as the `mem` vault, or open an initialized `mem`
+vault in Obsidian. The default `wikilink` style is native to Obsidian, and
+`.obsidian`, `.mem`, and underscore-prefixed directories are excluded from
+entity discovery. Edits made in Obsidian become searchable after:
+
+```bash
+mem sync
+```
+
+Choose `link_style = "markdown"` if another Markdown editor is the primary UI.
+Obsidian is a view/editor over the canonical store, not a second synchronization
+backend.
+
+## Plugins and external integrations
+
+Plugins are normal Python packages exposing the `mem.plugins` entry-point
+group. Install them into the same environment that runs `mem serve`:
+
+```bash
+mem plugin install <pypi-package-or-https-github-url> --vault /path/to/vault
+mem plugin list --vault /path/to/vault
+# restart mem serve after install, update, or removal
+```
+
+Only install trusted packages: plugins run in the server process with the same
+filesystem and network privileges as `mem`. Pins are recorded in
+`.mem/plugins.toml`; plugins are not sandboxed.
+
+Plugin-specific configuration uses a namespaced table:
+
+```toml
+[plugin.zotero]
+library_id = "1234567"
+api_key_env = "ZOTERO_API_KEY"
+default_collection = "pyramid-vidmem"
+
+[plugin.paper]
+summary_agent = "claude -p"
+```
+
+The exact keys belong to each plugin; core preserves the tables and exposes
+them through the plugin context. Discover and invoke installed actions through
+any transport:
+
+```bash
+mem action list
+mem action describe paper.ingest
+mem action invoke paper.ingest --input '{"source":"paper.pdf"}'
+```
+
+Current integration support:
+
+| Integration | Status | Intended role |
+|---|---|---|
+| Obsidian | Core-compatible now | Open/edit the Markdown vault |
+| Marker PDF ingestion | Separate `mem-paper` plugin required | PDF to full text, figures, and indexed blocks |
+| Zotero | Separate `mem-zotero` plugin required | File ingested papers into Zotero; existing-library import is deferred |
+| Notion | Deferred | Possible future API-backed storage/capture integration |
+
+## MCP
+
+The streamable HTTP MCP endpoint is served at:
+
+```text
+http://127.0.0.1:6363/mcp
+```
+
+It exposes the seven core verbs plus `action_list`, `action_describe`, and
+`action_invoke`. When authentication is configured, supply the same bearer
+token used by the HTTP API. The repository also includes an agent workflow at
+`.claude/skills/mem-research/SKILL.md`.
+
+## Development
+
+```bash
+uv sync
+uv run pytest
+uv run ruff check .
+```
+
+Tests live in `tests/`; package code lives in `src/mem/`. New behavior should
+arrive with tests. See the [design](docs/superpowers/specs/2026-07-21-mem-v1-design.md)
+and [implementation roadmap](docs/superpowers/plans/2026-07-21-mem-v1-roadmap.md)
+for invariants and planned work.
