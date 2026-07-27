@@ -27,20 +27,19 @@ def test_load_plugins_applies_every_contribution_surface(monkeypatch, tmp_path):
             reg.add_relation_types("sweeps", "tunes")
             reg.add_embedder("dummy", lambda spec: types.SimpleNamespace(
                 model_id=spec, dims=1, embed=lambda ts: [[0.0]] * len(ts)))
-            reg.on_event("entity.saved", lambda p: fired.append(p["slug"]))
-            reg.add_job_type("reindex", lambda p: fired.append(("job", p)))
-            reg.add_action({"name": "sweep.run"})
+            # handlers now receive (payload, ctx) -- ctx is the owning plugin's context
+            reg.on_event("entity.saved", lambda p, ctx: fired.append((p["slug"], ctx.name)))
+            reg.add_job_type("reindex", lambda p, ctx: fired.append(("job", p, ctx.name)))
     _fake_eps(monkeypatch, sweep=Plug())
     svc = MemService(tmp_path / "vault", embedder=None)
     try:
         assert svc.plugins == ["sweep"]
         r = svc.save(category="sweep", title="First Sweep")  # category usable before any save
         assert r.created and "sweep" in svc.dated_categories
-        assert r.slug in fired  # event handler fired on entity.saved
+        assert (r.slug, "sweep") in fired  # event handler fired with its plugin's ctx
         assert {"sweeps", "tunes"} <= set(svc.plugin_registry.relation_types)
-        assert svc.plugin_registry.actions == [{"name": "sweep.run"}]
         svc.jobs.enqueue("reindex", {"n": 1})  # job type runnable through the shared queue
-        assert svc.jobs.run_once() is True and ("job", {"n": 1}) in fired
+        assert svc.jobs.run_once() is True and ("job", {"n": 1}, "sweep") in fired
         assert get_embedder("dummy:x").model_id == "dummy:x"  # embedder prefix resolves
     finally:
         EMBED_REGISTRY.pop("dummy", None)

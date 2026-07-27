@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from mem.actions import ActionRegistry
 from mem.artifacts import validate_artifact_path
 from mem.blocks_v1 import verify_locator
 from mem.categories import CategorySpec
@@ -116,6 +117,8 @@ class MemService:
         self.plugin_registry = PluginRegistry(self.vault.registry, self.events, self.jobs)
         self.plugins = load_plugins(self.plugin_registry) if plugins else []
         self.plugin_contexts = {name: PluginContext(name, self) for name in self.plugins}
+        self.actions = ActionRegistry(self.jobs, PluginContext("core", self))
+        self._apply_contributions()  # events/jobs/actions get their owning plugin's ctx
         self.dated_categories = {s.name for s in self.vault.registry.all() if s.dated}
         if embedder == "auto":
             try:
@@ -125,6 +128,21 @@ class MemService:
                 embedder = None
         self.embedder = embedder
         heal_pending(self.vault, self.index, self.ops)  # finish any crash-interrupted write
+
+    def _apply_contributions(self) -> None:
+        """Wire buffered plugin contributions with their owning PluginContext. Event
+        and job handlers are wrapped so plugin code sees ``(payload, ctx)`` while the
+        EventBus/JobQueue payload-only contract is unchanged; actions register into the
+        ActionRegistry. Direct service-level registrations keep payload-only signatures."""
+        reg = self.plugin_registry
+        for pname, name, handler, hname in reg.event_handlers:
+            ctx = self.plugin_contexts[pname]
+            self.events.register(name, lambda p, h=handler, c=ctx: h(p, c), hname)
+        for pname, jtype, handler in reg.job_types:
+            ctx = self.plugin_contexts[pname]
+            self.jobs.register(jtype, lambda p, h=handler, c=ctx: h(p, c))
+        for pname, spec in reg.actions:
+            self.actions.add(spec, self.plugin_contexts[pname])
 
     def close(self) -> None:
         self.index.close()

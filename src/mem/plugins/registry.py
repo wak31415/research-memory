@@ -24,8 +24,11 @@ class PluginRegistry:
         self._categories = categories  # CategoryRegistry (vault.registry)
         self._events = events          # EventBus
         self._jobs = jobs              # JobQueue
+        self._current: str | None = None  # plugin whose register() is running now
         self.relation_types: list[str] = []
-        self.actions: list[Any] = []
+        self.actions: list[Any] = []       # (plugin, ActionSpec)
+        self.event_handlers: list[Any] = []  # (plugin, name, handler, handler_name)
+        self.job_types: list[Any] = []       # (plugin, job_type, handler)
 
     def add_category(self, spec: CategorySpec) -> None:
         self._categories.add(spec)  # DuplicateCategoryError on a name clash
@@ -33,18 +36,18 @@ class PluginRegistry:
     def add_relation_types(self, *names: str) -> None:
         self.relation_types.extend(names)
 
-    def add_action(self, spec: Any) -> None:  # opaque ActionSpec until Task 48
-        self.actions.append(spec)
+    def add_action(self, spec: Any) -> None:  # ActionSpec; wired in service after contexts exist
+        self.actions.append((self._current, spec))
 
     def add_embedder(self, prefix: str, factory: Callable[[str], Any]) -> None:
         register_embedder(prefix, factory)  # -> global embedder provider registry
 
     def add_job_type(self, job_type: str, handler: Callable[[dict], None]) -> None:
-        self._jobs.register(job_type, handler)  # -> JobQueue, before the worker drains
+        self.job_types.append((self._current, job_type, handler))  # ctx-wrapped in service
 
     def on_event(self, name: str, handler: Callable[[dict], None],
                  handler_name: str | None = None) -> None:
-        self._events.register(name, handler, handler_name)  # -> EventBus, in order
+        self.event_handlers.append((self._current, name, handler, handler_name))
 
 
 def load_plugins(registry: PluginRegistry, group: str = "mem.plugins") -> list[str]:
@@ -52,11 +55,13 @@ def load_plugins(registry: PluginRegistry, group: str = "mem.plugins") -> list[s
     with a MemError naming the plugin. Returns the loaded plugin names."""
     loaded: list[str] = []
     for ep in entry_points(group=group):
+        registry._current = ep.name  # tag every contribution with its owning plugin
         try:
             ep.load().register(registry)
         except Exception as exc:
             raise MemError(f"plugin '{ep.name}' failed to register: {exc}") from exc
         loaded.append(ep.name)
+    registry._current = None
     return loaded
 
 
