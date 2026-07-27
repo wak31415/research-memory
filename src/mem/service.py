@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from mem.categories import CategorySpec
+from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
 from mem.entity import (Entity, Provenance, Relation, apply_entity_to_document,
                         entity_from_document)
@@ -134,6 +135,36 @@ class MemService:
         self._commit(op_id, path, text, doc, entity, row.path, after)
         return SaveResult(id=entity.id, slug=row.slug, revision=after,
                           path=row.path, created=False)
+
+    def edit(self, id_or_slug: str, old_string: str, new_string: str, *,
+             if_revision: str | None = None, actor: str = "user") -> SaveResult:
+        """Apply a str_replace patch to the BODY only (frontmatter untouched),
+        reusing the replace leg's op-logged commit. Revision is checked BEFORE
+        matching, so a stale revision beats any EditMatchError."""
+        with self._lock:
+            row = get_entity(self.index, id_or_slug)  # id then slug
+            if row is None:
+                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            if if_revision is None:
+                raise MemError("--if-revision is required to edit")
+            path = self.vault.root / row.path
+            current = path.read_text(encoding="utf-8")
+            before = compute_revision(current)  # file text is the revision authority
+            if before != if_revision:
+                raise RevisionMismatchError(if_revision, before)  # before any matching
+            doc = parse_document(current)
+            entity = entity_from_document(doc)
+            entity.body = apply_patch(entity.body, old_string, new_string, path=row.path)
+            entity.updated = datetime.now(UTC)
+            apply_entity_to_document(entity, doc)  # in place: unknown frontmatter survives
+            text = render_document(doc)
+            after = compute_revision(text)
+            op_id = record_op(self.ops, actor=actor, op="entity.edit", entity_id=entity.id,
+                              before_revision=before, after_revision=after,
+                              detail={"path": row.path, "slug": row.slug})
+            self._commit(op_id, path, text, doc, entity, row.path, after)
+            return SaveResult(id=entity.id, slug=row.slug, revision=after,
+                              path=row.path, created=False)
 
     def _create(self, category, title, body, project, tags, links, status, actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)
