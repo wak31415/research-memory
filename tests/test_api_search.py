@@ -61,6 +61,24 @@ def test_relations_link_then_unlink_round_trips_through_traversal(client):
     assert r2.status_code == 200
     assert client.get(f"/entities/{a['id']}/relations").json() == []
 
+def test_relations_idempotency_key_replay_and_conflict(client, service):
+    a = _create(client, title="Source")
+    b = _create(client, title="Target")
+    c = _create(client, title="Other")
+    hdr = {"If-Match": f'"{a["revision"]}"', "Idempotency-Key": "rk1"}
+    body = {"source": a["id"], "target": b["id"], "type": "cites"}
+    r1 = client.post("/relations", json=body, headers=hdr)
+    r2 = client.post("/relations", json=body, headers=hdr)  # same key + hash -> replay
+    assert (r1.status_code, r2.status_code) == (200, 200)
+    assert r1.json()["revision"] == r2.json()["revision"]
+    n = service.ops.execute("SELECT COUNT(*) FROM oplog WHERE op='entity.link'").fetchone()[0]
+    assert n == 1  # replay recorded exactly one link op
+    conflict = client.post("/relations", json={**body, "target": c["id"]}, headers=hdr)
+    assert conflict.status_code == 409  # same key, different request -> conflict
+
+def test_relations_traversal_unknown_entity_is_404(client):
+    assert client.get("/entities/01NONEXISTENT/relations").status_code == 404
+
 def test_relations_stale_if_match_is_412(client):
     a = _create(client, title="Source")
     b = _create(client, title="Target")

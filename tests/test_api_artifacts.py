@@ -7,6 +7,7 @@ import hashlib
 import pytest
 from fastapi.testclient import TestClient
 
+from mem.config import DEFAULT_CONFIG_TOML
 from mem.server.app import create_app
 from mem.service import MemService
 
@@ -80,6 +81,21 @@ def test_categories_lists_six_presets_with_trait_values(client):
     assert by_name["experiment"]["dated"] is True
     assert by_name["paper"]["external"] is True
     assert by_name["problem"]["folder"] == "problems"
+
+
+def test_categories_reflects_seeded_custom_category(tmp_path):
+    root = tmp_path / "vault"
+    (root / ".mem").mkdir(parents=True)
+    (root / ".mem" / "config.toml").write_text(
+        DEFAULT_CONFIG_TOML + '\n[categories.decision]\nstatus = ["proposed", "accepted"]\n')
+    svc = MemService(root, embedder=None)
+    try:
+        by_name = {c["name"]: c
+                   for c in TestClient(create_app(svc)).get("/categories").json()}
+        assert by_name["decision"]["status"] == ["proposed", "accepted"]  # seeded table
+        assert by_name["decision"]["folder"] == "decisions"  # default folder from name
+    finally:
+        svc.close()
 
 
 def test_artifacts_routes_require_auth_non_loopback_401(service):

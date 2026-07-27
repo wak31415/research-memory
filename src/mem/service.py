@@ -126,7 +126,7 @@ class MemService:
             return report, absorb_external(self.vault, self.index, self.ops, report)
 
     def save(self, *, category: str | None = None, title: str | None = _UNSET,
-             body: str = "", project: str | None = _UNSET, tags: Sequence[str] = _UNSET,
+             body: str = _UNSET, project: str | None = _UNSET, tags: Sequence[str] = _UNSET,
              links: Sequence[tuple[str, str]] = (), status: str | None = _UNSET,
              actor: str = "user", id: str | None = None,
              if_revision: str | None = None, append: bool = False,
@@ -137,9 +137,9 @@ class MemService:
                     raise MemError("links are only accepted on create; use the link verb")
                 return self._write_existing(id, category, title, body, project, tags,
                                             status, if_revision, append, actor)
-            return self._create(category, _kept(title, None), body, _kept(project, None),
+            return self._create(category, _kept(title, None), _kept(body, ""), _kept(project, None),
                                 _kept(tags, ()), links, _kept(status, None), actor)
-        request = {"category": category, "title": _jsonable(title), "body": body,
+        request = {"category": category, "title": _jsonable(title), "body": _jsonable(body),
                    "project": _jsonable(project), "tags": _jsonable(tags),
                    "links": [list(x) for x in links], "status": _jsonable(status),
                    "actor": actor, "id": id, "if_revision": if_revision, "append": append}
@@ -167,6 +167,8 @@ class MemService:
             if if_revision is not None or category is not None or any(
                     v is not _UNSET for v in (title, project, tags, status)):
                 raise MemError("append cannot change metadata or take --if-revision")
+            if body is _UNSET:  # append has nothing to append without a body
+                raise MemError("append requires a body")
             old = entity.body
             entity.body = old.rstrip("\n") + "\n" + body if old else body
             op = "entity.append"
@@ -188,7 +190,8 @@ class MemService:
             if status is not _UNSET:
                 self._check_status(self.vault.registry.get(entity.category), status)
                 entity.status = status
-            entity.body = body
+            if body is not _UNSET:  # omitted -> keep current body; explicit "" clears it
+                entity.body = body
             op = "entity.replace"
         entity.updated = datetime.now(UTC)
         apply_entity_to_document(entity, doc)  # in place: preserves unknown fields byte-exact
