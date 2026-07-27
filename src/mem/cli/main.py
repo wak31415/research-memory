@@ -46,3 +46,8 @@ app.add_typer(category_app, name="category")
 events_app = typer.Typer(help="Event log commands.")
 events_app.command("list")(admin.events_list)
 app.add_typer(events_app, name="events")
+
+jobs_app = typer.Typer(help="Job queue commands.")
+jobs_app.command("list")(admin.jobs_list)
+jobs_app.command("retry")(admin.jobs_retry)
+app.add_typer(jobs_app, name="jobs")

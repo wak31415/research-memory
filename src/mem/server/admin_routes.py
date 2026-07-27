@@ -26,3 +26,12 @@ async def admin_reindex(body: ReindexBody, request: Request) -> dict:
 @router.get("/admin/events")
 async def admin_events(request: Request, limit: int = 50) -> list[dict]:
     return request.app.state.service.events.recent(limit=limit)
+
+@router.get("/admin/jobs")
+async def admin_jobs(request: Request, limit: int = 50) -> list[dict]:
+    return request.app.state.service.jobs.list(limit=limit)
+
+@router.post("/admin/jobs/{job_id}/retry")
+async def admin_job_retry(job_id: int, request: Request) -> dict:
+    request.app.state.service.jobs.retry(job_id)
+    return {"id": job_id, "status": "queued"}

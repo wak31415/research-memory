@@ -28,7 +28,7 @@ def serve(host: str | None = typer.Option(None, "--host"),
         bind_host = host or svc.vault.config.server.host
         bind_port = port or svc.vault.config.server.port
         validate_bind(bind_host, svc.vault.config.server.token)
-        uvicorn.run(create_app(svc), host=bind_host, port=bind_port)
+        uvicorn.run(create_app(svc, start_worker=True), host=bind_host, port=bind_port)
     except MemError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -70,3 +70,16 @@ def _events_human(data: list[dict]) -> str:
         return "(no events)"
     return "\n".join(f"{e['ts']} {e['name']} handler={e['handler']} outcome={e['outcome']}"
                      for e in data)
+
+@cli_guard
+def jobs_list(ctx: typer.Context, limit: int = typer.Option(50, "--limit")) -> None:
+    from mem.cli.main import out
+    resp = request(api_client(ctx.obj.settings), "GET", "/admin/jobs", params={"limit": limit})
+    out(ctx, resp.json(), lambda d: "\n".join(
+        f"{j['id']} {j['type']} {j['status']} attempts={j['attempts']}" for j in d) or "(no jobs)")
+
+@cli_guard
+def jobs_retry(ctx: typer.Context, job_id: int = typer.Argument(...)) -> None:
+    from mem.cli.main import out
+    resp = request(api_client(ctx.obj.settings), "POST", f"/admin/jobs/{job_id}/retry")
+    out(ctx, resp.json(), lambda d: f"job {d['id']}: {d['status']}")

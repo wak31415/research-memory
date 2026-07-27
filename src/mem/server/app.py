@@ -3,11 +3,15 @@
 dependency on every route but ``/health``. Entity/search/artifact routers
 are mounted under the auth-gated router built here.
 """
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
                         NotFoundError, RevisionMismatchError, UnknownCategoryError)
+from mem.ops_db import open_ops
 from mem.server.admin_routes import router as admin_router
 from mem.server.artifacts_routes import router as artifacts_router
 from mem.server.auth import require_auth
@@ -51,12 +55,28 @@ class _McpAuth:
         await self.app(scope, receive, send)
 
 
-def create_app(service: MemService) -> FastAPI:
+def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
     # Concurrency invariant: keep every route `async def` -- unlocked DB reads are safe
     # only on the single event-loop thread (see db.connect); a sync/threadpool route
     # must add a read lock or per-thread connections first.
     mcp_app = build_mcp(service).http_app(path="/")  # ASGI app; its lifespan drives MCP
-    app = FastAPI(lifespan=mcp_app.lifespan)          # combine so the /mcp mount serves
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with mcp_app.lifespan(app):  # nest so the /mcp mount still serves
+            worker, task, stop = None, None, asyncio.Event()
+            if start_worker:  # own ops conn: run_once runs off-loop, HTTP uses service.ops
+                worker = service.jobs.for_worker(open_ops(service.vault.mem_dir() / "ops.db"))
+                task = asyncio.create_task(worker.worker(stop))
+            try:
+                yield
+            finally:
+                if task is not None:
+                    stop.set()
+                    await task
+                    worker.ops.close()
+
+    app = FastAPI(lifespan=lifespan)                  # combine so the /mcp mount serves
     app.state.service = service
     for error_cls, status_code in _ERROR_STATUS.items():
         app.add_exception_handler(error_cls, _handler(status_code))
