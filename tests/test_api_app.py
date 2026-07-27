@@ -1,5 +1,6 @@
 """Tests for the app factory: /health, /status, error->status mapping, and auth."""
 import asyncio
+import threading
 import time
 import types
 
@@ -13,6 +14,7 @@ from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
 from mem.server.app import create_app
 from mem.server.auth import require_auth, validate_bind
 from mem.service import MemService
+from mem.sync import SyncReport
 
 
 @pytest.fixture
@@ -139,6 +141,85 @@ def test_worker_local_service_processes_job_calling_ctx_entities_save(tmp_path, 
         assert svc.read(saved["id"]).title == "From Worker"
     finally:
         svc.close()
+
+
+def test_periodic_sync_disabled_at_zero_interval(service):
+    service.vault.config.storage.sync_interval_seconds = 0
+    app = create_app(service)
+    called = False
+
+    async def run_periodically(stop, interval):
+        nonlocal called
+        called = True
+
+    app.state.sync_runner.run_periodically = run_periodically
+    with TestClient(app):
+        pass
+    assert called is False
+
+
+def test_periodic_sync_lifespan_starts_and_stops_cleanly(service):
+    service.vault.config.storage.sync_interval_seconds = 5
+    app = create_app(service)
+    started, stopped = threading.Event(), threading.Event()
+
+    async def run_periodically(stop, interval):
+        assert interval == 5
+        started.set()
+        await stop.wait()
+        stopped.set()
+
+    app.state.sync_runner.run_periodically = run_periodically
+    with TestClient(app):
+        assert started.wait(timeout=1)
+    assert stopped.wait(timeout=1)
+
+
+def test_admin_sync_uses_nonblocking_sync_runner(service):
+    app = create_app(service)
+    called = {}
+
+    async def sync(rebuild=False):
+        called["rebuild"] = rebuild
+        return SyncReport(added=["remote/page"]), ["external-id"]
+
+    app.state.sync_runner.sync = sync
+    response = TestClient(app).post("/admin/sync", json={"rebuild": True})
+    assert response.status_code == 200
+    assert called == {"rebuild": True}
+    assert response.json()["sync"]["added"] == ["remote/page"]
+
+
+def test_slow_admin_sync_does_not_block_event_loop(service):
+    app = create_app(service)
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowSyncService:
+        def __init__(self, root, *, embedder):
+            pass
+
+        def sync(self, rebuild=False):
+            entered.set()
+            assert release.wait(timeout=2)
+            return SyncReport(), []
+
+        def close(self):
+            pass
+
+    app.state.sync_runner._service_factory = SlowSyncService
+    with TestClient(app) as client:
+        response = {}
+
+        def request_sync():
+            response["sync"] = client.post("/admin/sync", json={})
+
+        thread = threading.Thread(target=request_sync)
+        thread.start()
+        assert entered.wait(timeout=1)
+        assert client.get("/health").json() == {"status": "ok"}
+        release.set()
+        thread.join(timeout=2)
+        assert response["sync"].status_code == 200
 
 
 def test_require_auth_non_loopback_no_token_configured_403(app, service):

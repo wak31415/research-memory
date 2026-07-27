@@ -4,7 +4,6 @@ dependency on every route but ``/health``. Entity/search/artifact routers
 are mounted under the auth-gated router built here.
 """
 import asyncio
-import logging
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
@@ -18,10 +17,9 @@ from mem.server.artifacts_routes import router as artifacts_router
 from mem.server.auth import require_auth
 from mem.server.entities import router as entities_router
 from mem.server.mcp import build_mcp
+from mem.server.periodic_sync import PeriodicSyncRunner
 from mem.server.search_routes import router as search_router
 from mem.service import MemService
-
-logger = logging.getLogger(__name__)
 
 # Every MemError subclass the API translates explicitly; MemError itself is
 # the catch-all for any other member of the hierarchy (400 -- bad request).
@@ -64,6 +62,7 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
     # only on the single event-loop thread (see db.connect); a sync/threadpool route
     # must add a read lock or per-thread connections first.
     mcp_app = build_mcp(service).http_app(path="/")  # ASGI app; its lifespan drives MCP
+    sync_runner = PeriodicSyncRunner(service.vault.root, embedder=service.embedder)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -72,22 +71,8 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
             sync_task = None
             interval = service.vault.config.storage.sync_interval_seconds
             if interval > 0:
-                async def periodic_sync() -> None:
-                    while not stop.is_set():
-                        try:
-                            await asyncio.wait_for(stop.wait(), timeout=interval)
-                        except TimeoutError:
-                            try:
-                                # Deliberately stay on the service's owning loop thread.
-                                # SQLite connections and the service's single-flight lock
-                                # cannot safely be moved through asyncio.to_thread. External
-                                # backends are synchronous, so their request latency pauses
-                                # this server loop; nonblocking remote sync requires a
-                                # dedicated worker owning separate SQLite connections.
-                                service.sync()
-                            except Exception:
-                                logger.exception("periodic storage sync failed")
-                sync_task = asyncio.create_task(periodic_sync())
+                sync_task = asyncio.create_task(
+                    sync_runner.run_periodically(stop, interval))
             if start_worker:
                 # A WORKER-LOCAL MemService over the same vault: its OWN index+ops conns,
                 # so a job handler's ctx.entities.*/events/jobs run entirely off-loop on the
@@ -109,6 +94,7 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan)                  # combine so the /mcp mount serves
     app.state.service = service
+    app.state.sync_runner = sync_runner
     for error_cls, status_code in _ERROR_STATUS.items():
         app.add_exception_handler(error_cls, _handler(status_code))
 

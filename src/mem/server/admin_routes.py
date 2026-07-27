@@ -14,17 +14,17 @@ class ReindexBody(BaseModel):
 class RepairBody(BaseModel):
     confirmed: bool = False
 
-def _sync_response(request: Request, *, rebuild: bool) -> dict:
-    report, external = request.app.state.service.sync(rebuild=rebuild)
+async def _sync_response(request: Request, *, rebuild: bool) -> dict:
+    report, external = await request.app.state.sync_runner.sync(rebuild=rebuild)
     return {"sync": report, "reconcile": external}
 
 @router.post("/admin/sync")
 async def admin_sync(body: SyncBody, request: Request) -> dict:
-    return _sync_response(request, rebuild=body.rebuild)
+    return await _sync_response(request, rebuild=body.rebuild)
 
 @router.post("/admin/reindex")
 async def admin_reindex(body: ReindexBody, request: Request) -> dict:
-    return _sync_response(request, rebuild=True)
+    return await _sync_response(request, rebuild=True)
 
 @router.get("/admin/schema/diff")
 async def schema_diff(request: Request) -> dict:
