@@ -91,6 +91,15 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
     async def get_status() -> dict:
         return service.status()
 
+    @api.get("/actions")
+    async def list_actions() -> list[dict]:
+        return service.actions.all()
+
+    @api.post("/actions/{name}")
+    async def invoke_action(name: str, request: Request, body: dict | None = None) -> dict:
+        return service.actions.invoke(name, body or {},
+                                      idempotency_key=request.headers.get("idempotency-key"))
+
     api.include_router(entities_router)   # entity routes inherit the auth gate
     api.include_router(search_router)     # list/search/relations routes, same auth gate
     api.include_router(artifacts_router)  # artifact/block/category routes, same auth gate
