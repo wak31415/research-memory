@@ -58,3 +58,15 @@ def reindex(ctx: typer.Context, embeddings: bool = typer.Option(False, "--embedd
 def _sync_human(data: dict) -> str:
     s = data["sync"]
     return "\n".join(f"{k}: {len(s[k])}" for k in _SYNC_FIELDS)
+
+@cli_guard
+def events_list(ctx: typer.Context, limit: int = typer.Option(50, "--limit")) -> None:
+    from mem.cli.main import out
+    resp = request(api_client(ctx.obj.settings), "GET", "/admin/events", params={"limit": limit})
+    out(ctx, resp.json(), _events_human)
+
+def _events_human(data: list[dict]) -> str:
+    if not data:
+        return "(no events)"
+    return "\n".join(f"{e['ts']} {e['name']} handler={e['handler']} outcome={e['outcome']}"
+                     for e in data)

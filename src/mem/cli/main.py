@@ -42,3 +42,7 @@ category_app = typer.Typer(help="Category registry commands.")
 category_app.command("list")(edit_cmds.category_list)
 category_app.command("add")(edit_cmds.category_add)
 app.add_typer(category_app, name="category")
+
+events_app = typer.Typer(help="Event log commands.")
+events_app.command("list")(admin.events_list)
+app.add_typer(events_app, name="events")

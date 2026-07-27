@@ -19,6 +19,7 @@ from mem.embed import Embedder, get_embedder
 from mem.entity import (Entity, Provenance, Relation, apply_entity_to_document,
                         entity_from_document, format_ts)
 from mem.errors import MemError, NotFoundError, RevisionMismatchError
+from mem.events import EventBus
 from mem.frontmatter import parse_document, render_document
 from mem.idempotency import run_idempotent
 from mem.ids import new_id
@@ -104,6 +105,7 @@ class MemService:
         self.vault.mem_dir().mkdir(parents=True, exist_ok=True)
         self.index = open_index(self.vault.mem_dir() / "index.db")
         self.ops = open_ops(self.vault.mem_dir() / "ops.db")
+        self.events = EventBus(self.ops)
         self._lock = threading.Lock()
         self.dated_categories = {s.name for s in self.vault.registry.all() if s.dated}
         if embedder == "auto":
@@ -200,7 +202,7 @@ class MemService:
         op_id = record_op(self.ops, actor=actor, op=op, entity_id=entity.id,
                           before_revision=before, after_revision=after,
                           detail={"path": row.path, "slug": row.slug})
-        self._commit(op_id, path, text, doc, entity, row.path, after)
+        self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
         return SaveResult(id=entity.id, slug=row.slug, revision=after,
                           path=row.path, created=False)
 
@@ -231,7 +233,7 @@ class MemService:
             op_id = record_op(self.ops, actor=actor, op="entity.edit", entity_id=entity.id,
                               before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug})
-            self._commit(op_id, path, text, doc, entity, row.path, after)
+            self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
             return SaveResult(id=entity.id, slug=row.slug, revision=after,
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "old_string": old_string,
@@ -283,7 +285,7 @@ class MemService:
                               before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug,
                                       "target": target_row.id, "reltype": reltype})
-            self._commit(op_id, path, text, doc, entity, row.path, after)
+            self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
             return SaveResult(id=entity.id, slug=row.slug, revision=after,
                               path=row.path, created=False)
         request = {"source": source, "target": target, "reltype": reltype, "remove": remove,
@@ -315,6 +317,7 @@ class MemService:
                 raise
             mark_op(self.ops, op_id, "applied")
             delete_head(self.ops, row.id)
+            self.events.emit("entity.deleted", {"id": row.id, "slug": row.slug, "actor": actor})
             try:
                 delete_entity(self.index, row.id)
                 self.index.commit()
@@ -442,14 +445,16 @@ class MemService:
         revision = compute_revision(text)
         op_id = record_op(self.ops, actor=actor, op="entity.create", entity_id=entity_id,
                           after_revision=revision, detail={"path": rel, "slug": slug})
-        self._commit(op_id, path, text, doc, entity, rel, revision)
+        self._commit(op_id, path, text, doc, entity, rel, revision, slug, actor, created=True)
         return SaveResult(id=entity_id, slug=slug, revision=revision, path=rel, created=True)
 
-    def _commit(self, op_id, path, text, doc, entity, rel, revision) -> None:
+    def _commit(self, op_id, path, text, doc, entity, rel, revision, slug, actor,
+               created=False) -> None:
         """A file that never wrote -> op ``failed`` and the exception propagates (the verb
         failed). Once the file + applied-op + head land, a derived-index-only failure is a
         SUCCESS: roll back the index txn, warn, and return normally so the caller records a
-        completed idempotency response (a same-key retry replays; sync heals the index)."""
+        completed idempotency response (a same-key retry replays; sync heals the index).
+        Event emits after op-applied + head (per spec §7 ordering), before the index leg."""
         try:
             self.vault.atomic_write(path, text)
         except Exception:
@@ -457,6 +462,8 @@ class MemService:
             raise
         mark_op(self.ops, op_id, "applied")
         set_head(self.ops, entity.id, rel, revision)
+        self.events.emit("entity.saved", {"id": entity.id, "slug": slug, "category": entity.category,
+                                          "revision": revision, "created": created, "actor": actor})
         try:
             index_entity(self.vault, self.index, path, text, doc, entity, self.embedder)
         except Exception:
