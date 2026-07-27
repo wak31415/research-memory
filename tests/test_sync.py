@@ -1,6 +1,7 @@
 from mem.fts import search_keyword
 from mem.index_db import all_entities, get_entity
-from mem.sync import SyncReport, sync_vault
+from mem.storage import StoredContent
+from mem.sync import SyncReport, sync_backend, sync_vault
 
 
 def we(vault, rel, *, id, category="paper", title="T", body="body\n",
@@ -28,6 +29,31 @@ def test_resync_unchanged_empty_then_body_edit_updated(vault, index_conn):
     we(vault, "papers/attention.md", id="01A", body="new\n")
     report = sync_vault(vault, index_conn)
     assert report.updated == ["papers/attention.md"] and report.added == []
+
+
+def test_backend_sync_fetches_only_changed_content(vault, index_conn):
+    text = ("---\nid: 01A\ncategory: paper\ntitle: Remote\n"
+            "created: 2026-07-01T00:00:00Z\nupdated: 2026-07-01T00:00:00Z\n---\nold\n")
+
+    class Backend:
+        revision = "r1"
+        reads = 0
+
+        def scan(self, cursor=None):
+            return [StoredContent("notion/page-1", self.revision)]
+
+        def read(self, ref):
+            self.reads += 1
+            return StoredContent(ref, self.revision, text.replace("old", self.revision))
+
+    backend = Backend()
+    assert sync_backend(vault, backend, index_conn).added == ["notion/page-1"]
+    assert backend.reads == 1
+    assert sync_backend(vault, backend, index_conn) == SyncReport()
+    assert backend.reads == 1
+    backend.revision = "r2"
+    assert sync_backend(vault, backend, index_conn).updated == ["notion/page-1"]
+    assert backend.reads == 2
 
 
 def test_rename_updates_path_then_delete_removes_by_id(vault, index_conn):

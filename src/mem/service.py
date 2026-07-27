@@ -36,7 +36,7 @@ from mem.revision import compute_revision
 from mem.search import Locator, SearchFilters, SearchResult, _filter_clause, search as run_search
 from mem.slugs import unique_slug
 from mem.storage import open_artifact_store, open_storage_backend
-from mem.sync import SyncReport, _json_safe, index_entity, sync_vault
+from mem.sync import SyncReport, _json_safe, index_entity, sync_backend
 from mem.traversal import Edge, traverse
 from mem.vault import Vault
 
@@ -203,7 +203,8 @@ class MemService:
     def sync(self, rebuild: bool = False) -> tuple[SyncReport, list[str]]:
         """Rescan the vault, then record human edits as external-change ops."""
         with self._write_lock():
-            report = sync_vault(self.vault, self.index, rebuild=rebuild, embedder=self.embedder)
+            report = sync_backend(
+                self.vault, self.storage, self.index, rebuild=rebuild, embedder=self.embedder)
             return report, absorb_external(self.vault, self.index, self.ops, report)
 
     def save(self, *, category: str | None = None, title: str | None = _UNSET,

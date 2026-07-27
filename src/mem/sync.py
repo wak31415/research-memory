@@ -50,18 +50,21 @@ def _embed_rows(conn: sqlite3.Connection, embedder: Embedder, sql: str, params: 
 
 
 def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
-                 doc: Document, entity: Entity, embedder: Embedder | None = None) -> EntityRow:
+                 doc: Document, entity: Entity, embedder: Embedder | None = None,
+                 *, ref: str | None = None, mtime: float | None = None,
+                 backend_revision: str | None = None) -> EntityRow:
     """Build and upsert one EntityRow. The single indexing seam (blocks/FTS/vectors)."""
     stem = path.stem  # the filename is the human handle; drop the date prefix if dated
     if vault.registry.get(entity.category).dated:
         stem = _DATE_PREFIX.sub("", stem, count=1)
     row = EntityRow(
         id=entity.id, category=entity.category, slug=stem,
-        path=path.relative_to(vault.root).as_posix(),
+        path=ref or path.relative_to(vault.root).as_posix(),
         title=entity.title, project=entity.project, status=entity.status,
         created=format_ts(entity.created), updated=format_ts(entity.updated),
         frontmatter=_json_safe(doc.frontmatter), tags=list(entity.tags),
-        revision=compute_revision(text), mtime=path.stat().st_mtime,
+        revision=backend_revision or compute_revision(text),
+        mtime=path.stat().st_mtime if mtime is None else mtime,
     )
     # upsert_entity FIRST so replace_relations resolves self-links; lone end commit => atomic build
     upsert_entity(conn, row)
@@ -148,4 +151,47 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
                     "WHERE v.block_rowid IS NULL OR v.model != ?",
                     (embedder.model_id,))
     conn.commit()  # persist the lazy re-embed (and the pre-loop vec table on a no-op sync)
+    return report
+
+
+def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool = False,
+                 embedder: Embedder | None = None) -> SyncReport:
+    """Incrementally reconcile any canonical backend into the derived index."""
+    if isinstance(backend, __import__("mem.storage", fromlist=["FileStorageBackend"]).FileStorageBackend):
+        return sync_vault(vault, conn, rebuild, embedder)
+    report = SyncReport()
+    if rebuild:
+        wipe_index(conn)
+    if embedder is not None:
+        ensure_vec_table(conn, embedder.dims)
+    prior = {row.id: row for row in all_entities(conn)}
+    by_ref = {row.path: row for row in prior.values()}
+    seen: set[str] = set()
+    for item in backend.scan():
+        old = by_ref.get(item.ref)
+        if old is not None and old.revision == item.revision and not rebuild:
+            seen.add(old.id)
+            continue
+        try:
+            stored = backend.read(item.ref)
+            doc = parse_document(stored.content or "")
+            entity = entity_from_document(doc)
+            vault.registry.get(entity.category)
+            if entity.id in seen:
+                report.errors.append(f"{item.ref}: duplicate id {entity.id}")
+                continue
+            seen.add(entity.id)
+            index_entity(vault, conn, Path(item.ref), stored.content or "", doc, entity,
+                         embedder, ref=item.ref, mtime=0,
+                         backend_revision=stored.revision)
+            (report.added if entity.id not in prior else report.updated).append(item.ref)
+        except Exception as exc:
+            conn.rollback()
+            report.errors.append(f"{item.ref}: {exc}")
+    for entity_id in sorted(prior.keys() - seen):
+        delete_entity(conn, entity_id)
+        conn.commit()
+        report.removed.append(entity_id)
+    _post_scan(conn)
+    conn.commit()
     return report
