@@ -11,6 +11,9 @@ class SyncBody(BaseModel):
 class ReindexBody(BaseModel):
     embeddings: bool = False
 
+class RepairBody(BaseModel):
+    confirmed: bool = False
+
 def _sync_response(request: Request, *, rebuild: bool) -> dict:
     report, external = request.app.state.service.sync(rebuild=rebuild)
     return {"sync": report, "reconcile": external}
@@ -22,6 +25,22 @@ async def admin_sync(body: SyncBody, request: Request) -> dict:
 @router.post("/admin/reindex")
 async def admin_reindex(body: ReindexBody, request: Request) -> dict:
     return _sync_response(request, rebuild=True)
+
+@router.get("/admin/schema/diff")
+async def schema_diff(request: Request) -> dict:
+    return request.app.state.service.schema_diff()
+
+@router.post("/admin/schema/apply")
+async def schema_apply(request: Request) -> dict:
+    return request.app.state.service.schema_apply()
+
+@router.post("/admin/schema/import")
+async def schema_import(request: Request) -> dict:
+    return request.app.state.service.schema_import()
+
+@router.post("/admin/schema/repair")
+async def schema_repair(body: RepairBody, request: Request) -> dict:
+    return request.app.state.service.schema_repair(confirmed=body.confirmed)
 
 @router.get("/admin/events")
 async def admin_events(request: Request, limit: int = 50) -> list[dict]:

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import typer
 
-from mem.cli import action, admin, artifact_cmds, edit_cmds, plugin_cmds, verbs
+from mem.cli import action, admin, artifact_cmds, edit_cmds, plugin_cmds, schema_cmds, verbs
 from mem.cli.client import Settings, resolve_settings
 
 app = typer.Typer(help="mem: portable semantic memory CLI.", no_args_is_help=True,
@@ -42,6 +42,13 @@ category_app = typer.Typer(help="Category registry commands.")
 category_app.command("list")(edit_cmds.category_list)
 category_app.command("add")(edit_cmds.category_add)
 app.add_typer(category_app, name="category")
+
+schema_app = typer.Typer(help="Reconcile portable and backend schemas.")
+schema_app.command("diff")(schema_cmds.diff)
+schema_app.command("apply")(schema_cmds.apply)
+schema_app.command("import")(schema_cmds.import_)
+schema_app.command("repair")(schema_cmds.repair)
+app.add_typer(schema_app, name="schema")
 
 events_app = typer.Typer(help="Event log commands.")
 events_app.command("list")(admin.events_list)

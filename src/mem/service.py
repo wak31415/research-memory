@@ -454,6 +454,31 @@ class MemService:
                "vectors": vectors, "embedder": self.embedder.model_id if self.embedder else None,
                "pending_ops": len(pending_ops(self.ops))}
 
+    def portable_schema(self) -> dict:
+        return {"categories": {
+            spec.name: spec.model_dump() for spec in self.vault.registry.all()
+        }}
+
+    def schema_diff(self) -> dict:
+        portable = self.portable_schema()
+        method = getattr(self.storage, "schema_diff", None)
+        return method(portable) if method else {"portable": portable, "backend": self.storage.schema()}
+
+    def schema_apply(self) -> dict:
+        method = getattr(self.storage, "schema_apply", None)
+        return method(self.portable_schema()) if method else {"applied": [], "destructive": False}
+
+    def schema_import(self) -> dict:
+        method = getattr(self.storage, "schema_import", None)
+        return method(self.portable_schema()) if method else {"imported": []}
+
+    def schema_repair(self, *, confirmed: bool) -> dict:
+        if not confirmed:
+            raise MemError("schema repair requires explicit confirmation")
+        method = getattr(self.storage, "schema_repair", None)
+        return (method(self.portable_schema(), confirmed=True) if method
+                else {"repaired": [], "legacy_retained": True})
+
     def read_artifact(self, id_or_slug: str, artifact_id: str) -> ArtifactContent:
         """Fetch a declared artifact's content + index-derived revision (entity resolved
         id-then-slug). NotFoundError for an unknown entity, an undeclared artifact id, or
