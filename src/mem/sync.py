@@ -8,6 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from mem.artifacts import index_artifacts
 from mem.blocks import replace_body_blocks
 from mem.embed import Embedder
 from mem.entity import Entity, entity_from_document, format_ts
@@ -72,6 +73,7 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
     if embedder is not None:
         _embed_rows(conn, embedder, f"SELECT rowid, context, text FROM blocks WHERE {where}",
                     (entity.id,))
+    index_artifacts(vault, conn, entity, row)  # declared artifacts, still inside this txn
     conn.commit()  # the whole entity build commits atomically here, or not at all
     return row
 

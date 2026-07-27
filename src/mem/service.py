@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from mem.artifacts import validate_artifact_path
 from mem.categories import CategorySpec
 from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
@@ -53,6 +54,13 @@ class ForgetResult(BaseModel):
     id: str
     slug: str
     deleted: bool
+
+
+class ArtifactContent(BaseModel):
+    path: str
+    media_type: str
+    revision: str
+    text: str
 
 
 class MemService:
@@ -279,6 +287,24 @@ class MemService:
             result, _ = run_idempotent(self.ops, scope, "forget", idempotency_key,
                                        request, _run, ForgetResult)
             return result.model_dump()
+
+    def read_artifact(self, id_or_slug: str, artifact_id: str) -> ArtifactContent:
+        """Fetch a declared artifact's content + index-derived revision (entity resolved
+        id-then-slug). NotFoundError for an unknown entity, an undeclared artifact id, or
+        a declared file that is missing on disk."""
+        row = get_entity(self.index, id_or_slug)  # id then slug
+        if row is None:
+            raise NotFoundError(f"entity '{id_or_slug}' not found")
+        art = self.index.execute(
+            "SELECT path, media_type, revision FROM artifacts "
+            "WHERE entity_id = ? AND artifact_id = ?", (row.id, artifact_id)).fetchone()
+        if art is None:
+            raise NotFoundError(f"artifact '{artifact_id}' not declared on '{id_or_slug}'")
+        full = validate_artifact_path(self.vault.root, art["path"])
+        if not full.exists():
+            raise NotFoundError(f"artifact file missing: {art['path']}")
+        return ArtifactContent(path=art["path"], media_type=art["media_type"],
+                               revision=art["revision"], text=full.read_text(encoding="utf-8"))
 
     def _create(self, category, title, body, project, tags, links, status, actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)

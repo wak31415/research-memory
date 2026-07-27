@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS relations (
 );
 CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source);
 CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target);
+CREATE TABLE IF NOT EXISTS artifacts (
+  entity_id TEXT NOT NULL, artifact_id TEXT NOT NULL,
+  role TEXT NOT NULL, path TEXT NOT NULL, media_type TEXT NOT NULL,
+  revision TEXT NOT NULL DEFAULT '', blocks_path TEXT, blocks_revision TEXT NOT NULL DEFAULT '',
+  UNIQUE(entity_id, artifact_id)
+);
 CREATE TABLE IF NOT EXISTS blocks (
   rowid INTEGER PRIMARY KEY,
   entity_id TEXT NOT NULL, artifact_id TEXT NOT NULL,
@@ -49,7 +55,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
   text, context, content='blocks', content_rowid='rowid'
 );
 """
-_TABLES = ("entities", "meta", "relations", "blocks_fts", "blocks")
+_TABLES = ("entities", "meta", "relations", "blocks_fts", "blocks", "artifacts")
 _COLS = ("id", "category", "slug", "path", "title", "project", "status", "tags",
          "created", "updated", "frontmatter", "revision", "mtime")
 
@@ -132,6 +138,7 @@ def delete_entity(conn: sqlite3.Connection, entity_id: str) -> None:
     for rowid in rowids:
         conn.execute("DELETE FROM blocks_fts WHERE rowid = ?", (rowid,))       # before blocks too
     conn.execute("DELETE FROM blocks WHERE entity_id = ?", (entity_id,))
+    conn.execute("DELETE FROM artifacts WHERE entity_id = ?", (entity_id,))
 
 
 def all_entities(conn: sqlite3.Connection) -> list[EntityRow]:
