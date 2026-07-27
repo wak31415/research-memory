@@ -35,8 +35,17 @@ CREATE TABLE IF NOT EXISTS relations (
 );
 CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source);
 CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target);
+CREATE TABLE IF NOT EXISTS blocks (
+  rowid INTEGER PRIMARY KEY,
+  entity_id TEXT NOT NULL, artifact_id TEXT NOT NULL,
+  artifact_revision TEXT NOT NULL, blocks_revision TEXT NOT NULL,
+  block_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+  text TEXT NOT NULL, context TEXT NOT NULL,
+  section_path TEXT, page INTEGER,
+  UNIQUE(entity_id, artifact_id, block_id)
+);
 """
-_TABLES = ("entities", "meta", "relations")
+_TABLES = ("entities", "meta", "relations", "blocks")
 _COLS = ("id", "category", "slug", "path", "title", "project", "status", "tags",
          "created", "updated", "frontmatter", "revision", "mtime")
 
@@ -111,6 +120,7 @@ def delete_entity(conn: sqlite3.Connection, entity_id: str) -> None:
     conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
     conn.execute("DELETE FROM relations WHERE source = ?", (entity_id,))
     conn.execute("UPDATE relations SET target = NULL WHERE target = ?", (entity_id,))
+    conn.execute("DELETE FROM blocks WHERE entity_id = ?", (entity_id,))
     conn.commit()
 
 
