@@ -82,8 +82,8 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
                                 # SQLite connections and the service's single-flight lock
                                 # cannot safely be moved through asyncio.to_thread. External
                                 # backends are synchronous, so their request latency pauses
-                                # this server loop; deployments needing nonblocking remote
-                                # sync should run `mem sync` from a separate service process.
+                                # this server loop; nonblocking remote sync requires a
+                                # dedicated worker owning separate SQLite connections.
                                 service.sync()
                             except Exception:
                                 logger.exception("periodic storage sync failed")
