@@ -33,6 +33,13 @@ def test_block_ids_and_section_paths_are_exact_and_deterministic(body, expected)
     assert got == expected == [(b.block_id, b.section_path) for b in split_body(body)]
 
 
+def test_split_body_never_emits_duplicate_ids():
+    body = "## Results\n\nfirst\n\n## Results\n\nsecond\n\n## Results 0\n\nthird\n"
+    ids = [b.block_id for b in split_body(body)]
+    assert len(ids) == len(set(ids)) == 3        # "results-0" would collide with occurrence-0
+    assert ids == [b.block_id for b in split_body(body)]  # deterministic across runs
+
+
 @pytest.mark.parametrize("head,content", [
     ("Intro", "\n\n".join(["word " * 200] * 8)),                     # many paragraphs -> pack
     ("Big", "\n".join(f"line {i} " + "y" * 40 for i in range(120))),  # one long paragraph -> line-split
