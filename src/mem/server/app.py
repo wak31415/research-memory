@@ -10,6 +10,7 @@ from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
                         NotFoundError, RevisionMismatchError, UnknownCategoryError)
 from mem.server.auth import require_auth
 from mem.server.entities import router as entities_router
+from mem.server.search_routes import router as search_router
 from mem.service import MemService
 
 # Every MemError subclass the API translates explicitly; MemError itself is
@@ -47,5 +48,6 @@ def create_app(service: MemService) -> FastAPI:
         return service.status()
 
     api.include_router(entities_router)  # entity routes inherit the auth gate
+    api.include_router(search_router)    # list/search/relations routes, same auth gate
     app.include_router(api)
     return app
