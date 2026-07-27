@@ -65,8 +65,12 @@ def delete_vectors(conn: sqlite3.Connection, block_rowids: list[int]) -> None:
 
 def search_vector(conn: sqlite3.Connection, embedder: Embedder, query: str,
                   limit: int = 50) -> list[VectorHit]:
-    """KNN over ``vectors`` for ``query``'s embedding, joined to ``blocks`` for ids."""
-    ensure_vec_table(conn, embedder.dims)
+    """KNN over ``vectors`` for ``query``'s embedding, joined to ``blocks`` for ids.
+    Read-only: a missing table (no embedder ever configured, or dropped mid dims-swap)
+    yields no hits -- never ``ensure_vec_table``, whose destructive drop has no place on a read."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='vectors'").fetchone():
+        return []
+    _load(conn)
     rows = conn.execute(
         "SELECT v.block_rowid AS block_rowid, b.entity_id AS entity_id, b.block_id AS block_id, "
         "b.artifact_id AS artifact_id FROM vectors v JOIN blocks b ON b.rowid = v.block_rowid "

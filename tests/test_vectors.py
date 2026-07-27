@@ -1,4 +1,5 @@
 import math
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -49,6 +50,36 @@ def test_model_change_reembeds_stale_rows_on_next_sync(vault, index_conn):
     v2.model_id = "fake:v2"
     sync_vault(vault, index_conn, embedder=v2)  # files unchanged -> lazy re-embed of stale rows
     assert {r[0] for r in index_conn.execute("SELECT model FROM vectors")} == {"fake:v2"}
+
+
+class Fake16(FakeEmbedder):  # a dims-changing swap: different width AND model id
+    model_id = "fake:v16"
+    dims = 16
+    def embed(self, texts):
+        return [[(sum(t.encode()) % 13) / 13.0] * 16 for t in texts]
+
+
+def test_dims_change_reembeds_all_on_unchanged_files(vault, index_conn):
+    we(vault, "papers/a.md", id="01A", body=BODY)
+    sync_vault(vault, index_conn, embedder=FakeEmbedder())         # dims 8
+    sync_vault(vault, index_conn, embedder=Fake16())  # unchanged files; swap empties the vec table
+    n = lambda t: index_conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]  # noqa: E731
+    assert n("vectors") == n("blocks") > 0  # every block re-embedded from the LEFT JOIN gap
+    assert {r[0] for r in index_conn.execute("SELECT model FROM vectors")} == {"fake:v16"}
+    assert index_conn.execute("SELECT value FROM meta WHERE key='vec_dims'").fetchone()[0] == "16"
+
+def test_search_vector_read_only_preserves_stale_dims_table(synced):
+    """A search whose embedder no longer matches the POPULATED table's dims must not drop the
+    vectors: the old ensure_vec_table path emptied it to dims 16 and returned []; the read-only
+    path leaves every row + the stored dims untouched (sqlite-vec may reject the mismatched query)."""
+    n = synced.execute("SELECT count(*) FROM vectors").fetchone()[0]
+    assert n > 0 and synced.execute("SELECT value FROM meta WHERE key='vec_dims'").fetchone()[0] == "8"
+    try:
+        search_vector(synced, Fake16(), "query")  # wider embedder against the dims-8 table
+    except sqlite3.OperationalError:
+        pass  # dim-mismatch rejection is fine; the contract is that nothing is dropped
+    assert synced.execute("SELECT count(*) FROM vectors").fetchone()[0] == n  # rows survive the read
+    assert synced.execute("SELECT value FROM meta WHERE key='vec_dims'").fetchone()[0] == "8"
 
 def test_rrf_and_recency_math():
     scores = rrf([[10, 20, 30], [20, 10]], k=60)
