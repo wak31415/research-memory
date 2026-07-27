@@ -20,8 +20,8 @@ from mem.errors import MemError, NotFoundError, RevisionMismatchError
 from mem.frontmatter import parse_document, render_document
 from mem.idempotency import run_idempotent
 from mem.ids import new_id
-from mem.index_db import all_entities, get_entity, open_index
-from mem.ops_db import mark_op, open_ops, record_op, set_head
+from mem.index_db import all_entities, delete_entity, get_entity, open_index
+from mem.ops_db import delete_head, mark_op, open_ops, record_op, set_head
 from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
 from mem.slugs import unique_slug
@@ -47,6 +47,12 @@ class SaveResult(BaseModel):
     revision: str
     path: str
     created: bool
+
+
+class ForgetResult(BaseModel):
+    id: str
+    slug: str
+    deleted: bool
 
 
 class MemService:
@@ -186,6 +192,93 @@ class MemService:
             result, _ = run_idempotent(self.ops, scope, "edit", idempotency_key,
                                        request, _run, SaveResult)
             return result
+
+    def link(self, source: str, target: str, *, reltype: str = "relates-to",
+             remove: bool = False, if_revision: str, actor: str = "user",
+             idempotency_key: str | None = None, scope: str = "local") -> SaveResult:
+        """Add or remove a typed relation on the SOURCE entity's frontmatter (target
+        stored as an immutable id). A duplicate add is a content no-op -- nothing is
+        written; removing an absent relation raises NotFoundError."""
+        def _run() -> SaveResult:
+            row = get_entity(self.index, source)  # id then slug
+            if row is None:
+                raise NotFoundError(f"entity '{source}' not found")
+            target_row = get_entity(self.index, target)  # id then slug
+            if target_row is None:
+                raise NotFoundError(f"link target '{target}' not found")
+            path = self.vault.root / row.path
+            current = path.read_text(encoding="utf-8")
+            before = compute_revision(current)  # file text is the revision authority
+            if before != if_revision:
+                raise RevisionMismatchError(if_revision, before)  # nothing written
+            doc = parse_document(current)
+            entity = entity_from_document(doc)
+            rel = Relation(type=reltype, target=target_row.id)
+            present = rel in entity.relations
+            if remove:
+                if not present:
+                    raise NotFoundError(
+                        f"relation '{reltype}' -> '{target_row.id}' not found on '{source}'")
+                entity.relations = [r for r in entity.relations if r != rel]
+                op = "entity.unlink"
+            else:
+                if present:  # idempotent by content -- no-op success, nothing written
+                    return SaveResult(id=entity.id, slug=row.slug, revision=before,
+                                      path=row.path, created=False)
+                entity.relations = [*entity.relations, rel]
+                op = "entity.link"
+            entity.updated = datetime.now(UTC)
+            apply_entity_to_document(entity, doc)  # in place: unknown frontmatter survives
+            text = render_document(doc)
+            after = compute_revision(text)
+            op_id = record_op(self.ops, actor=actor, op=op, entity_id=entity.id,
+                              before_revision=before, after_revision=after,
+                              detail={"path": row.path, "slug": row.slug,
+                                      "target": target_row.id, "reltype": reltype})
+            self._commit(op_id, path, text, doc, entity, row.path, after)
+            return SaveResult(id=entity.id, slug=row.slug, revision=after,
+                              path=row.path, created=False)
+        request = {"source": source, "target": target, "reltype": reltype, "remove": remove,
+                   "if_revision": if_revision, "actor": actor}
+        with self._lock:
+            result, _ = run_idempotent(self.ops, scope, "link", idempotency_key,
+                                       request, _run, SaveResult)
+            return result
+
+    def forget(self, id_or_slug: str, *, if_revision: str, actor: str = "user",
+              idempotency_key: str | None = None, scope: str = "local") -> dict:
+        """Revision-guarded hard delete: op pending -> file unlink -> applied +
+        delete_head + index delete_entity (which cleans FTS/vectors/blocks/relations,
+        demoting incoming relations to unresolved)."""
+        def _run() -> ForgetResult:
+            row = get_entity(self.index, id_or_slug)  # id then slug
+            if row is None:
+                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            path = self.vault.root / row.path
+            before = compute_revision(path.read_text(encoding="utf-8"))
+            if before != if_revision:
+                raise RevisionMismatchError(if_revision, before)  # nothing deleted
+            op_id = record_op(self.ops, actor=actor, op="entity.forget", entity_id=row.id,
+                              before_revision=before, detail={"path": row.path, "slug": row.slug})
+            try:
+                self.vault.delete(path)
+            except Exception:
+                mark_op(self.ops, op_id, "failed")  # file never removed
+                raise
+            mark_op(self.ops, op_id, "applied")
+            delete_head(self.ops, row.id)
+            try:
+                delete_entity(self.index, row.id)
+                self.index.commit()
+            except Exception:
+                self.index.rollback()  # derived-only failure; op stays applied, sync heals
+                raise
+            return ForgetResult(id=row.id, slug=row.slug, deleted=True)
+        request = {"id_or_slug": id_or_slug, "if_revision": if_revision, "actor": actor}
+        with self._lock:
+            result, _ = run_idempotent(self.ops, scope, "forget", idempotency_key,
+                                       request, _run, ForgetResult)
+            return result.model_dump()
 
     def _create(self, category, title, body, project, tags, links, status, actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)
