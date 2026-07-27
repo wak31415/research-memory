@@ -10,6 +10,7 @@ import pytest
 from mem.entity import ArtifactDecl
 from mem.errors import MemError, NotFoundError, RevisionMismatchError
 from mem.frontmatter import parse_document
+from mem.index_db import get_entity
 from mem.service import MemService
 from mem.testing import PluginHarness
 
@@ -110,6 +111,45 @@ def test_idempotent_replay(svc):
     r2 = svc.attach_artifact(eid, artifact=DECL, content=b"once\n",
                              blocks_content=BLOCKS, if_revision=rev, idempotency_key="k1")
     assert r1 == r2 and _op_count(svc) == 1  # replayed, not re-run
+
+
+def test_crash_between_artifact_bytes_and_manifest_leaves_no_partial_state(svc, monkeypatch):
+    """Artifact bytes are written BEFORE the entity manifest (spec producers rule); if the
+    manifest write then crashes, the bytes stay orphaned-but-harmless, the manifest is
+    byte-unchanged, the op is 'failed' (not 'pending'), and the index has no trace of the
+    never-declared artifact -- a clean retry afterwards must still succeed."""
+    eid, rev = _entity(svc)
+    row = get_entity(svc.index, eid)
+    manifest_path = svc.vault.root / row.path
+    before_bytes = manifest_path.read_bytes()
+
+    def boom(path, text):
+        raise RuntimeError("simulated crash writing the manifest")
+    monkeypatch.setattr(svc.vault, "atomic_write", boom)
+
+    with pytest.raises(RuntimeError):
+        svc.attach_artifact(eid, artifact=DECL, content=b"bytes land\n",
+                            blocks_content=BLOCKS, if_revision=rev)
+
+    assert (svc.vault.root / "_fulltext/att.txt").read_bytes() == b"bytes land\n"  # artifact landed
+    assert manifest_path.read_bytes() == before_bytes  # entity file untouched
+    op = svc.ops.execute(
+        "SELECT state FROM oplog WHERE op='entity.attach-artifact'").fetchone()
+    assert op["state"] == "failed"  # never left 'pending'
+    assert svc.index.execute(
+        "SELECT COUNT(*) FROM artifacts WHERE entity_id=? AND artifact_id='fulltext'",
+        (eid,)).fetchone()[0] == 0
+    assert svc.index.execute(
+        "SELECT COUNT(*) FROM blocks WHERE entity_id=? AND artifact_id='fulltext'",
+        (eid,)).fetchone()[0] == 0
+    with pytest.raises(NotFoundError):
+        svc.read_artifact(eid, "fulltext")
+
+    monkeypatch.undo()  # restore the real atomic_write for a subsequent clean attach
+    r2 = svc.attach_artifact(eid, artifact=DECL, content=b"bytes land\n",
+                             blocks_content=BLOCKS, if_revision=rev)
+    assert svc.read_artifact(eid, "fulltext").text == "bytes land\n"
+    assert r2.revision != rev
 
 
 def test_ctx_artifacts_attach_and_read_under_harness(tmp_path):

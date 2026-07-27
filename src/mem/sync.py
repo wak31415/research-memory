@@ -75,6 +75,14 @@ def index_entity(vault: Vault, conn: sqlite3.Connection, path: Path, text: str,
         _embed_rows(conn, embedder, f"SELECT rowid, context, text FROM blocks WHERE {where}",
                     (entity.id,))
     index_artifacts(vault, conn, entity, row)  # declared artifacts, still inside this txn
+    declared = {a["artifact_id"] for a in conn.execute(  # currently declares a live sidecar
+        "SELECT artifact_id FROM artifacts WHERE entity_id = ? AND blocks_path IS NOT NULL",
+        (entity.id,)).fetchall()}
+    stale = {b["artifact_id"] for b in conn.execute(  # blocks whose sidecar declaration dropped
+        "SELECT DISTINCT artifact_id FROM blocks WHERE entity_id = ? AND artifact_id != 'body'",
+        (entity.id,)).fetchall()} - declared
+    for aid in stale:  # clear via the same insert-only choreography, empty text = clear-only
+        ingest_sidecar_blocks(conn, row, {"artifact_id": aid}, "")
     for a in conn.execute(  # ingest each declared blocks sidecar into the same txn
             "SELECT artifact_id, role, revision, blocks_path, blocks_revision FROM artifacts "
             "WHERE entity_id = ? AND blocks_path IS NOT NULL", (entity.id,)).fetchall():
