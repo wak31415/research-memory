@@ -1,0 +1,84 @@
+"""MCP transport (spec §9): the seven core verbs as FastMCP tools over the SAME
+MemService the HTTP routes use. Each returns the full new revision; a MemError
+surfaces as a ToolError with str(exc) verbatim (canonical EditMatchError text reaches
+the caller). Optional save/replace fields default to None = omitted -> not forwarded,
+preserving _UNSET keep-on-replace. Tools run on the loop (run_in_thread=False)."""
+import functools
+
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+
+from mem.errors import MemError
+from mem.search import SearchFilters
+from mem.service import MemService
+
+
+def build_mcp(service: MemService) -> FastMCP:
+    """A FastMCP server exposing save/search/list/read/edit/link/forget."""
+    mcp = FastMCP("mem")
+
+    def tool(fn=None, **kw):  # run on the loop; MemError -> ToolError with the message verbatim
+        def register(f):
+            @functools.wraps(f)
+            def wrapper(*a, **k):
+                try:
+                    return f(*a, **k)
+                except MemError as exc:
+                    raise ToolError(str(exc)) from exc
+            return mcp.tool(wrapper, run_in_thread=False, **kw)
+        return register(fn) if fn else register
+    @tool
+    def save(category: str | None = None, title: str | None = None, body: str | None = None,
+             project: str | None = None, tags: list[str] | None = None,
+             links: list[tuple[str, str]] | None = None, status: str | None = None,
+             id: str | None = None, if_revision: str | None = None, append: bool = False,
+             idempotency_key: str | None = None) -> dict:
+        """Create an entity, or update one by id (replace with if_revision, or append=True);
+        omitted fields keep their value on replace; links [[target, reltype], ...] are create-only."""
+        opt = {"title": title, "body": body, "project": project, "tags": tags,
+               "status": status, "links": links}
+        return service.save(category=category, id=id, if_revision=if_revision, append=append,
+                            idempotency_key=idempotency_key,
+                            **{k: v for k, v in opt.items() if v is not None}).model_dump()
+    @tool
+    def search(query: str, categories: list[str] | None = None, tags: list[str] | None = None,
+               project: str | None = None, all_projects: bool = False, status: str | None = None,
+               linked_to: str | None = None, rel: str | None = None, since: str | None = None,
+               limit: int = 20) -> list[dict]:
+        """Hybrid keyword+vector search; ranked hits, each with an evidence locator."""
+        f = SearchFilters(categories=categories or [], tags=tags or [], project=project,
+                          all_projects=all_projects, status=status, linked_to=linked_to,
+                          rel=rel, since=since)
+        return [r.model_dump() for r in service.search(query, filters=f, limit=limit)]
+    @tool(name="list")
+    def list_(category: str | None = None, project: str | None = None, all_projects: bool = False,
+              tags: list[str] | None = None, status: str | None = None, since: str | None = None,
+              limit: int = 50) -> list[dict]:
+        """Recent-first entities filtered like search (a bare call lists everything)."""
+        return [r.model_dump() for r in service.list(
+            category=category, project=project, all_projects=all_projects, tags=tags or [],
+            status=status, since=since, limit=limit)]
+    @tool
+    def read(id_or_slug: str, with_links: bool = False, direction: str = "both",
+             rel: str | None = None, depth: int = 1) -> dict:
+        """Read an entity's full current revision (frontmatter + body), optionally with links."""
+        return service.read(id_or_slug, with_links=with_links, direction=direction,
+                            rel=rel, depth=depth).model_dump()
+    @tool
+    def edit(id_or_slug: str, old_string: str, new_string: str, if_revision: str,
+             idempotency_key: str | None = None) -> dict:
+        """str_replace a unique occurrence in the body (revision-guarded); full new revision."""
+        return service.edit(id_or_slug, old_string, new_string, if_revision=if_revision,
+                            idempotency_key=idempotency_key).model_dump()
+    @tool
+    def link(source: str, target: str, reltype: str = "relates-to", remove: bool = False,
+             *, if_revision: str, idempotency_key: str | None = None) -> dict:
+        """Add or remove a typed relation on source (revision-guarded); full new revision."""
+        return service.link(source, target, reltype=reltype, remove=remove,
+                            if_revision=if_revision, idempotency_key=idempotency_key).model_dump()
+    @tool
+    def forget(id_or_slug: str, if_revision: str, idempotency_key: str | None = None) -> dict:
+        """Revision-guarded hard delete of an entity."""
+        return service.forget(id_or_slug, if_revision=if_revision, idempotency_key=idempotency_key)
+
+    return mcp

@@ -3,7 +3,7 @@
 dependency on every route but ``/health``. Entity/search/artifact routers
 are mounted under the auth-gated router built here.
 """
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
@@ -12,6 +12,7 @@ from mem.server.admin_routes import router as admin_router
 from mem.server.artifacts_routes import router as artifacts_router
 from mem.server.auth import require_auth
 from mem.server.entities import router as entities_router
+from mem.server.mcp import build_mcp
 from mem.server.search_routes import router as search_router
 from mem.service import MemService
 
@@ -33,11 +34,29 @@ def _handler(status_code: int):
     return handle
 
 
+class _McpAuth:
+    """ASGI guard: the mounted MCP app bypasses router deps, so re-apply ``require_auth``
+    (from the request scope, which carries the service) to every ``/mcp`` request."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith("/mcp"):
+            try:
+                await require_auth(Request(scope))
+            except HTTPException as exc:
+                await JSONResponse({"detail": exc.detail},
+                                   status_code=exc.status_code)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def create_app(service: MemService) -> FastAPI:
     # Concurrency invariant: keep every route `async def` -- unlocked DB reads are safe
     # only on the single event-loop thread (see db.connect); a sync/threadpool route
     # must add a read lock or per-thread connections first.
-    app = FastAPI()
+    mcp_app = build_mcp(service).http_app(path="/")  # ASGI app; its lifespan drives MCP
+    app = FastAPI(lifespan=mcp_app.lifespan)          # combine so the /mcp mount serves
     app.state.service = service
     for error_cls, status_code in _ERROR_STATUS.items():
         app.add_exception_handler(error_cls, _handler(status_code))
@@ -57,4 +76,6 @@ def create_app(service: MemService) -> FastAPI:
     api.include_router(artifacts_router)  # artifact/block/category routes, same auth gate
     api.include_router(admin_router)      # /admin/sync, /admin/reindex, same auth gate
     app.include_router(api)
+    app.mount("/mcp", mcp_app)            # MCP transport, gated by the ASGI guard below
+    app.add_middleware(_McpAuth)
     return app
