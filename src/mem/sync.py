@@ -111,9 +111,12 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
     if embedder is not None:  # create the vec table now so delete/re-embed paths can touch it
         ensure_vec_table(conn, embedder.dims)
     prior = {r.id: r for r in all_entities(conn)}
+    prior_by_path = {r.path: r for r in prior.values()}
     seen: dict[str, str] = {}  # id -> vault-relative path; first by sorted path wins
+    scanned_paths: set[str] = set()
     for path in vault.entity_paths():
         rel = path.relative_to(vault.root).as_posix()
+        scanned_paths.add(rel)
         text = path.read_text(encoding="utf-8")
         try:
             doc = parse_document(text)
@@ -129,6 +132,10 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
             if entity.id in seen:
                 report.errors.append(f"{rel}: duplicate id {entity.id} (kept {seen[entity.id]})")
                 continue
+            old_at_path = prior_by_path.get(rel)
+            if old_at_path is not None and old_at_path.id != entity.id:
+                delete_entity(conn, old_at_path.id)
+                prior.pop(old_at_path.id, None)
             seen[entity.id] = rel
             was = prior.get(entity.id)
             if (not rebuild and was is not None and was.path == rel
@@ -141,7 +148,11 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
             conn.rollback()  # discard the half-built entity so its partial rows never commit
             report.errors.append(f"{rel}: {exc}")
             continue
-    for entity_id in sorted(prior.keys() - seen.keys()):
+    vanished = {
+        entity_id for entity_id, row in prior.items()
+        if entity_id not in seen and row.path not in scanned_paths
+    }
+    for entity_id in sorted(vanished):
         delete_entity(conn, entity_id)
         conn.commit()  # one committed transaction per removal
         report.removed.append(entity_id)

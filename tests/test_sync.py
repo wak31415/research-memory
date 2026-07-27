@@ -211,6 +211,18 @@ def test_bad_files_are_contained_and_scan_continues(vault, index_conn):
     assert get_entity(index_conn, "01A").frontmatter["published"] == "2017-06-12"
 
 
+def test_existing_file_parse_error_retains_last_good_derived_row(vault, index_conn):
+    we(vault, "papers/a.md", id="01A", body="last good\n")
+    sync_vault(vault, index_conn)
+    vault.atomic_write(vault.root / "papers/a.md", "---\ninvalid: [\n")
+
+    report = sync_vault(vault, index_conn)
+
+    assert report.removed == []
+    assert report.unmanaged == ["papers/a.md"]
+    assert get_entity(index_conn, "01A").title == "T"
+
+
 def test_crash_mid_index_rolls_back_and_next_sync_recovers(vault, index_conn, monkeypatch):
     we(vault, "papers/a.md", id="01A", body="# Old\n\ngradient descent method\n")
     sync_vault(vault, index_conn)
