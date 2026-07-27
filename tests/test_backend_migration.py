@@ -5,7 +5,7 @@ import pytest
 
 from mem.backend_migration import cleanup, migrate
 from mem.errors import MemError
-from mem.storage import StoredContent
+from mem.storage import ScanBatch, StoredContent
 from mem.vault import Vault
 
 
@@ -169,3 +169,34 @@ def test_verification_refuses_unresolved_artifact_revisions(tmp_path):
         )
 
     assert 'backend = "file"' in (vault.mem_dir() / "config.toml").read_text()
+
+
+def test_migration_consumes_complete_scan_batches(tmp_path):
+    vault = Vault.init(tmp_path / "vault")
+
+    class BatchBackend(Backend):
+        def scan(self, cursor=None):
+            assert cursor is None
+            return ScanBatch(super().scan(), cursor="snapshot", complete_snapshot=True)
+
+    result = migrate(
+        vault, BatchBackend({"papers/test.md": TEXT}), BatchBackend(),
+        source_name="file", target_name="notion",
+        copy=True, verify=True, cutover=True,
+    )
+    assert result["copied"] == result["verified"] == 1
+
+
+def test_migration_refuses_incremental_scan_batch(tmp_path):
+    vault = Vault.init(tmp_path / "vault")
+
+    class IncrementalBackend(Backend):
+        def scan(self, cursor=None):
+            return ScanBatch(super().scan(), cursor="event", complete_snapshot=False)
+
+    with pytest.raises(MemError, match="complete migration snapshot"):
+        migrate(
+            vault, IncrementalBackend({"papers/test.md": TEXT}), Backend(),
+            source_name="file", target_name="notion",
+            copy=True, verify=True, cutover=True,
+        )

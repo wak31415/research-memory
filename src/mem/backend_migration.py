@@ -7,6 +7,7 @@ from pathlib import Path
 from mem.entity import entity_from_document
 from mem.errors import MemError
 from mem.frontmatter import parse_document
+from mem.storage import ScanBatch
 
 
 def workspace_id(vault) -> str:
@@ -54,6 +55,16 @@ def _artifact_revisions(artifacts: list[dict], ref: str, side: str) -> dict[str,
     return revisions
 
 
+def _snapshot(backend, side: str):
+    scanned = backend.scan()
+    if isinstance(scanned, ScanBatch):
+        if not scanned.complete_snapshot:
+            raise MemError(
+                f"{side} backend did not provide a complete migration snapshot")
+        return [item for item in scanned.items if not item.deleted]
+    return list(scanned)
+
+
 def _cutover(vault, backend: str) -> None:
     path = vault.mem_dir() / "config.toml"
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -78,9 +89,9 @@ def migrate(vault, source, target, *, source_name: str, target_name: str,
         raise MemError("migration requires --copy --verify --cutover")
     if source_name == target_name:
         raise MemError("source and target backends must differ")
-    items = list(source.scan())
+    items = _snapshot(source, "source")
     refs, revisions = [item.ref for item in items], {item.ref: item.revision for item in items}
-    existing = {item.ref for item in target.scan()}
+    existing = {item.ref for item in _snapshot(target, "target")}
     for item in items:
         stored = source.read(item.ref)
         if stored.content is None:
