@@ -18,6 +18,7 @@ from mem.frontmatter import Document, parse_document
 from mem.index_db import EntityRow, all_entities, delete_entity, upsert_entity, wipe_index
 from mem.relations import replace_relations, resolve_pending
 from mem.revision import compute_revision
+from mem.storage import ScanBatch
 from mem.vault import Vault
 from mem.vectors import delete_vectors, ensure_vec_table, upsert_vectors
 
@@ -30,6 +31,7 @@ class SyncReport(BaseModel):
     removed: list[str] = []          # entity ids of vanished files
     unmanaged: list[str] = []        # md paths without valid id frontmatter
     errors: list[str] = []           # "path: message"
+    next_cursor: str | None = None
 
 
 def _json_safe(v: Any) -> Any:
@@ -155,7 +157,7 @@ def sync_vault(vault: Vault, conn: sqlite3.Connection, rebuild: bool = False,
 
 
 def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool = False,
-                 embedder: Embedder | None = None) -> SyncReport:
+                 embedder: Embedder | None = None, cursor: str | None = None) -> SyncReport:
     """Incrementally reconcile any canonical backend into the derived index."""
     if isinstance(backend, __import__("mem.storage", fromlist=["FileStorageBackend"]).FileStorageBackend):
         return sync_vault(vault, conn, rebuild, embedder)
@@ -168,9 +170,22 @@ def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool 
     by_ref = {row.path: row for row in prior.values()}
     seen: set[str] = set()
     scanned_refs: set[str] = set()
-    for item in backend.scan():
+    scanned = backend.scan(None if rebuild else cursor)
+    if isinstance(scanned, ScanBatch):
+        items, complete_snapshot = scanned.items, scanned.complete_snapshot
+        report.next_cursor = scanned.cursor
+    else:
+        items, complete_snapshot = scanned, True
+    removed_ids: set[str] = set()
+    for item in items:
         scanned_refs.add(item.ref)
         old = by_ref.get(item.ref)
+        if item.deleted:
+            if old is not None:
+                delete_entity(conn, old.id)
+                removed_ids.add(old.id)
+                report.removed.append(old.id)
+            continue
         if old is not None and old.revision == item.revision and not rebuild:
             seen.add(old.id)
             continue
@@ -197,8 +212,8 @@ def sync_backend(vault: Vault, backend, conn: sqlite3.Connection, rebuild: bool 
     # Only absence from a complete backend scan proves canonical deletion.
     vanished = {
         entity_id for entity_id, row in prior.items()
-        if entity_id not in seen and row.path not in scanned_refs
-    }
+        if complete_snapshot and entity_id not in seen and row.path not in scanned_refs
+    } - removed_ids
     for entity_id in sorted(vanished):
         delete_entity(conn, entity_id)
         conn.commit()

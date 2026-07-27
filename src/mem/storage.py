@@ -3,7 +3,7 @@ import hashlib
 import io
 import json
 import mimetypes
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from pathlib import Path, PurePosixPath
@@ -33,6 +33,20 @@ class StoredContent:
     ref: str
     revision: str
     content: str | None = None
+    deleted: bool = False
+
+
+@dataclass(frozen=True)
+class ScanBatch:
+    """One backend scan page.
+
+    Incremental providers set ``complete_snapshot=False`` and represent removals
+    with ``StoredContent(..., deleted=True)``. Core advances ``cursor`` only after
+    every item has reconciled successfully.
+    """
+    items: Sequence[StoredContent]
+    cursor: str | None = None
+    complete_snapshot: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,7 +67,7 @@ class InlineAsset:
 @runtime_checkable
 class StorageBackend(Protocol):
     def schema(self) -> Mapping[str, object]: ...
-    def scan(self, cursor: str | None = None) -> Iterable[StoredContent]: ...
+    def scan(self, cursor: str | None = None) -> Iterable[StoredContent] | ScanBatch: ...
     def read(self, ref: str) -> StoredContent: ...
     def create(self, ref: str, content: str) -> StoredContent: ...
     def update(self, ref: str, fields: Mapping[str, object],

@@ -206,8 +206,19 @@ class MemService:
     def sync(self, rebuild: bool = False) -> tuple[SyncReport, list[str]]:
         """Rescan the vault, then record human edits as external-change ops."""
         with self._write_lock():
+            cursor_path = self.vault.mem_dir() / "cursors" / (
+                f"{self.vault.config.storage.backend}.cursor")
+            cursor = None
+            if not rebuild:
+                try:
+                    cursor = cursor_path.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    pass
             report = sync_backend(
-                self.vault, self.storage, self.index, rebuild=rebuild, embedder=self.embedder)
+                self.vault, self.storage, self.index, rebuild=rebuild,
+                embedder=self.embedder, cursor=cursor)
+            if report.next_cursor is not None and not report.errors:
+                self.vault.atomic_write(cursor_path, report.next_cursor)
             return report, absorb_external(self.vault, self.index, self.ops, report)
 
     def save(self, *, category: str | None = None, title: str | None = _UNSET,

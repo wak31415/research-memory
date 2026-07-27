@@ -1,8 +1,9 @@
 from mem.fts import search_keyword
 from mem.embed.fake import FakeEmbedder
 from mem.index_db import all_entities, get_entity
-from mem.storage import StoredContent
+from mem.storage import ScanBatch, StoredContent
 from mem.sync import SyncReport, sync_backend, sync_vault
+from mem.service import MemService
 
 
 def we(vault, rel, *, id, category="paper", title="T", body="body\n",
@@ -102,6 +103,73 @@ def test_backend_sync_retains_last_good_index_on_transient_read_error(vault, ind
     assert report.removed == []
     assert "temporary rate limit" in report.errors[0]
     assert get_entity(index_conn, "01A").title == "Remote"
+
+
+def test_incremental_batch_deletes_only_explicit_tombstones(vault, index_conn):
+    texts = {
+        "remote/a": ("r1", "---\nid: 01A\ncategory: paper\ntitle: A\n"
+                     "created: 2026-07-01T00:00:00Z\n"
+                     "updated: 2026-07-01T00:00:00Z\n---\na\n"),
+        "remote/b": ("r1", "---\nid: 01B\ncategory: paper\ntitle: B\n"
+                     "created: 2026-07-01T00:00:00Z\n"
+                     "updated: 2026-07-01T00:00:00Z\n---\nb\n"),
+    }
+
+    class Backend:
+        incremental = False
+
+        def scan(self, cursor=None):
+            if self.incremental:
+                return ScanBatch(
+                    [StoredContent("remote/a", "r2", deleted=True)],
+                    cursor="cursor-2", complete_snapshot=False)
+            return [StoredContent(ref, rev) for ref, (rev, _) in texts.items()]
+
+        def read(self, ref):
+            rev, content = texts[ref]
+            return StoredContent(ref, rev, content)
+
+    backend = Backend()
+    sync_backend(vault, backend, index_conn)
+    backend.incremental = True
+    report = sync_backend(vault, backend, index_conn, cursor="cursor-1")
+    assert report.removed == ["01A"] and report.next_cursor == "cursor-2"
+    assert get_entity(index_conn, "01B") is not None
+
+
+def test_service_persists_cursor_only_after_successful_batch(tmp_path):
+    text = ("---\nid: 01A\ncategory: paper\ntitle: Remote\n"
+            "created: 2026-07-01T00:00:00Z\nupdated: 2026-07-01T00:00:00Z\n"
+            "---\nremote\n")
+
+    class Backend:
+        cursors = []
+        broken = False
+
+        def scan(self, cursor=None):
+            self.cursors.append(cursor)
+            revision = "r2" if self.broken else "r1"
+            return ScanBatch(
+                [StoredContent("remote/a", revision)],
+                cursor="do-not-advance" if self.broken else "cursor-1")
+
+        def read(self, ref):
+            if self.broken:
+                raise RuntimeError("transient")
+            return StoredContent(ref, "r1", text)
+
+    service = MemService(tmp_path / "vault", embedder=None, plugins=False)
+    backend = Backend()
+    service.storage = backend
+    try:
+        assert service.sync()[0].errors == []
+        backend.broken = True
+        assert service.sync()[0].errors
+        cursor_path = service.vault.mem_dir() / "cursors" / "file.cursor"
+        assert cursor_path.read_text() == "cursor-1"
+        assert backend.cursors == [None, "cursor-1"]
+    finally:
+        service.close()
 
 
 def test_rename_updates_path_then_delete_removes_by_id(vault, index_conn):
