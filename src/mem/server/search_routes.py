@@ -8,12 +8,9 @@ route here inherits ``require_auth`` even without an explicit dependency;
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel
 
-from mem.errors import NotFoundError
-from mem.index_db import get_entity
 from mem.search import SearchFilters
 from mem.server.auth import require_auth
 from mem.server.entities import _require_if_match
-from mem.traversal import traverse
 
 router = APIRouter()
 
@@ -62,8 +59,4 @@ async def create_relation(payload: RelationCreate, request: Request, response: R
 @router.get("/entities/{id_or_slug}/relations")
 async def read_relations(id_or_slug: str, request: Request, direction: str = "both",
                          rel: str | None = None, depth: int = 1):
-    conn = request.app.state.service.index
-    row = get_entity(conn, id_or_slug)
-    if row is None:
-        raise NotFoundError(f"entity '{id_or_slug}' not found")
-    return traverse(conn, row.id, direction, [rel] if rel else None, depth)
+    return request.app.state.service.relations(id_or_slug, direction, rel, depth)

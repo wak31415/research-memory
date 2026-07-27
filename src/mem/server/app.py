@@ -1,13 +1,14 @@
 """FastAPI app factory: a thin HTTP adapter over a ``MemService``. Maps the
 ``mem.errors`` hierarchy onto HTTP status codes and mounts the auth
 dependency on every route but ``/health``. Entity/search/artifact routers
-arrive in later tasks, added alongside the auth-gated router built here.
+are mounted under the auth-gated router built here.
 """
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
                         NotFoundError, RevisionMismatchError, UnknownCategoryError)
+from mem.server.artifacts_routes import router as artifacts_router
 from mem.server.auth import require_auth
 from mem.server.entities import router as entities_router
 from mem.server.search_routes import router as search_router
@@ -47,7 +48,8 @@ def create_app(service: MemService) -> FastAPI:
     async def get_status() -> dict:
         return service.status()
 
-    api.include_router(entities_router)  # entity routes inherit the auth gate
-    api.include_router(search_router)    # list/search/relations routes, same auth gate
+    api.include_router(entities_router)   # entity routes inherit the auth gate
+    api.include_router(search_router)     # list/search/relations routes, same auth gate
+    api.include_router(artifacts_router)  # artifact/block/category routes, same auth gate
     app.include_router(api)
     return app

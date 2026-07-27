@@ -73,7 +73,11 @@ class BlockSibling(BaseModel):
 
 
 class BlockRead(BaseModel):
+    block_id: str
     text: str
+    section_path: str | None
+    page: int | None
+    ordinal: int
     locator: Locator
     context: list[BlockSibling] = []
 
@@ -385,7 +389,7 @@ class MemService:
         if row is None:
             raise NotFoundError(f"entity '{id_or_slug}' not found")
         blk = self.index.execute(
-            "SELECT ordinal, text, artifact_revision, blocks_revision, section_path FROM blocks "
+            "SELECT ordinal, text, artifact_revision, blocks_revision, section_path, page FROM blocks "
             "WHERE entity_id = ? AND artifact_id = ? AND block_id = ?",
             (row.id, artifact_id, block_id)).fetchone()
         if blk is None:
@@ -398,7 +402,9 @@ class MemService:
             f"AND ordinal BETWEEN ? AND ? AND block_id != ? {same_section} ORDER BY ordinal",
             params).fetchall()
         return BlockRead(
-            text=blk["text"], context=[BlockSibling(**dict(s)) for s in sibs],
+            block_id=block_id, text=blk["text"], section_path=blk["section_path"],
+            page=blk["page"], ordinal=blk["ordinal"],
+            context=[BlockSibling(**dict(s)) for s in sibs],
             locator=Locator(entity_id=row.id, artifact_id=artifact_id, block_id=block_id,
                             artifact_revision=blk["artifact_revision"],
                             blocks_revision=blk["blocks_revision"]))
@@ -406,6 +412,14 @@ class MemService:
     def verify_locator(self, locator: Locator) -> bool:
         """True iff the located block still exists at the locator's revisions."""
         return verify_locator(self.index, locator)
+
+    def relations(self, id_or_slug: str, direction: str = "both", rel: str | None = None,
+                 depth: int = 1) -> list[Edge]:
+        """id-then-slug resolution, then bounded traversal from that entity."""
+        row = get_entity(self.index, id_or_slug)
+        if row is None:
+            raise NotFoundError(f"entity '{id_or_slug}' not found")
+        return traverse(self.index, row.id, direction, [rel] if rel else None, depth)
 
     def _create(self, category, title, body, project, tags, links, status, actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)
