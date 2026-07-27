@@ -54,6 +54,23 @@ def test_failing_handler_does_not_crash_the_write_path(svc):
         "SELECT outcome FROM events WHERE name='entity.saved' ORDER BY id DESC LIMIT 1").fetchone()
     assert "error" in row["outcome"] and "nope" in row["outcome"]
 
+def test_write_path_event_handler_writing_synchronously_is_refused_not_deadlocked(svc):
+    """A handler that writes synchronously inside a write-path event would re-enter the
+    non-reentrant single-writer lock and deadlock. The guard refuses it with a clear
+    error (containment logs it as the handler outcome); the original write still lands
+    and the service stays usable, with the nested write never landing."""
+    svc.events.register(  # ctx.entities.save is service.save -- a synchronous write
+        "entity.saved", lambda p: svc.save(category="paper", title="Nested"))
+    r = svc.save(category="paper", title="Original")  # must not deadlock
+    assert r.created is True  # the original save still succeeded
+    row = svc.ops.execute(
+        "SELECT outcome FROM events WHERE name='entity.saved' ORDER BY id DESC LIMIT 1").fetchone()
+    assert "must not write synchronously" in row["outcome"]
+    after = svc.save(category="paper", title="After")  # service still usable afterward
+    assert after.created is True
+    assert len(svc.list(category="paper")) == 2  # only the two top-level saves landed
+
+
 def test_create_emits_entity_saved_with_correct_payload(svc):
     r = svc.save(category="paper", title="T", actor="agent:x")
     rows = _rows(svc.ops, "entity.saved")
