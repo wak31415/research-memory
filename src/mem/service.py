@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from mem.artifacts import validate_artifact_path
+from mem.blocks_v1 import verify_locator
 from mem.categories import CategorySpec
 from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
@@ -25,6 +26,7 @@ from mem.index_db import all_entities, delete_entity, get_entity, open_index
 from mem.ops_db import delete_head, mark_op, open_ops, record_op, set_head
 from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
+from mem.search import Locator
 from mem.slugs import unique_slug
 from mem.sync import SyncReport, index_entity, sync_vault
 from mem.vault import Vault
@@ -61,6 +63,18 @@ class ArtifactContent(BaseModel):
     media_type: str
     revision: str
     text: str
+
+
+class BlockSibling(BaseModel):
+    block_id: str
+    ordinal: int
+    text: str
+
+
+class BlockRead(BaseModel):
+    text: str
+    locator: Locator
+    context: list[BlockSibling] = []
 
 
 class MemService:
@@ -305,6 +319,34 @@ class MemService:
             raise NotFoundError(f"artifact file missing: {art['path']}")
         return ArtifactContent(path=art["path"], media_type=art["media_type"],
                                revision=art["revision"], text=full.read_text(encoding="utf-8"))
+
+    def read_block(self, id_or_slug: str, artifact_id: str, block_id: str,
+                   context: int = 0) -> BlockRead:
+        """Read one block's text + complete locator, plus up to ``context`` ordinal-neighbor siblings
+        each side within the same artifact (body or sidecar). NotFoundError on unknown entity/block."""
+        row = get_entity(self.index, id_or_slug)  # id then slug
+        if row is None:
+            raise NotFoundError(f"entity '{id_or_slug}' not found")
+        blk = self.index.execute(
+            "SELECT ordinal, text, artifact_revision, blocks_revision FROM blocks "
+            "WHERE entity_id = ? AND artifact_id = ? AND block_id = ?",
+            (row.id, artifact_id, block_id)).fetchone()
+        if blk is None:
+            raise NotFoundError(f"block '{block_id}' not found on '{id_or_slug}'/{artifact_id}")
+        sibs = self.index.execute(
+            "SELECT block_id, ordinal, text FROM blocks WHERE entity_id = ? AND artifact_id = ? "
+            "AND ordinal BETWEEN ? AND ? AND block_id != ? ORDER BY ordinal",
+            (row.id, artifact_id, blk["ordinal"] - context, blk["ordinal"] + context,
+             block_id)).fetchall()
+        return BlockRead(
+            text=blk["text"], context=[BlockSibling(**dict(s)) for s in sibs],
+            locator=Locator(entity_id=row.id, artifact_id=artifact_id, block_id=block_id,
+                            artifact_revision=blk["artifact_revision"],
+                            blocks_revision=blk["blocks_revision"]))
+
+    def verify_locator(self, locator: Locator) -> bool:
+        """True iff the located block still exists at the locator's revisions."""
+        return verify_locator(self.index, locator)
 
     def _create(self, category, title, body, project, tags, links, status, actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)
