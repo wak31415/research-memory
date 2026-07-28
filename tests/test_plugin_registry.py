@@ -81,6 +81,7 @@ def test_context_blobs_created_lazily_and_secrets_read_plugin_config(tmp_path):
         assert not blobs.exists()  # not created until accessed
         assert ctx.blobs == blobs and blobs.is_dir()
         assert ctx.entities.save == svc.save  # facade binds service verbs
+        assert ctx.presentation.put == svc.put_inline_asset
         assert ctx.secrets.get("api_key") == "secret-123"
         assert ctx.secrets.get("missing", "d") == "d"
     finally:

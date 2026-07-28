@@ -186,6 +186,14 @@ def test_include_image_puts_backend_asset_and_appends_markdown(svc):
     assert result.revision == svc.read(eid).revision
 
 
+def test_put_inline_asset_returns_url_without_editing_body(svc):
+    created = svc.save(category="paper", title="Report", body="unchanged")
+    asset = svc.put_inline_asset(
+        created.id, name="plot.png", content=b"PNG", media_type="image/png")
+    assert asset.markdown_url == "_assets/report/plot.png"
+    assert svc.read(created.id).body == "unchanged"
+
+
 def test_artifact_store_blocks_sidecar_is_indexed(svc):
     created = svc.save(category="paper", title="Stored blocks", body="Summary")
     full_ref = f"{created.path}::full-text.md"

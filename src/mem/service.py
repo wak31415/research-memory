@@ -39,7 +39,7 @@ from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
 from mem.search import Locator, SearchFilters, SearchResult, _filter_clause, search as run_search
 from mem.slugs import unique_slug
-from mem.storage import (FileStorageBackend, open_artifact_store,
+from mem.storage import (FileStorageBackend, InlineAsset, open_artifact_store,
                          open_storage_backend, open_storage_backend_named)
 from mem.sync import SyncReport, _json_safe, index_entity, sync_backend
 from mem.traversal import Edge, traverse
@@ -724,6 +724,15 @@ class MemService:
             markdown = f"![{alt}]({asset.markdown_url})"
             return self._write_existing(row.id, None, _UNSET, markdown, _UNSET, _UNSET,
                                         _UNSET, None, True, None, actor)
+
+    def put_inline_asset(self, id_or_slug: str, *, name: str, content: bytes,
+                         media_type: str = "image/png") -> InlineAsset:
+        """Store a presentation asset without changing the canonical document."""
+        with self._write_lock():
+            row = get_entity(self.index, id_or_slug)
+            if row is None:
+                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            return self.storage.put_inline_asset(row.path, name, content, media_type)
 
     def read_block(self, id_or_slug: str, artifact_id: str, block_id: str,
                    context: int = 0) -> BlockRead:

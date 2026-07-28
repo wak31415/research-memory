@@ -103,6 +103,7 @@ class PluginContext:
                                          open=service.artifact_store.open,
                                          stat=service.artifact_store.stat,
                                          delete=service.artifact_store.delete)
+        self.presentation = SimpleNamespace(put=service.put_inline_asset)
         self.events = service.events
         self.jobs = service.jobs
         self.logger = logging.getLogger(f"mem.plugin.{name}")
