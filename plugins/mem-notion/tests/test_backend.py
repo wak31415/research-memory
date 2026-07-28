@@ -257,33 +257,108 @@ def test_paper_page_modes_and_property_round_trip(
     assert props["Project"]["rich_text"][0]["text"]["content"] == "compiler"
 
 
-def test_uploaded_figures_append_as_native_children(vault, notion_env):
+def test_uploaded_figures_fill_inline_blocks_and_append_gallery(vault, notion_env):
     store = backend(vault, lambda request: httpx.Response(200, json={}))
     store.state["pages"]["papers/p.md"] = {
         "page_id": "page-1",
         "inline_images": [
-            {"name": "plot.png", "caption": "Plot", "upload_id": "upload-1"}
+            {"name": "first.png", "caption": "First", "upload_id": "upload-1"},
+            {"name": "second.png", "caption": "Second", "upload_id": "upload-2"},
         ],
     }
-    appended = []
+    children = {
+        "page-1": [
+            {
+                "id": "full-text-heading",
+                "type": "heading_2",
+                "has_children": True,
+                "heading_2": {"rich_text": [{"plain_text": "Full text"}]},
+            },
+            {
+                "id": "figures-heading",
+                "type": "heading_2",
+                "has_children": True,
+                "heading_2": {"rich_text": [{"plain_text": "Figures"}]},
+            },
+        ],
+        "full-text-heading": [
+            {
+                "id": "inline-1",
+                "type": "image",
+                "has_children": False,
+                "image": {"type": "external", "external": {"url": ""}},
+            },
+            {
+                "id": "inline-2",
+                "type": "image",
+                "has_children": False,
+                "image": {"type": "external", "external": {"url": ""}},
+            },
+        ],
+    }
+    requests = []
+
+    def paginate(method, path):
+        assert method == "GET"
+        parent = path.removeprefix("blocks/").removesuffix("/children")
+        return iter(children.get(parent, []))
+
+    def request(method, path, **kwargs):
+        requests.append((method, path, kwargs.get("json")))
+        return SimpleNamespace()
+
     store.client = SimpleNamespace(
-        paginate=lambda *args: iter([{
-            "id": "figures-heading",
-            "type": "heading_2",
-            "heading_2": {"rich_text": [{"plain_text": "Figures"}]},
-        }]),
-        request=lambda method, path, **kwargs: (
-            appended.append((method, path, kwargs["json"])) or SimpleNamespace()
-        ),
+        paginate=paginate,
+        request=request,
     )
 
-    store._append_inline_images("papers/p.md")
+    store._append_inline_images(
+        "papers/p.md",
+        "![Second](notion-upload://upload-2)\n"
+        "text\n"
+        '<img src="notion-upload://upload-1">',
+    )
 
-    child = appended[0][2]["children"][0]
-    assert appended[0][:2] == ("PATCH", "blocks/figures-heading/children")
-    assert child["type"] == "image"
-    assert child["image"]["type"] == "file_upload"
-    assert child["image"]["file_upload"]["id"] == "upload-1"
+    assert requests[0][:2] == ("PATCH", "blocks/full-text-heading/children")
+    assert requests[0][2]["position"] == {
+        "type": "after_block",
+        "after_block": {"id": "inline-1"},
+    }
+    assert (
+        requests[0][2]["children"][0]["image"]["file_upload"]["id"] == "upload-2"
+    )
+    assert requests[1][:2] == ("DELETE", "blocks/inline-1")
+    assert requests[2][:2] == ("PATCH", "blocks/full-text-heading/children")
+    assert requests[2][2]["position"]["after_block"]["id"] == "inline-2"
+    assert (
+        requests[2][2]["children"][0]["image"]["file_upload"]["id"] == "upload-1"
+    )
+    assert requests[3][:2] == ("DELETE", "blocks/inline-2")
+    assert requests[4][:2] == ("PATCH", "blocks/figures-heading/children")
+    gallery = requests[4][2]["children"]
+    assert [child["image"]["file_upload"]["id"] for child in gallery] == [
+        "upload-1",
+        "upload-2",
+    ]
+
+
+def test_uploaded_figure_urls_restore_to_stable_upload_references(vault, notion_env):
+    store = backend(vault, lambda request: httpx.Response(200, json={}))
+    store.state["pages"]["papers/p.md"] = {
+        "page_id": "page-1",
+        "inline_images": [
+            {"name": "first.png", "caption": "First", "upload_id": "upload-1"}
+        ],
+    }
+
+    restored = store._restore_upload_refs(
+        "before\n![First](https://signed.notion.test/expiring)\n"
+        "![Unmanaged](https://example.test/keep.png)\nafter",
+        "papers/p.md",
+    )
+
+    assert "![First](notion-upload://upload-1)" in restored
+    assert "![Unmanaged](https://example.test/keep.png)" in restored
 
 
 def test_post_write_interference_raises_storage_conflict(vault, notion_env):

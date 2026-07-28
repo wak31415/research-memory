@@ -44,6 +44,32 @@ def test_headers_pagination_and_rate_limit_retry():
     assert calls[0].headers["Authorization"] == "Bearer secret"
 
 
+def test_get_pagination_uses_query_parameters_without_a_request_body():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        assert request.content == b""
+        cursor = request.url.params.get("start_cursor")
+        if cursor == "next":
+            return httpx.Response(200, json={"results": [{"id": "b"}], "has_more": False})
+        return httpx.Response(
+            200, json={"results": [{"id": "a"}], "has_more": True, "next_cursor": "next"}
+        )
+
+    client = NotionClient(
+        "secret",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        requests_per_second=1000,
+    )
+
+    assert list(client.paginate("GET", "blocks/page/children")) == [
+        {"id": "a"},
+        {"id": "b"},
+    ]
+    assert calls[1].url.params["start_cursor"] == "next"
+
+
 def test_retries_transient_transport_error():
     calls = 0
 

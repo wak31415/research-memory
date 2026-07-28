@@ -74,13 +74,15 @@ class NotionClient:
         raise AssertionError("unreachable")
 
     def paginate(self, method: str, path: str, **kwargs: Any) -> Iterator[dict[str, Any]]:
-        body = dict(kwargs.pop("json", {}))
+        method = method.upper()
+        cursor_key = "params" if method == "GET" else "json"
+        page = dict(kwargs.pop(cursor_key, {}))
         while True:
-            payload = self.request(method, path, json=body, **kwargs).json()
+            payload = self.request(method, path, **{cursor_key: page}, **kwargs).json()
             yield from payload.get("results", [])
             if not payload.get("has_more"):
                 return
-            body["start_cursor"] = payload["next_cursor"]
+            page["start_cursor"] = payload["next_cursor"]
 
     def close(self) -> None:
         self._client.close()

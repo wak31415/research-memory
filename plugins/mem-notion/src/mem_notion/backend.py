@@ -342,7 +342,7 @@ class NotionStorageBackend:
                 self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
             )
             properties = self.state["pages"][ref].get("properties", {})
-            canonical = self._canonical_content(markdown, properties)
+            canonical = self._canonical_content(markdown, properties, ref=ref)
             self._scan_content[ref] = canonical
             items.append(StoredContent(ref, revision(canonical)))
         digest = revision(
@@ -628,12 +628,84 @@ class NotionStorageBackend:
             sections.append(_toggle_heading("Figures", "" if native_figures else figures or ""))
         return "\n\n".join(sections) + ("\n" if sections else "")
 
-    def _append_inline_images(self, ref: str) -> None:
+    @staticmethod
+    def _image_payload(image: Mapping[str, str]) -> dict[str, Any]:
+        return {
+            "caption": [{
+                "type": "text",
+                "text": {"content": image["caption"][:2000]},
+            }] if image.get("caption") else [],
+            "type": "file_upload",
+            "file_upload": {"id": image["upload_id"]},
+        }
+
+    @staticmethod
+    def _upload_ids(markdown: str) -> list[str]:
+        pattern = re.compile(
+            r"!\[[^\]]*\]\(notion-upload://(?P<markdown>[^)\s]+)\)"
+            r"|<img\b[^>]*?\bsrc=[\"']notion-upload://(?P<html>[^\"']+)[\"'][^>]*>",
+            re.IGNORECASE,
+        )
+        return [
+            match.group("markdown") or match.group("html")
+            for match in pattern.finditer(markdown)
+        ]
+
+    def _empty_image_slots(
+        self,
+        parent_id: str,
+        blocks: list[Mapping[str, Any]],
+    ) -> list[tuple[str, Mapping[str, Any]]]:
+        found = []
+        for block in blocks:
+            image = block.get("image", {}) if block.get("type") == "image" else {}
+            subtype = image.get("type")
+            if subtype == "external" and not (image.get("external") or {}).get("url"):
+                found.append((parent_id, block))
+            if block.get("has_children"):
+                children = list(
+                    self.client.paginate("GET", f"blocks/{block['id']}/children")
+                )
+                found.extend(self._empty_image_slots(str(block["id"]), children))
+        return found
+
+    def _restore_upload_refs(self, markdown: str, ref: str) -> str:
+        """Replace expiring Notion file URLs with stable backend upload references."""
+        images = self.state.get("pages", {}).get(ref, {}).get("inline_images", [])
+        uploads = {
+            image.get("caption") or image["name"]: image["upload_id"]
+            for image in images
+        }
+
+        def restore(match: re.Match[str]) -> str:
+            upload_id = uploads.get(match.group("alt"))
+            if upload_id is None:
+                return match.group(0)
+            return f"![{match.group('alt')}](notion-upload://{upload_id})"
+
+        return re.sub(
+            r"!\[(?P<alt>[^\]]*)\]\((?P<url>[^)\s]+)\)",
+            restore,
+            markdown,
+        )
+
+    def _append_inline_images(self, ref: str, rendered_markdown: str) -> None:
         page = self.state["pages"][ref]
         images = page.get("inline_images", [])
         if not images:
             return
         blocks = list(self.client.paginate("GET", f"blocks/{page['page_id']}/children"))
+        full_text_index = next(
+            (
+                index for index, block in enumerate(blocks)
+                if block.get("type") == "heading_2"
+                and "".join(
+                    item.get("plain_text", "")
+                    for item in block.get("heading_2", {}).get("rich_text", [])
+                ) == "Full text"
+            ),
+            None,
+        )
         figures = next(
             (
                 block for block in blocks
@@ -645,18 +717,56 @@ class NotionStorageBackend:
             ),
             None,
         )
+        upload_ids = self._upload_ids(rendered_markdown)
+        if upload_ids and full_text_index is not None:
+            full_text = blocks[full_text_index]
+            if full_text.get("has_children"):
+                inline_parent_id = str(full_text["id"])
+                inline_scope = list(
+                    self.client.paginate(
+                        "GET", f"blocks/{full_text['id']}/children"
+                    )
+                )
+            else:
+                inline_parent_id = str(page["page_id"])
+                figures_index = blocks.index(figures) if figures is not None else len(blocks)
+                inline_scope = blocks[full_text_index + 1 : figures_index]
+            empty_slots = self._empty_image_slots(inline_parent_id, inline_scope)
+            if len(empty_slots) != len(upload_ids):
+                raise MemError(
+                    "Notion rendered an unexpected number of inline figure blocks "
+                    f"({len(empty_slots)} for {len(upload_ids)} uploads)"
+                )
+            images_by_upload = {image["upload_id"]: image for image in images}
+            for (parent_id, block), upload_id in zip(
+                empty_slots, upload_ids, strict=True
+            ):
+                try:
+                    image = images_by_upload[upload_id]
+                except KeyError as exc:
+                    raise MemError(
+                        f"Notion inline figure references unknown upload {upload_id}"
+                    ) from exc
+                self.client.request(
+                    "PATCH",
+                    f"blocks/{parent_id}/children",
+                    json={
+                        "children": [{
+                            "type": "image",
+                            "image": self._image_payload(image),
+                        }],
+                        "position": {
+                            "type": "after_block",
+                            "after_block": {"id": block["id"]},
+                        },
+                    },
+                )
+                self.client.request("DELETE", f"blocks/{block['id']}")
         target_id = figures["id"] if figures is not None else page["page_id"]
         children = [
             {
                 "type": "image",
-                "image": {
-                    "caption": [{
-                        "type": "text",
-                        "text": {"content": image["caption"][:2000]},
-                    }] if image.get("caption") else [],
-                    "type": "file_upload",
-                    "file_upload": {"id": image["upload_id"]},
-                },
+                "image": self._image_payload(image),
             }
             for image in images
         ]
@@ -666,7 +776,15 @@ class NotionStorageBackend:
                 json={"children": children[index:index + 100]},
             )
 
-    def _canonical_content(self, markdown: str, properties: Mapping[str, Any]) -> str:
+    def _canonical_content(
+        self,
+        markdown: str,
+        properties: Mapping[str, Any],
+        *,
+        ref: str | None = None,
+    ) -> str:
+        if ref is not None:
+            markdown = self._restore_upload_refs(markdown, ref)
         manifest_text = self._plain_text(dict(properties.get("Mem Manifest", {})))
         legacy = parse_document(markdown) if markdown.startswith(("---\n", "---\r\n")) else None
         if not manifest_text:
@@ -794,7 +912,7 @@ class NotionStorageBackend:
                         "GET", f"pages/{page['id']}/markdown"
                     ).json()["markdown"]
                 )
-                canonical = self._canonical_content(markdown, props)
+                canonical = self._canonical_content(markdown, props, ref=ref)
                 self._scan_content[ref] = canonical
                 scan_revision = revision(canonical)
                 items.append(StoredContent(ref, scan_revision))
@@ -813,7 +931,9 @@ class NotionStorageBackend:
             data = self.client.request("GET", f"pages/{page_id}/markdown").json()
             markdown = normalize_markdown(data["markdown"])
             content = self._canonical_content(
-                markdown, self.state["pages"][ref].get("properties", {})
+                markdown,
+                self.state["pages"][ref].get("properties", {}),
+                ref=ref,
             )
         current = revision(content)
         self.state["pages"][ref]["revision"] = current
@@ -878,12 +998,12 @@ class NotionStorageBackend:
         )
         if revision(immediate) != revision(actual):
             raise StorageConflictError(revision(actual), revision(immediate))
-        self._append_inline_images(ref)
+        self._append_inline_images(ref, page_markdown)
         actual = normalize_markdown(
             self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
         )
         _, provisional = self._properties(content, revision(content), ref=ref)
-        canonical = self._canonical_content(actual, provisional)
+        canonical = self._canonical_content(actual, provisional, ref=ref)
         rev = revision(canonical)
         _, properties = self._properties(canonical, rev, ref=ref)
         self.client.request("PATCH", f"pages/{page_id}", json={"properties": properties})
