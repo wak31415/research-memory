@@ -79,6 +79,15 @@ def jobs_list(ctx: typer.Context, limit: int = typer.Option(50, "--limit")) -> N
         f"{j['id']} {j['type']} {j['status']} attempts={j['attempts']}" for j in d) or "(no jobs)")
 
 @cli_guard
+def jobs_show(ctx: typer.Context, job_id: int = typer.Argument(...)) -> None:
+    from mem.cli.main import out
+    resp = request(api_client(ctx.obj.settings), "GET", f"/admin/jobs/{job_id}")
+    out(ctx, resp.json(), lambda d: (
+        f"{d['id']} {d['type']} {d['status']} attempts={d['attempts']}\n"
+        f"result: {d['result']}"
+    ))
+
+@cli_guard
 def jobs_retry(ctx: typer.Context, job_id: int = typer.Argument(...)) -> None:
     from mem.cli.main import out
     resp = request(api_client(ctx.obj.settings), "POST", f"/admin/jobs/{job_id}/retry")

@@ -240,9 +240,15 @@ backend.
 ## Plugins and external integrations
 
 Plugins are normal Python packages exposing the `mem.plugins` entry-point
-group. Install them into the same environment that runs `mem serve`:
+group. The official plugins live as independently packaged workspace members
+under `plugins/`, keeping their optional dependencies out of the core package.
+Install a plugin into the same environment that runs `mem serve`:
 
 ```bash
+uv sync --package mem-notion
+uv sync --package mem-paper
+uv sync --package mem-zotero
+# External plugins remain installable by package or Git URL:
 mem plugin install <pypi-package-or-https-github-url> --vault /path/to/vault
 mem plugin list --vault /path/to/vault
 # restart mem serve after install, update, or removal
@@ -260,8 +266,18 @@ library_id = "1234567"
 api_key_env = "ZOTERO_API_KEY"
 default_collection = "pyramid-vidmem"
 
-[plugin.paper]
-summary_agent = "claude -p"
+[plugin.paper.marker]
+vlm = false
+
+[plugin.paper.page]
+full_text = "collapsed" # collapsed | expanded | omit
+
+[plugin.paper.digest]
+mode = "none"           # none | subscription | api
+# provider = "openai"   # openai | anthropic
+# execution = "call"    # call | agent
+# model = "gpt-5"
+# api_key_env = "OPENAI_API_KEY"
 ```
 
 The exact keys belong to each plugin; core preserves the tables and exposes
@@ -272,16 +288,23 @@ any transport:
 mem action list
 mem action describe paper.ingest
 mem action invoke paper.ingest --input '{"source":"paper.pdf"}'
+mem jobs show <job-id>
 ```
+
+Paper ingestion never requires AI by default. Subscription mode returns a
+`/digest-paper <paper-id>` next action for the repo-local skill; API mode queues
+a separate digest job after Marker artifacts are durable. The legacy
+`summary_agent` input remains temporarily supported, but the digest pipeline is
+its replacement.
 
 Current integration support:
 
 | Integration | Status | Intended role |
 |---|---|---|
 | Obsidian | Core-compatible now | Open/edit the Markdown vault |
-| Marker PDF ingestion | Separate `mem-paper` plugin required | PDF to full text, figures, and indexed blocks |
-| Zotero | Separate `mem-zotero` plugin required | File ingested papers into Zotero; existing-library import is deferred |
-| Notion | Deferred | Possible future API-backed storage/capture integration |
+| Marker PDF ingestion | First-party `plugins/mem-paper` package | PDF to full text, figures, and indexed blocks |
+| Zotero | First-party `plugins/mem-zotero` package | File ingested papers into Zotero; existing-library import is deferred |
+| Notion | First-party `plugins/mem-notion` package | Canonical Notion databases, page content, and artifacts |
 
 ## MCP
 
@@ -302,6 +325,9 @@ token used by the HTTP API. The repository also includes an agent workflow at
 uv sync
 uv run pytest
 uv run ruff check .
+uv run --package mem-notion pytest plugins/mem-notion/tests
+uv run --package mem-paper pytest plugins/mem-paper/tests
+uv run --package mem-zotero pytest plugins/mem-zotero/tests
 ```
 
 Tests live in `tests/`; package code lives in `src/mem/`. New behavior should

@@ -562,7 +562,11 @@ docs; sandboxing/out-of-process plugins are an explicit v2 direction.
   mem-zotero/mem-paper once the "write a plugin" motion has been done
   twice for real (issue).
 
-## 12. v1 plugins (separate repos — they are the proof of the contract)
+## 12. v1 plugins (separate workspace packages — they prove the contract)
+
+The official plugins live under `plugins/` in the main repository. Each keeps
+its own distribution metadata, entry points, dependency boundary, and tests;
+the monorepo location does not make plugin dependencies part of core.
 
 ### mem-paper
 
@@ -693,11 +697,11 @@ In v1:
   events, idempotency records, and FIFO jobs.
 - Plugin system: entry points, transport-neutral Pydantic action registry,
   context, install flow, and testing harness.
-- mem-zotero and mem-paper plugins in separate repos.
+- First-party mem-zotero, mem-paper, and mem-notion workspace packages under
+  `plugins/`, with dependencies kept out of core.
 
 Deferred (deliberately):
 
-- Notion backend (API-based storage backend; interface stays pluggable).
 - W&B plugin, cron/scheduling, CRDTs, graph databases, GUI.
 - Bidirectional sync engines of any kind.
 - Cross-encoder rerank, LLM chunk contexts, consolidation job (v1.1 slots).

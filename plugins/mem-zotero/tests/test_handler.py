@@ -1,0 +1,230 @@
+"""MZ-2: the ``paper.ingested`` -> Zotero filing handler, driven end-to-end
+through ``mem.testing.PluginHarness`` with every Zotero HTTP call mocked
+(``httpx.MockTransport`` injected via the ``mem_zotero.plugin_transport`` hook).
+No real network, no real Zotero writes."""
+import json
+from io import BytesIO
+from types import SimpleNamespace
+
+import httpx
+import mem_zotero
+import pytest
+from mem.errors import MemError
+from mem.testing import PluginHarness
+
+CONFIG = """\
+[plugin.zotero]
+api_key_env = "ZOTERO_KEY_TEST"
+library_id = "9999"
+default_collection = "mem"
+"""
+
+NO_KEY_CONFIG = """\
+[plugin.zotero]
+api_key_env = "ZOTERO_KEY_UNSET"
+library_id = "9999"
+"""
+
+
+class RecordingZotero:
+    """A MockTransport handler faking api.zotero.org and recording every request."""
+
+    def __init__(self, existing=None):
+        self.existing = existing  # item dict returned by the DOI/arXiv lookup, or None
+        self.requests = []  # (method, path, json-body)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        self.requests.append((request.method, request.url.path, body))
+        path, method = request.url.path, request.method
+        if method == "GET" and path.endswith("/items") and "q" in request.url.params:
+            return httpx.Response(200, json=[self.existing] if self.existing else [])
+        if method == "POST" and path.endswith("/items"):
+            key = "ATT1" if body[0].get("itemType") == "attachment" else "NEWKEY1"
+            return httpx.Response(200, json={"successful": {"0": {"key": key}}})
+        if method == "GET" and path.endswith("/collections"):
+            return httpx.Response(200, json=[{"data": {"key": "COLL1", "name": "mem"}}])
+        if method == "GET" and path.endswith("/children"):  # attach idempotency probe
+            return httpx.Response(200, json=[])
+        if method == "GET" and "/items/" in path:  # add_to_collection reads version+members
+            return httpx.Response(200, json={"version": 7, "data": {"collections": []}})
+        if method == "PATCH" and "/items/" in path:
+            return httpx.Response(204)
+        raise AssertionError(f"unexpected request {method} {path}")
+
+    def created_articles(self):
+        return [b[0] for (m, p, b) in self.requests
+                if m == "POST" and p.endswith("/items") and b
+                and b[0].get("itemType") == "journalArticle"]
+
+
+def _boom(request: httpx.Request) -> httpx.Response:
+    raise AssertionError("missing-secrets path must never touch the network")
+
+
+def _harness(tmp_path, config):
+    return PluginHarness(mem_zotero.plugin, tmp_path / "vault", config_toml=config)
+
+
+def _save_paper(h) -> str:
+    return h.service.save(category="paper", title="A Paper").id
+
+
+def test_create_path_files_new_item_and_writes_key_back(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZOTERO_KEY_TEST", "secret-key")
+    zot = RecordingZotero(existing=None)
+    monkeypatch.setattr(mem_zotero, "plugin_transport", httpx.MockTransport(zot))
+    with _harness(tmp_path, CONFIG) as h:
+        paper_id = _save_paper(h)
+        h.emit("paper.ingested", {"paper_id": paper_id, "doi": "10.1/x",
+                                  "arxiv_id": "2401.00001", "title": "A Paper",
+                                  "pdf_path": "/papers/x.pdf"})
+        assert zot.requests == []  # write-path handler only enqueues -- zero network
+        h.run_jobs()
+        [article] = zot.created_articles()  # exactly one item created
+        assert article["DOI"] == "10.1/x" and "2401.00001" in article["extra"]
+        assert h.service.read(paper_id).frontmatter["zotero"]["key"] == "NEWKEY1"
+        added = [e for e in h.service.events.recent() if e["name"] == "zotero.item.added"]
+        assert added and added[0]["payload"] == {"paper_id": paper_id, "key": "NEWKEY1"}
+        assert (h.ctx.blobs / "filed.log").read_text().strip().endswith("NEWKEY1\tmem")
+
+
+def test_dedupe_path_reuses_existing_item_no_create(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZOTERO_KEY_TEST", "secret-key")
+    zot = RecordingZotero(existing={"key": "EXIST9", "data": {"DOI": "10.1/dup"}})
+    monkeypatch.setattr(mem_zotero, "plugin_transport", httpx.MockTransport(zot))
+    with _harness(tmp_path, CONFIG) as h:
+        paper_id = _save_paper(h)
+        h.emit("paper.ingested", {"paper_id": paper_id, "doi": "10.1/dup", "title": "A Paper"})
+        assert zot.requests == []  # nothing until the job runs
+        h.run_jobs()
+        assert zot.created_articles() == []  # dedupe hit -> no create POST
+        assert h.service.read(paper_id).frontmatter["zotero"]["key"] == "EXIST9"
+
+
+def test_missing_secrets_logs_error_leaves_paper_unchanged(tmp_path, monkeypatch):
+    monkeypatch.delenv("ZOTERO_KEY_UNSET", raising=False)
+    monkeypatch.setattr(mem_zotero, "plugin_transport", httpx.MockTransport(_boom))
+    with _harness(tmp_path, NO_KEY_CONFIG) as h:
+        paper_id = _save_paper(h)
+        h.emit("paper.ingested", {"paper_id": paper_id, "title": "A Paper"})  # must not raise
+        h.run_jobs()  # nothing was enqueued -- the handler raised before enqueue
+        ingested = [e for e in h.service.events.recent() if e["name"] == "paper.ingested"]
+        assert ingested and ingested[0]["handler"] == "zotero.file"
+        assert ingested[0]["outcome"].startswith("error:")
+        assert "api_key_env" in ingested[0]["outcome"]  # the clear, actionable message
+        assert "zotero" not in h.service.read(paper_id).frontmatter
+
+
+def test_job_reads_pdf_artifact_bytes(tmp_path, monkeypatch):
+    calls = []
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def find_by_doi_or_arxiv(self, **kwargs):
+            return {"key": "ITEM1"}
+
+        def attach_pdf_bytes(self, key, content, filename):
+            calls.append((key, content, filename))
+
+        def ensure_collection(self, name):
+            return "COLL1"
+
+        def add_to_collection(self, *args):
+            pass
+
+    monkeypatch.setattr(mem_zotero, "_client", lambda *args: Client())
+    paper = SimpleNamespace(
+        revision="r1",
+        frontmatter={"artifacts": [{
+            "id": "source-pdf", "uri": "artifact:papers/p1/source-pdf",
+        }]},
+    )
+    saved, emitted = [], []
+    ctx = SimpleNamespace(
+        secrets=SimpleNamespace(
+            get=lambda key, default=None: {
+                "api_key_env": "KEY", "library_id": "LIB",
+            }.get(key, default),
+            env=lambda key: "secret",
+        ),
+        entities=SimpleNamespace(
+            read=lambda paper_id: paper,
+            save=lambda **kwargs: saved.append(kwargs),
+        ),
+        artifacts=SimpleNamespace(open=lambda ref: BytesIO(b"%PDF-from-store")),
+        events=SimpleNamespace(emit=lambda *args: emitted.append(args)),
+        blobs=tmp_path,
+    )
+    mem_zotero.file_job({
+        "paper_id": "p1", "pdf_artifact_id": "source-pdf", "title": "Paper",
+    }, ctx)
+    assert calls == [("ITEM1", b"%PDF-from-store", "source-pdf.pdf")]
+    assert saved and emitted
+
+
+def test_job_can_copy_artifact_pdf_to_zotero_webdav(tmp_path, monkeypatch):
+    calls = []
+
+    class Client:
+        def __enter__(self): return self
+        def __exit__(self, *exc): pass
+        def find_by_doi_or_arxiv(self, **kwargs): return {"key": "ITEM1"}
+        def create_webdav_attachment(self, key, content, filename, *, mtime):
+            calls.append(("metadata", key, content, filename, mtime))
+            return "ATTWD"
+        def ensure_collection(self, name): return "COLL1"
+        def add_to_collection(self, *args): pass
+
+    class WebDAV:
+        def __enter__(self): return self
+        def __exit__(self, *exc): pass
+        def upload(self, key, content, filename, *, mtime):
+            calls.append(("webdav", key, content, filename, mtime))
+
+    monkeypatch.setattr(mem_zotero, "_client", lambda *args: Client())
+    monkeypatch.setattr(mem_zotero, "_webdav", lambda settings: WebDAV())
+    paper = SimpleNamespace(
+        revision="r1",
+        frontmatter={"artifacts": [{"id": "source-pdf", "uri": "artifact:pdf"}]},
+    )
+    settings = {
+        "api_key_env": "KEY", "library_id": "LIB",
+        "pdf_attachment_backend": "webdav",
+        "webdav_url_env": "DAV_URL", "webdav_username_env": "DAV_USER",
+        "webdav_password_env": "DAV_PASSWORD",
+    }
+    ctx = SimpleNamespace(
+        secrets=SimpleNamespace(
+            get=lambda key, default=None: settings.get(key, default),
+            env=lambda key: {"KEY": "secret", "DAV_URL": "https://dav/root",
+                             "DAV_USER": "user", "DAV_PASSWORD": "password"}[key],
+        ),
+        entities=SimpleNamespace(read=lambda _: paper, save=lambda **kwargs: None),
+        artifacts=SimpleNamespace(open=lambda ref: BytesIO(b"%PDF")),
+        events=SimpleNamespace(emit=lambda *args: None),
+        blobs=tmp_path,
+    )
+    mem_zotero.file_job(
+        {"paper_id": "p1", "pdf_artifact_id": "source-pdf", "title": "Paper"}, ctx)
+    metadata, uploaded = calls
+    assert metadata[:4] == ("metadata", "ITEM1", b"%PDF", "pdf.pdf")
+    assert uploaded[:4] == ("webdav", "ATTWD", b"%PDF", "pdf.pdf")
+    assert metadata[4] == uploaded[4]
+
+
+def test_webdav_backend_requires_indirected_credentials():
+    settings = {"pdf_attachment_backend": "webdav"}
+    ctx = SimpleNamespace(
+        secrets=SimpleNamespace(
+            get=lambda key, default=None: settings.get(key, default),
+            env=lambda key: None,
+        )
+    )
+    with pytest.raises(MemError, match="webdav_url_env"):
+        mem_zotero._pdf_attachment_settings(ctx)

@@ -1,0 +1,102 @@
+import importlib
+from types import SimpleNamespace
+
+import pytest
+from mem.errors import MemError
+
+from mem_paper.ingest import ingest
+from mem_paper.models import ConversionResult, MarkerBlock, PaperIngestInput, ResolvedPaper
+
+ingest_module = importlib.import_module("mem_paper.ingest")
+
+
+class Store:
+    def __init__(self):
+        self.items = {}
+
+    def put(self, ref, content, media_type):
+        self.items[ref] = content
+        return SimpleNamespace(ref=ref, revision="rev", media_type=media_type)
+
+
+def test_ingest_stores_outputs_and_emits(monkeypatch):
+    monkeypatch.setattr(ingest_module, "resolve_source", lambda *a: ResolvedPaper(
+        pdf=b"%PDF", title="Resolved", doi="10/test",
+    ))
+    monkeypatch.setattr(ingest_module, "convert_pdf", lambda *a, **k: ConversionResult(
+        markdown="# Paper\n\n![Plot](figures/plot.png)", blocks=[MarkerBlock(text="body", page=1)],
+        figures={"plot.png": b"png"},
+    ))
+    saves = []
+    def save(**kwargs):
+        saves.append(kwargs)
+        return SimpleNamespace(
+            id="paper_1", revision=f"r{len(saves)}", path="papers/paper.md")
+    attached, emitted, presented = [], [], []
+    ctx = SimpleNamespace(
+        entities=SimpleNamespace(
+            list=lambda **k: [], save=save, read=lambda id: None,
+        ),
+        presentation=SimpleNamespace(put=lambda id, **k: (
+            presented.append((id, k)) or SimpleNamespace(markdown_url="notion://plot")
+        )),
+        artifacts=SimpleNamespace(attach=lambda id, **k: (
+            attached.append(k["artifact"]) or SimpleNamespace(revision=f"r{len(attached) + 1}")
+        )),
+        artifact_store=Store(),
+        events=SimpleNamespace(emit=lambda name, payload: emitted.append((name, payload))),
+    )
+    output = ingest(PaperIngestInput(source="ignored", collection="tests"), ctx)
+    assert output.paper_id == "paper_1"
+    assert output.digest_status == "disabled"
+    assert {a.id for a in attached} >= {"source-pdf", "full-text", "blocks"}
+    assert len(ctx.artifact_store.items) == 4
+    assert presented[0][1]["content"] == b"png"
+    assert "# Paper\n\n![Plot](notion://plot)" in saves[1]["body"]
+    assert "<!-- mem:figures:start -->\n![plot.png](notion://plot)" in saves[1]["body"]
+    assert any(a.role == "figure" and a.uri.startswith("artifact:") for a in attached)
+    assert emitted[0][0] == "paper.ingested"
+
+
+def test_ingest_rewrites_html_figure_reference(monkeypatch):
+    assert ingest_module._rewrite_figure_refs(
+        '<img alt="plot" src="_page_1_plot.png">',
+        {"_page_1_plot.png": "https://notion.example/plot"},
+    ) == '<img alt="plot" src="https://notion.example/plot">'
+
+
+def test_invalid_api_digest_config_fails_before_source_or_marker(monkeypatch):
+    monkeypatch.setattr(
+        ingest_module, "resolve_source",
+        lambda *args: (_ for _ in ()).throw(AssertionError("must validate first")),
+    )
+    ctx = SimpleNamespace(
+        secrets=SimpleNamespace(get=lambda key, default=None: (
+            {"mode": "api", "provider": "openai"} if key == "digest" else default
+        ))
+    )
+    with pytest.raises(MemError, match="model"):
+        ingest(PaperIngestInput(source="ignored"), ctx)
+
+
+def test_dedupe_skips_marker_without_force(monkeypatch):
+    monkeypatch.setattr(ingest_module, "resolve_source", lambda *a: ResolvedPaper(
+        pdf=b"%PDF", title="Resolved", doi="10/test",
+    ))
+    monkeypatch.setattr(
+        ingest_module, "convert_pdf",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not convert")),
+    )
+    existing = SimpleNamespace(
+        id="paper_1", title="Existing", revision="r1",
+        frontmatter={"paper": {"doi": "10/test"}},
+    )
+    emitted = []
+    ctx = SimpleNamespace(
+        entities=SimpleNamespace(
+            list=lambda **k: [SimpleNamespace(id="paper_1")], read=lambda id: existing,
+        ),
+        events=SimpleNamespace(emit=lambda name, payload: emitted.append((name, payload))),
+    )
+    assert ingest(PaperIngestInput(source="ignored"), ctx).paper_id == "paper_1"
+    assert emitted[0][0] == "paper.ingested"

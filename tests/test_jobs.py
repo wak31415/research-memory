@@ -8,11 +8,12 @@ import threading
 from datetime import UTC, datetime
 
 import pytest
+from pydantic import BaseModel
 from typer.testing import CliRunner
 
 from mem.cli.main import app
 from mem.entity import format_ts
-from mem.errors import IdempotencyConflictError
+from mem.errors import IdempotencyConflictError, NotFoundError
 from mem.jobs import MAX_ATTEMPTS, JobQueue
 from mem.ops_db import open_ops
 from mem.service import MemService
@@ -40,6 +41,36 @@ def test_enqueue_runs_handlers_in_fifo_order_marks_done_then_drains(q):
     assert q.run_once() is False  # drained
 
 
+def test_completed_job_exposes_json_result(q):
+    q.register("t", lambda p: {"paper_id": f"paper-{p['n']}"})
+    jid = q.enqueue("t", {"n": 7})
+    assert q.run_once() is True
+    job = q.list()[0]
+    assert job["id"] == jid
+    assert job["result"] == {"paper_id": "paper-7"}
+
+
+def test_results_serialize_models_and_none_and_survive_reopening(tmp_path):
+    class Result(BaseModel):
+        paper_id: str
+
+    path = tmp_path / "ops.db"
+    q = JobQueue(open_ops(path))
+    q.register("model", lambda _: Result(paper_id="paper-1"))
+    q.register("none", lambda _: None)
+    model_id = q.enqueue("model", {})
+    none_id = q.enqueue("none", {})
+    assert q.run_once() and q.run_once()
+
+    q.ops.close()
+    reopened = JobQueue(open_ops(path))
+    assert reopened.get(model_id)["result"] == {"paper_id": "paper-1"}
+    assert reopened.get(none_id)["result"] is None
+    with pytest.raises(NotFoundError):
+        reopened.get(9999)
+    reopened.ops.close()
+
+
 def test_failure_backs_off_is_not_yet_due_then_fails_on_third_attempt(q):
     q.register("boom", lambda p: (_ for _ in ()).throw(RuntimeError("nope")))
     jid = q.enqueue("boom", {})
@@ -53,6 +84,7 @@ def test_failure_backs_off_is_not_yet_due_then_fails_on_third_attempt(q):
         q.ops.commit()
     assert q.run_once() is True  # third attempt -> permanent failure
     assert _st(q, jid)["status"] == "failed" and _st(q, jid)["attempts"] == MAX_ATTEMPTS
+    assert q.get(jid)["result"] is None
     q.retry(jid)  # failed -> queued, attempts and backoff reset from the top
     reset = _st(q, jid)
     assert reset["status"] == "queued" and reset["attempts"] == 0 and reset["run_after"] is None
@@ -82,6 +114,8 @@ def test_jobs_list_route_and_retry_via_cli(tmp_path, cli_transport):
     jid = svc.jobs.enqueue("t", {"a": 1})
     data = json.loads(runner.invoke(app, ["--json", "jobs", "list"]).output)
     assert data[0]["id"] == jid and data[0]["type"] == "t" and data[0]["status"] == "queued"
+    shown = json.loads(runner.invoke(app, ["--json", "jobs", "show", str(jid)]).output)
+    assert shown["id"] == jid and shown["result"] is None
     svc.jobs.ops.execute("UPDATE jobs SET status='failed' WHERE id=?", (jid,))
     svc.jobs.ops.commit()
     assert runner.invoke(app, ["jobs", "retry", str(jid)]).exit_code == 0

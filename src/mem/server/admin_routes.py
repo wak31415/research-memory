@@ -50,6 +50,10 @@ async def admin_events(request: Request, limit: int = 50) -> list[dict]:
 async def admin_jobs(request: Request, limit: int = 50) -> list[dict]:
     return request.app.state.service.jobs.list(limit=limit)
 
+@router.get("/admin/jobs/{job_id}")
+async def admin_job(job_id: int, request: Request) -> dict:
+    return request.app.state.service.jobs.get(job_id)
+
 @router.post("/admin/jobs/{job_id}/retry")
 async def admin_job_retry(job_id: int, request: Request) -> dict:
     request.app.state.service.jobs.retry(job_id)

@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pydantic import BaseModel
 
 from mem.entity import format_ts
+from mem.errors import NotFoundError
 from mem.idempotency import run_idempotent
 
 logger = logging.getLogger(__name__)
@@ -28,9 +29,9 @@ class JobHandle(BaseModel):
 class JobQueue:
     def __init__(self, ops_conn):
         self.ops = ops_conn
-        self._handlers: dict[str, Callable[[dict], None]] = {}
+        self._handlers: dict[str, Callable[[dict], object]] = {}
 
-    def register(self, job_type: str, handler: Callable[[dict], None]) -> None:
+    def register(self, job_type: str, handler: Callable[[dict], object]) -> None:
         self._handlers[job_type] = handler
 
     def for_worker(self, ops_conn) -> "JobQueue":  # sibling on its own conn, shared registry
@@ -65,10 +66,15 @@ class JobQueue:
             self._set(row["id"], "failed", row["attempts"])
             return True
         try:
-            handler(json.loads(row["payload"]))
+            result = handler(json.loads(row["payload"]))
         except Exception as exc:
             self._retry_or_fail(row, exc)
         else:
+            if hasattr(result, "model_dump"):
+                result = result.model_dump(mode="json")
+            self.ops.execute(
+                "INSERT OR REPLACE INTO job_results (job_id, result) VALUES (?, ?)",
+                (row["id"], json.dumps(result)))
             self._set(row["id"], "done", row["attempts"])
         return True
 
@@ -94,9 +100,27 @@ class JobQueue:
 
     def list(self, limit: int = 50) -> list[dict]:
         rows = self.ops.execute(
-            "SELECT id, ts, type, payload, status, attempts, run_after FROM jobs "
+            "SELECT jobs.id, ts, type, payload, status, attempts, run_after, result "
+            "FROM jobs LEFT JOIN job_results ON job_results.job_id=jobs.id "
             "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return [{**dict(r), "payload": json.loads(r["payload"])} for r in rows]
+        return [{**dict(r), "payload": json.loads(r["payload"]),
+                 "result": json.loads(r["result"]) if r["result"] is not None else None}
+                for r in rows]
+
+    def get(self, job_id: int) -> dict:
+        row = self.ops.execute(
+            "SELECT jobs.id, ts, type, payload, status, attempts, run_after, result "
+            "FROM jobs LEFT JOIN job_results ON job_results.job_id=jobs.id "
+            "WHERE jobs.id=?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"job '{job_id}' not found")
+        return {
+            **dict(row),
+            "payload": json.loads(row["payload"]),
+            "result": json.loads(row["result"]) if row["result"] is not None else None,
+        }
 
     async def worker(self, stop: asyncio.Event, poll: float = 1.0) -> None:
         # drain until stop is set; an empty queue waits up to poll for stop (immediate wake)

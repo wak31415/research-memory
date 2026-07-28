@@ -29,12 +29,15 @@ CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, nam
 CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, type TEXT NOT NULL,
   payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'done', 'failed')),
   attempts INTEGER NOT NULL DEFAULT 0, run_after TEXT);
+CREATE TABLE IF NOT EXISTS job_results (job_id INTEGER PRIMARY KEY, result TEXT NOT NULL,
+  FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, op TEXT NOT NULL, key TEXT NOT NULL,
   request_hash TEXT, state TEXT, status INTEGER, response TEXT, ts TEXT, PRIMARY KEY(scope, op, key));
 CREATE TABLE IF NOT EXISTS search_log (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, query TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '{}');
 """
-_TABLES = ("meta", "entity_heads", "oplog", "events", "jobs", "idempotency", "search_log")
+_TABLES = ("meta", "entity_heads", "oplog", "events", "jobs", "job_results",
+           "idempotency", "search_log")
 
 
 def _now() -> str:
