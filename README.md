@@ -16,8 +16,9 @@ records.
 > HTTP/MCP transports, hybrid search, artifact indexing, jobs, and plugin SDK
 > are implemented and tested. The planned Marker (`mem-paper`) and Zotero
 > (`mem-zotero`) integrations live in separate packages and are not included in
-> this repository. A Notion storage backend is deferred; Obsidian works today
-> by opening the Markdown vault directly.
+> this repository. Notion is available through the local `mem-notion` workspace
+> plugin. Obsidian can use the Markdown vault directly or enable its derived
+> Bases and dashboards with `storage.backend = "obsidian"`.
 
 ## Highlights
 
@@ -225,7 +226,9 @@ authentication and startup enforcement are tracked in
 ## Obsidian
 
 Use an Obsidian vault itself as the `mem` vault, or open an initialized `mem`
-vault in Obsidian. The default `wikilink` style is native to Obsidian, and
+vault in Obsidian. Set `storage.backend = "obsidian"` and run
+`mem schema apply` to reconcile managed Bases and the Home/project dashboards.
+The default `wikilink` style is native to Obsidian, and
 `.obsidian`, `.mem`, and underscore-prefixed directories are excluded from
 entity discovery. Edits made in Obsidian become searchable after:
 
@@ -234,8 +237,20 @@ mem sync
 ```
 
 Choose `link_style = "markdown"` if another Markdown editor is the primary UI.
-Obsidian is a view/editor over the canonical store, not a second synchronization
-backend.
+Obsidian is a presentation alias over the same canonical file store, not a
+second synchronization backend. User text outside dashboard markers is
+preserved.
+
+Create projects and experiments through the CLI:
+
+```bash
+mem project add compiler --title "Compiler research"
+mem save --category experiment --title "Ablate tokenizer" \
+  --project compiler --estimated-gpu-hours 12 --estimated-impact high
+```
+
+Experiments default to `open`. Their lifecycle is `open`, `thinking`, `running`,
+`need-input`, and `done`; agents must change experiment status through the CLI.
 
 ## Plugins and external integrations
 

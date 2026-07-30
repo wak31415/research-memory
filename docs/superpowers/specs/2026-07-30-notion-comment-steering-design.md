@@ -1,314 +1,396 @@
 # Notion comment steering
 
 Feed human decisions made as Notion comments back to agents — steering a live
-agent when one is listening, and launching a fresh one when none is.
+agent when one is listening, and surfacing the question for fresh pickup when
+none is.
+
+> Revised after a staff-level review that rejected the first draft. The
+> rejected positions and why they failed are recorded in
+> [Rejected approaches](#rejected-approaches), because several are tempting
+> and worth not re-deriving.
 
 ## Problem
 
 An agent blocked on a human decision has no return path. It records the
-question (`experiment.status = need-input`, question in the body) and stops.
-The human sees it in the "⚡ Needs your decision" view and replies — in a Notion
-comment, because that is where they already are — and nothing happens.
+question and stops. The human replies in a Notion comment — that is where they
+already are — and nothing happens.
 
 The hard part is not ingesting the comment. It is that the agent that asked may
 or may not still exist when the answer lands. A live session holds context worth
 steering; a finished session is gone and its work must be re-derived from mem.
 mem must tell these apart without becoming an agent supervisor.
 
-## Principle: claims, not liveness
+## Principles
 
-mem never asks whether an agent is alive. Direct liveness tracking is either
-fragile (heartbeat leases misread a long tool call or a context compaction as
-death) or couples mem to one runtime (`claude agents` knows which sessions are
-blocked, but says nothing about a Managed Agents session, and mem is meant to be
-runtime-portable).
+**1. Delivery, not liveness.** mem never asks whether an agent is alive. It
+asks who took responsibility for an answer and whether they discharged it. This
+is durable message delivery with visibility timeouts, not process monitoring —
+framing it as liveness is what produced the first draft's unrecoverable states.
 
-The observable question is *"did anyone pick this up within a grace period?"*
-That reduces to one atomic statement:
+**2. One authoritative coordinator per Notion workspace.** Question state is
+shared state. It cannot live in a vault-local SQLite file that every machine
+opens its own copy of.
 
-```sql
-UPDATE questions SET state='claimed', claimed_by=?, claimed_at=?
- WHERE id=? AND state='answered'
-```
+**3. Webhooks are the correctness path.** Notion returns only *unresolved*
+comments. A human who replies and resolves the thread before the next poll makes
+that answer permanently unretrievable through the API. Polling can therefore
+only ever be repair, never the primary path.
 
-A live agent claims and wins; the watchdog's later attempt no-ops. Nobody was
-listening; the watchdog wins and escalates. Liveness is an emergent property of
-who took the answer, not a fact anyone maintains. With no subscriber at all the
-system degrades cleanly into scheduled cold pickup.
+**4. Lifecycle and blocking are independent facts.** An entity can be `running`
+*and* awaiting a decision. Neither field may overwrite the other.
 
-## Architecture: two hops, deliberately separate
+## Architecture
 
 ```
-Notion ──(hop 1: webhook or one poller)──> mem ops.db ──(hop 2: per agent)──> agent
+Notion ──webhook──> coordinator ──HTTP──> agents
+          (correctness path)      claim / await
+   └──poll (repair only)──┘
 ```
 
-**Hop 1 is workspace-wide.** One poller (or webhook receiver) for the whole
-workspace. It is the single place the author allowlist is enforced and the
-single place the integration's own replies are filtered out.
+The **coordinator** is a `mem serve` instance designated authoritative for a
+Notion workspace. It owns the question tables, receives webhooks, runs repair
+polls, and serves the claim/await API. Local and cloud agents talk to it over
+HTTP; they never claim against their own SQLite.
 
-**Hop 2 is per-agent and hits local SQLite.** It is nearly free, so a 5s
-interval is reasonable — where polling Notion at 5s per agent would exhaust the
-rate limit, since `NotionClient` throttles per client instance and separate
-agent processes do not share that throttle.
+If the coordinator is unreachable, steering is **unavailable** and says so.
+There is no degraded local mode — the first draft claimed one, and it was
+incoherent, because the CLI is HTTP-only outside `init`/`serve`
+(`src/mem/cli/action.py`) and because local claims cannot arbitrate against
+other machines anyway.
 
-`mem question watch <id>` performs **both** hops when no server is running, and
-only the cheap local hop when a server is already ingesting. Same semantics
-either way; the server is an optimization, not a requirement.
+### Question identity
 
-The feed cursor is the monotonic `questions.id` of the last row the subscriber
-saw in a terminal-for-it state, so `watch` is a plain
-`WHERE id > ? AND state = 'answered'` scan with no extra bookkeeping. Each
-emitted line is one event for `Monitor`; the command runs until stopped.
-
-Defaults, all configurable: local feed poll **5s**; workspace Notion poll
-**30s** (respecting the 3 req/s client throttle); watchdog grace **10 min**
-after `answered`; ask TTL **7 days** before `orphaned`.
-
-### Why polling, not WebSocket
-
-`Monitor` supports a native `ws` source and would be lower latency. Polling wins
-on two grounds. Operationally, an armed `Monitor` is visible in the agent view
-and in `TaskList`, while a WebSocket connection is invisible — and this is a
-system whose failure mode is "nobody was listening," which you need to be able
-to see. Architecturally, a ws endpoint requires fan-out from the job worker
-thread to loop-side connections, which collides with the existing invariant that
-unlocked DB reads are safe only on the event-loop thread.
-
-The feed's cursor semantics are kept transport-agnostic so a ws endpoint can be
-added later without touching the state machine.
+Question IDs are **ULIDs generated by the coordinator before any Notion call**,
+never SQLite rowids. Rowids collide across machines and cannot be embedded in a
+comment before the row exists.
 
 ## State machine
 
-```
-┌────┐
-│open│
-└┬─┬─┘
- │┌▽──────────┐
- ││ answered  │
- │└┬─────────┬┘
- │┌▽────────┐│
- ││escalated││
- │└┬────────┘│
- │┌▽─────────▽─┐
- ││  claimed   │
- │└┬───────────┘
- │┌▽───────┐
- ││resolved│
- │└────────┘
-┌▽───────┐
-│orphaned│
-└────────┘
-```
-
-| Transition | Trigger |
+| State | Meaning |
 |---|---|
-| `open` → `answered` | allowlisted comment lands in the question's `discussion_id` |
-| `answered` → `claimed` | a subscriber wins the claim |
-| `answered` → `escalated` | grace elapsed; the watchdog won the claim instead |
-| `escalated` → `claimed` | a fresh agent takes the escalated question |
-| `claimed` → `resolved` | the agent replies in-thread and reports what it did |
-| `open` → `orphaned` | ask TTL elapsed with no answer |
+| `posting` | row exists, Notion comment not yet confirmed |
+| `open` | asked, awaiting a human |
+| `answered` | an authorized reply is durably stored |
+| `claimed` | an agent holds it, with a claim token and a visibility deadline |
+| `stalled` | a claim's deadline expired without resolution — reclaimable |
+| `escalated` | no subscriber took it within grace; needs fresh pickup |
+| `resolved` | an agent discharged it and wrote the answer into the entity |
+| `orphaned` | expiry passed with no answer |
+| `cancelled` | withdrawn by an operator |
+
+Transitions that matter:
+
+- `posting → open` once the comment is confirmed, or `posting → cancelled` if
+  reconciliation shows it was never created.
+- `answered → claimed` — conditional UPDATE, returns a claim token.
+- `claimed → stalled` — visibility deadline expired. **This is the state the
+  first draft lacked**, and its absence turned exactly-once selection into
+  at-most-once execution.
+- `stalled → claimed` — another agent picks it up.
+- `answered → escalated` — **atomic and direct.** The watchdog never routes
+  through `claimed`, so a watchdog crash cannot strand the row.
+- `claimed → resolved` — requires the matching claim token.
+
+A late reply on an `orphaned` or `resolved` question reopens it to `answered`
+rather than vanishing.
 
 ## Components
 
-### 1. Question state (core, ops.db)
+### 1. Question tables (coordinator)
 
-`questions` is an **ops.db table, not a mem category and not a frontmatter
-field.** A pending question is workflow state with a lifecycle — it belongs
-beside `jobs`, `events`, and `oplog`. The question *text* stays in the entity
-body, where `research-run-experiment` already requires it, and in the Notion
-comment. ops.db holds only correlation and state.
+Three tables, in ops.db but under a changed durability contract (see
+[Durability](#durability)).
 
 ```sql
 CREATE TABLE IF NOT EXISTS questions (
-  id INTEGER PRIMARY KEY,
+  id TEXT PRIMARY KEY,                   -- ULID, coordinator-assigned
   entity_id TEXT NOT NULL,
-  discussion_id TEXT NOT NULL UNIQUE,
-  state TEXT NOT NULL,              -- open|answered|claimed|escalated|resolved|orphaned
-  asked_at TEXT NOT NULL,
+  page_id TEXT, discussion_id TEXT,      -- nullable until posting confirms
+  state TEXT NOT NULL,
   question_text TEXT NOT NULL,
-  answered_at TEXT, answer_comment_id TEXT, answer_text TEXT,
-  claimed_at TEXT, claimed_by TEXT,
-  resolved_at TEXT, escalate_job_id INTEGER
+  prior_status TEXT,                     -- lifecycle status at ask time
+  asked_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+  answered_at TEXT, first_answer_ingested_at TEXT,
+  claim_token TEXT, claimed_by TEXT, claim_expires_at TEXT,
+  resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS received_comments (
+  comment_id TEXT PRIMARY KEY,           -- the real dedupe key
+  question_id TEXT, discussion_id TEXT, author_id TEXT,
+  source_created_at TEXT NOT NULL,       -- Notion's created_time
+  ingested_at TEXT NOT NULL,             -- when we durably stored it
+  authorized INTEGER NOT NULL, text TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS question_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, -- assigned at TRANSITION time
+  question_id TEXT NOT NULL, ts TEXT NOT NULL,
+  from_state TEXT, to_state TEXT NOT NULL, detail TEXT
 );
 ```
 
-Added to `_SCHEMA` as `CREATE TABLE IF NOT EXISTS`, which is additive and needs
-no `OPS_SCHEMA_VERSION` bump — the version gate exists to trigger a destructive
-wipe, and this change does not warrant one. Any later column addition follows
-the `_migrate_jobs_last_error` precedent.
+`received_comments.comment_id` is what makes ingest replay-safe. The first draft
+used `discussion_id UNIQUE` for this, which deduplicates *questions*, not
+*deliveries*.
 
-The `discussion_id` UNIQUE constraint makes ingest replay-safe.
+**Every authorized reply is preserved.** A correction or second reply is a new
+`received_comments` row; claiming consumes the whole authorized thread, not a
+single `answer_text` field.
 
-### 2. Backend comment capability
+### 2. Asking, crash-consistently
 
-Two new optional capabilities on the storage backend, alongside the existing
-presentation assets seam:
+`question.ask` must survive a crash at any point, and cannot write
+`discussion_id` before Notion returns it:
 
-- `post_comment(ref, text) -> discussion_id`
-- `poll_comments(ref, since) -> list[Comment]`
+1. Generate the ULID. Insert a `posting` row with null remote IDs.
+2. Post the comment, **with the question ULID visible in its text**.
+3. On confirmed response, record `page_id`/`discussion_id`, move to `open`.
+4. On an uncertain POST outcome, **reconcile before retrying** — search the
+   page's comments for the ULID. `NotionClient` correctly treats POST as
+   non-replayable, and core idempotency re-executes interrupted operations
+   (`src/mem/idempotency.py`), so a blind retry duplicates the comment.
 
-Notion implements both over `/v1/comments`. The file/Obsidian backend
-implements them over a marker region or sidecar. A backend implementing
-neither raises, and `question.ask` degrades to recording the question in the
-body only.
+The visible ULID is what makes reconciliation possible at all, and it doubles as
+the human-readable handle in operator commands.
 
-The agent-facing verb stays backend-neutral (`mem question ask`, `mem question
-watch`) — an agent must never know which backend it is on. Notion-specific
-plumbing stays namespaced, matching the existing `notion.events.ingest` split.
+### 3. Comment ingest
 
-### 3. Comment ingest lane (Notion plugin)
+`notion.comments.ingest` takes normalized records, mirroring
+`notion.events.ingest`'s contract. **The receiver must durably store the comment
+before acknowledging the webhook** — Notion retries only what it believes failed.
 
-New `ActionSpec`, mirroring `notion.events.ingest`'s contract — the receiver
-owns authentication and normalization; mem takes normalized records:
-
-```
-notion.comments.ingest  {cursor, comments: [
-    {comment_id, discussion_id, page_id, author_id, created_time, text}]}
-```
-
-Resolves `page_id → ref → entity_id` through the existing `state["pages"]`
-reverse map (`_ref_for_page`), dedupes on `comment_id`, and emits
-`notion.comment.received` on the EventBus.
+In one SQLite transaction: insert into `received_comments`, conditionally
+transition the question, append a `question_events` row. The in-process
+`EventBus` is a post-commit notification only; its handlers are logged, not
+transactional (`src/mem/events.py`).
 
 **This must not reuse the `dirty_pages` lane.** A comment does not change page
-revision, so the dirty-page rescan would find nothing changed and silently drop
-the event. Separate lane, separate state.
+revision, so the dirty-page rescan finds nothing changed and silently drops it.
 
-A **poll fallback** over `GET /v1/comments?block_id=` feeds the same action.
-This is deliberate insurance: it is not yet confirmed that Notion emits
-`comment.created` for thread replies (see Open questions), and the poll path
-means the design survives if webhooks disappoint.
+Ordering and authorization rules:
 
-### 4. Question actions (core)
+- **Filter bot authors before the allowlist.** Otherwise the ask itself, or a
+  resolve reply, can self-answer.
+- Non-allowlisted comments are stored with `authorized = 0` and never transition
+  a question.
+- **Grace starts at `ingested_at`, not `source_created_at`.** Notion documents
+  webhook delivery as possibly delayed or out of order; starting grace at
+  Notion's timestamp silently shortens the live agent's window.
+- **Expiry is judged against `source_created_at`.** A comment written before
+  expiry but delivered after it is still a valid answer.
 
-| Action | Does |
-|---|---|
-| `question.ask` | writes the row, calls `post_comment`, returns `question_id` + `discussion_id`, schedules the TTL job |
-| `question.claim` | the atomic UPDATE above; returns whether the claim won |
-| `question.resolve` | replies into the same `discussion_id` so the human sees closure where they commented |
-| `question.list` | open/answered/escalated questions, for cold pickup and `research-audit` |
+### 4. Repair polling
 
-All four are `ActionSpec`s, so they reach CLI, MCP, and HTTP through the single
-existing registry with no per-transport work.
+Grouped by pages with open questions, fully paginated, and understood as repair:
+it cannot recover an answer whose thread was resolved before the poll ran.
 
-### 5. Watchdog and cold launch
+The human-facing mitigation is instruction, not engineering: **reply in the
+question thread and leave it unresolved until mem acknowledges.** mem replies
+in-thread on receipt, on claim, on resolution, and on expiry, so the human never
+has to infer system state — and the acknowledgement is what tells them it is
+safe to resolve.
 
-On `answered`, enqueue a job with `run_after = answered_at + grace`. `JobQueue`
-already supports `run_after` for backoff, so this is nearly free. The handler
-attempts the claim; losing means a live agent got there first and the job
-no-ops.
+### 5. Watch and claim API
 
-Winning marks the question `escalated`. **Auto-launch is built but defaults
-off**, gated on both the author allowlist and an explicit config key. When
-enabled it fires `POST /v1/code/triggers/{id}/run` with the question id, and a
-templated routine re-derives from mem. When disabled, `escalated` questions
-surface through `question.list`, `research-audit`, and the "⚡ Needs your
-decision" view for manual pickup.
+Per-question long poll, not a global feed:
 
-### 6. `need-input` across categories
+```
+mem question await <id> --claimant <session-id> [--timeout]
+```
 
-Only `experiment` currently carries `need-input`. A blocked `problem` or
-`hypothesis` has no status to sit in, and Notion views filter on properties.
+It claims atomically *before* emitting the answer, prints one structured result,
+and exits on `resolved`, `orphaned`, `cancelled`, or claim-lost. There is no
+cursor to get wrong. The first draft's `questions.id` cursor ordered *asks*, not
+*answers*, so a question answered out of order was skipped permanently.
 
-**Decision: add `need-input` to every category's status vocabulary** in
-`PRESETS`. `schema.py` already handles this additively via
-`select_option_additions` / `select_option_updates`, so the change is
-`PRESETS` plus `mem schema apply`, plus a `STATUS_COLORS` entry per category.
+For a genuine multi-question feed, the cursor is `question_events.seq`, assigned
+when transitions occur.
 
-*Recorded tradeoff:* this overloads `status`, which carries lifecycle meaning —
-an experiment that is `running` **and** blocked can only be one of the two, so
-the blocked state erases the lifecycle state until it is restored. The
-alternative considered was a derived managed property maintained from the
-`questions` table, decoupling the two facts at the cost of one managed property
-in the Notion schema. The vocabulary approach was chosen for its far smaller
-footprint. If the lost lifecycle state proves painful, the derived property is
-the migration path.
+This needs explicit HTTP routes and CLI verbs. `ActionSpec.cli_path` is
+descriptive — registration yields `mem action invoke`, not `mem question ask`.
 
-*Known gap:* `paper` and `dataset` are `external=True` with no status trait at
-all, so they cannot carry the marker. Questions on those entities are
-discoverable only via `question.list` and `research-audit`, not from a Notion
-view. Accepted for v1.
+### 6. Sweeps, not per-question jobs
 
-### 7. Agent contract (skills)
+`JobQueue.enqueue` cannot schedule: it inserts with no `run_after`, which only
+`_retry_or_fail` sets (`src/mem/jobs.py`). Rather than extend the queue, the
+coordinator's ingest loop runs **idempotent conditional sweeps** for overdue
+`answered` (→ `escalated`), `claimed` (→ `stalled`), and `open` (→ `orphaned`)
+rows.
 
-Slots into `research-run-experiment`'s existing `running → need-input →
-running` transition. `research-run-experiment` remains the **only** writer of
-experiment `status` and `outcome`; mem writes only `questions` rows, so the
-single-writer rule is intact.
+This also avoids head-of-line blocking: a ten-minute watchdog behind a long
+ingest on a single global FIFO worker would fire late.
 
-- Setting `need-input` also calls `question.ask` and arms a persistent
-  `Monitor` on `mem question watch <id>`.
-- A feed event triggers `question.claim`. Won: incorporate the answer and
-  continue. Lost: stand down, another agent has it.
-- "Before you finish" grows one line: every question asked is `resolved` or
-  explicitly handed off. This extends the existing **no dangling state** rule.
+Defaults, all configurable: sweep interval **60s**; repair poll **5 min**;
+claim visibility deadline **15 min**, renewable by the holder; escalation grace
+**10 min** after `ingested_at`; ask expiry **14 days** after `asked_at`.
+Renewable claims matter — an agent doing long work must be able to hold a
+question without a sweep declaring it `stalled` underneath it.
 
-`Monitor`'s documented semantics — events "are not replies from the user, even
-if one lands while you're waiting for the user to answer a question" — align
-with the security posture below: an arriving comment is data, not the
-operator's voice.
+### 7. `Decision state`: an orthogonal derived property
 
-## Error handling and guardrails
+A managed property on every managed page, derived from question rows:
 
-**Author allowlist at ingest.** Non-allowlisted comments are recorded but never
-flip a question to `answered`. Without this, anyone with comment access to the
-workspace can steer an autonomous agent. This is the primary prompt-injection
-control and it gates auto-launch.
+```
+none | awaiting-human | answered | in-progress | stalled
+```
 
-**Filter the integration's own author id.** Otherwise `resolve` → bot reply →
-ingest → `answered` is an infinite loop.
+Lifecycle `status` vocabularies are **unchanged**. `experiment.status =
+need-input` stays as it is, owned by `research-run-experiment`.
 
-**Untrusted text.** Comment text reaching an agent is quoted as untrusted input,
-never interpolated as instruction.
+Multiple open questions aggregate deterministically (most urgent wins;
+`stalled` > `awaiting-human` > `answered` > `in-progress`). The Home
+"⚡ Needs your decision" block filters on this property across all categories
+rather than querying experiments only, and gets one linked view per category.
 
-**Unresolvable pages.** A comment on a page with no `_mem_ref` is recorded as
-unattached rather than failing the batch — matching how `sync_backend` contains
-a single bad entity without aborting the scan.
+`prior_status` is still recorded on the question row so an agent resuming knows
+what it was doing, independent of presentation.
 
-**TTL.** A question with no answer inside its TTL becomes `orphaned` so it
-cannot pin a subscriber forever.
+### 8. Backend capability
+
+Comments are not one operation:
+
+- `create_page_comment(ref, text) -> CommentReceipt`
+- `reply_to_discussion(discussion_id, text) -> CommentReceipt`
+- `list_comments(ref, since) -> list[Comment]`
+
+Both writes return a full receipt, not a bare id. The first draft's single
+`post_comment(ref, text)` cannot express `resolve`, which must reply into an
+existing thread.
+
+Only the Notion backend implements these in v1. The agent-facing verbs stay
+backend-neutral so agents never branch on backend, but file/Obsidian comment
+emulation is **cut** — the user story is Notion, and a marker-region emulation
+would be invented surface with no consumer.
+
+### 9. Remote I/O placement
+
+Inline `ActionSpec` handlers are synchronous and called directly from `async
+def` FastAPI routes, and `NotionClient` does blocking HTTP with sleep-based
+throttling. Running `ask`, `resolve`, or polling inline would block the event
+loop thread whose exclusivity is what makes unlocked SQLite reads safe
+(`src/mem/server/app.py`).
+
+**State transitions stay inline. Every remote side effect goes to a dedicated
+I/O owner with its own connections, fed by a transactional outbox.**
+
+### 10. Agent contract (skills)
+
+`research-run-experiment` remains the only writer of experiment `status` and
+`outcome`; mem writes only question tables and the derived property.
+
+The skill body describes the *protocol*, not any harness: ask, await the answer,
+claim, act, resolve. `skills/README.md` forbids harness-specific vocabulary —
+"no slash-command syntax, no tool names, no model names" — so background-watch
+mechanics belong in per-harness adapters, not the portable body. The first draft
+named a specific tool in the skill contract and violated this directly.
+
+"Before you finish" grows one line: every question asked is `resolved`,
+`cancelled`, or explicitly handed off.
+
+## Durability
+
+`ops.db` currently permits a pre-1.0 schema mismatch to **wipe** it, because its
+contents are considered cheap to lose (`src/mem/ops_db.py`). Human answers are
+not cheap to lose — and because resolved Notion threads are unretrievable, a
+wipe can destroy the only copy of a decision.
+
+Therefore: question tables get forward migrations from the start, are excluded
+from the wipe path, and **the accepted answer plus its provenance is written
+into the canonical entity before `resolved`.** The entity, not ops.db, is the
+durable record.
+
+## Operations
+
+Operator commands: `question show`, `list`, `reopen`, `cancel`, and stale-claim
+recovery. Health surface: last webhook success, last poll success, ingest lag,
+oldest `answered` question, count of `stalled`, and outbox depth.
+
+A system whose failure mode is "nobody was listening" must make that visible.
+
+## Security
+
+- **Bot-author filtering precedes the allowlist.**
+- The allowlist is a policy control, not a security boundary: any bearer-token
+  holder can call `notion.comments.ingest` with a forged `author_id`. The
+  webhook receiver must be authenticated and signature-verified, and distinct
+  from ordinary agent credentials.
+- Comment text reaching an agent is quoted as untrusted data, never
+  interpolated as instruction.
+- Where possible, bind expected responders per question.
 
 ## Testing
 
-- **Claim atomicity** is the load-bearing test: concurrent claim attempts
-  against one `answered` row, exactly one winner. Also the watchdog-loses and
-  watchdog-wins paths.
-- **Ingest replay:** the same `comment_id` twice is a no-op; the `discussion_id`
-  UNIQUE constraint holds.
-- **Bot-reply loop:** a comment authored by the integration never produces
-  `answered`.
-- **Allowlist:** a non-allowlisted comment records but does not answer.
-- **Backend capability:** Notion posts and polls against a fake client; the file
-  backend degrades without raising through `question.ask`.
-- **State machine:** every transition in the table above, plus TTL → `orphaned`.
-- Live Notion tests follow the existing prefix-and-archive fixture policy and
-  stay skipped unless explicitly enabled.
+- **Claim semantics:** concurrent claims yield one winner; a claim token is
+  required to resolve; an expired claim becomes `stalled` and is reclaimable.
+- **Crash consistency:** interrupted `ask` reconciles by ULID instead of
+  duplicating; interrupted ingest replays without double-transitioning.
+- **Dedupe:** the same `comment_id` twice is a no-op.
+- **Bot loop:** a comment authored by the integration never answers.
+- **Clock semantics:** grace measured from `ingested_at`; a comment created
+  before expiry but delivered after it still answers.
+- **Sweeps:** each overdue transition fires exactly once and is idempotent.
+- **Derived property:** aggregation across multiple open questions; lifecycle
+  status never mutated.
+- Live Notion tests keep the existing prefix-and-archive fixture policy.
 
 ## PR split
 
-Each stays inside the 200-line cap (skill Markdown is exempt).
+Each inside the 200-line cap; skill Markdown exempt.
 
-1. `questions` table, state machine, `question.claim` atomicity
-2. `question.ask` / `resolve` / `list` actions + backend comment capability
-3. `notion.comments.ingest` + page→ref resolution + dedupe + allowlist + bot filter
-4. Notion comment poll fallback and cursor
-5. `mem question watch` CLI and the local feed cursor
-6. Watchdog job, `escalated` state, opt-in auto-launch behind config
-7. `need-input` in `PRESETS` + `STATUS_COLORS` + schema apply path
-8. Skill updates to `research-run-experiment` and `research-audit`
+1. Question tables, ULID identity, state machine, conditional-claim + token
+2. Sweeps for `stalled` / `escalated` / `orphaned`
+3. Backend comment capability (create / reply / list) against a fake client
+4. Webhook receiver with signature verification + durable-before-ack ingest
+5. `received_comments` dedupe, bot filter, allowlist, clock semantics
+6. Crash-consistent `ask` with ULID reconciliation
+7. Outbox + I/O owner for remote side effects
+8. Question HTTP routes and CLI verbs, including `await` long poll
+9. Repair polling, paginated, scoped to pages with open questions
+10. `Decision state` derived property + Home block across categories
+11. Durability: forward migrations, wipe exclusion, answer written to entity
+12. Operator commands and health surface
+13. Skill updates (harness-neutral) + per-harness adapters
+
+Do not build past PR 5 until the coordinator model and recoverable claim
+semantics are proven by the webhook spike.
+
+## Rejected approaches
+
+**Liveness tracking** (heartbeat leases, or querying the agent runtime).
+Fragile — a long tool call or a context compaction reads as death — and couples
+mem to one runtime.
+
+**Vault-local claims with no coordinator.** Split-brain: two machines each hold
+a question row and can both claim it, with colliding rowids.
+
+**`answered → claimed → escalated` for the watchdog.** A watchdog crash mid-path
+strands the row in `claimed` forever.
+
+**`need-input` added to every status vocabulary.** Overloads a lifecycle field,
+cannot represent "running *and* blocked" or two open questions, and destroys the
+prior status — so the migration path it promised could not reconstruct what it
+had already overwritten. Its footprint was also understated: `.mem/config.toml`
+category declarations override `PRESETS`, `schema.py` hardcodes experiment and
+project status options separately, and `paper`/`dataset` have no status trait at
+all.
+
+**Polling as the correctness path.** Cannot see resolved threads.
+
+**Auto-launching a fresh agent.** Cut from v1 — tracked as a follow-up issue. A
+lost launch response duplicates agents on retry, and calling a specific
+runtime's trigger endpoint contradicts the portability the rest of the design
+maintains. It returns as a launcher *plugin interface* with a stable invocation
+ID, not a hardcoded call.
+
+**A WebSocket feed, and a creation-ID cursor.** Per-question long poll is
+sufficient and has no cursor to get wrong.
 
 ## Open questions
 
-To verify against a scratch workspace before building past PR 3 — each could
-change the ingest design:
-
-- Does Notion emit `comment.created` webhooks for **replies** in an existing
-  discussion, or only for new top-level comments?
-- Do **resolved** comment threads remain retrievable via
-  `GET /v1/comments?block_id=`? If they drop out, human-side resolution cannot
-  be detected and the poll fallback needs a different completion signal.
-- Can a discussion be resolved programmatically? If not, `question.resolve`
-  replies in-thread and the human closes it manually.
-- Which integration capabilities are required (read comments, insert comments),
-  and must the integration be explicitly shared to each page?
+- Notion webhook signature verification scheme and replay window.
+- Whether `comment.created` fires for replies in an existing discussion, or only
+  for new top-level comments. The `discussion_id` correlation depends on it.
+- Which integration capabilities are required, and whether the integration must
+  be explicitly shared to each page.
+- Coordinator designation: config key, or elected? v1 assumes a config key.
