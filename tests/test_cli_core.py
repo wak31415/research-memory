@@ -93,3 +93,23 @@ def test_help_exits_zero_and_names_app():
 def test_out_respects_json_flag(capsys, as_json, expected):
     out(SimpleNamespace(obj=CliState(settings=Settings(), json=as_json)), {"a": 1}, lambda d: "HUMANIZED")
     assert expected in capsys.readouterr().out
+
+
+def test_timeout_precedence(tmp_path, monkeypatch):
+    """A Notion-backed sync scans every page at a few requests per second, so the
+    old flat 30s (and httpx's 5s default before it) could never complete one."""
+    monkeypatch.chdir(tmp_path)
+    assert resolve_settings(env={}).timeout == pytest.approx(300.0)
+    assert resolve_settings(env={"MEM_TIMEOUT": "45"}).timeout == pytest.approx(45.0)
+    assert resolve_settings(
+        env={"MEM_TIMEOUT": "45"}, timeout_flag=12.5
+    ).timeout == pytest.approx(12.5)
+    # a malformed value falls through to the next source rather than crashing
+    assert resolve_settings(env={"MEM_TIMEOUT": "soon"}).timeout == pytest.approx(300.0)
+
+
+def test_api_client_bounds_connect_separately_from_read():
+    client = api_client(Settings(timeout=120.0))
+
+    assert client.timeout.read == pytest.approx(120.0)
+    assert client.timeout.connect == pytest.approx(10.0)

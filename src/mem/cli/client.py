@@ -14,13 +14,19 @@ from ruamel.yaml import YAML
 
 _DEFAULT_URL = "http://127.0.0.1:6363"
 _CONTEXT_NAMES = (".mem.yaml", ".config/mem.yaml")  # per-dir walk-up search order
-_CONTEXT_KEYS = ("url", "token_env", "project")     # the only context keys honored
+_CONTEXT_KEYS = ("url", "token_env", "project", "timeout")  # the only context keys honored
+# Admin work on a Notion-backed vault (sync, reindex, schema apply/repair)
+# scans every page at a few requests per second, so minutes is normal. Still
+# bounded, so a genuinely hung server fails instead of hanging forever.
+_DEFAULT_TIMEOUT = 300.0
+_CONNECT_TIMEOUT = 10.0
 TRANSPORT_OVERRIDE: httpx.BaseTransport | None = None  # tests inject an ASGI transport
 
 class Settings(BaseModel):
     url: str = _DEFAULT_URL
     token: str = ""
     project: str | None = None
+    timeout: float = _DEFAULT_TIMEOUT
 
 class CliError(Exception):  # exit_code: 1 = API/HTTP error, 2 = transport failure
     def __init__(self, exit_code: int, message: str):
@@ -40,8 +46,20 @@ def load_context(path: Path) -> dict:
         data = YAML(typ="safe").load(f)
     return {k: data[k] for k in _CONTEXT_KEYS if k in data} if isinstance(data, dict) else {}
 
+def _timeout(flag: float | None, env: Mapping[str, str], ctx: Mapping[str, object]) -> float:
+    for value in (flag, env.get("MEM_TIMEOUT"), ctx.get("timeout")):
+        if value in (None, ""):
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return _DEFAULT_TIMEOUT
+
+
 def resolve_settings(url_flag: str | None = None, token_flag: str | None = None,
-                     cwd: Path | None = None, env: Mapping[str, str] | None = None) -> Settings:
+                     cwd: Path | None = None, env: Mapping[str, str] | None = None,
+                     timeout_flag: float | None = None) -> Settings:
     """token via env[token_env]; project comes ONLY from context; env defaults to os.environ.
     Security: MEM_TOKEN is skipped when the URL came from a (possibly malicious) context file."""
     env = os.environ if env is None else env
@@ -54,12 +72,18 @@ def resolve_settings(url_flag: str | None = None, token_flag: str | None = None,
     token = token_flag or mem_token
     if not token and ctx.get("token_env"):
         token = env.get(ctx["token_env"], "")  # indirection: file names the env var
-    return Settings(url=url, token=token, project=ctx.get("project"))
+    return Settings(url=url, token=token, project=ctx.get("project"),
+                    timeout=_timeout(timeout_flag, env, ctx))
 
 def api_client(settings: Settings) -> httpx.Client:
     headers = {"Authorization": f"Bearer {settings.token}"} if settings.token else {}
     override = {"transport": TRANSPORT_OVERRIDE} if TRANSPORT_OVERRIDE is not None else {}
-    return httpx.Client(base_url=settings.url, headers=headers, **override)
+    timeout = httpx.Timeout(
+        settings.timeout, connect=_CONNECT_TIMEOUT, write=_CONNECT_TIMEOUT
+    )
+    return httpx.Client(
+        base_url=settings.url, headers=headers, timeout=timeout, **override
+    )
 
 def _detail(resp: httpx.Response) -> str:
     try:

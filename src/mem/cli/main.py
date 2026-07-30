@@ -1,5 +1,5 @@
 """Typer root app + ``mem`` console script (Typer instances are callable). A
-callback resolves --url/--token/--json into a CliState on the ctx for subcommands."""
+callback resolves --url/--token/--timeout/--json into a CliState for subcommands."""
 import json as _json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,9 +23,14 @@ def main(
     ctx: typer.Context,
     url: str | None = typer.Option(None, "--url", help="mem server URL."),
     token: str | None = typer.Option(None, "--token", help="Bearer token."),
+    timeout: float | None = typer.Option(
+        None, "--timeout", help="Seconds to wait for a response."),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON instead of text."),
 ) -> None:
-    ctx.obj = CliState(settings=resolve_settings(url_flag=url, token_flag=token), json=json_output)
+    ctx.obj = CliState(
+        settings=resolve_settings(url_flag=url, token_flag=token, timeout_flag=timeout),
+        json=json_output,
+    )
 
 def out(ctx: typer.Context, data, human: Callable[[dict | list], str]) -> None:
     """Render data as JSON when --json was given, else via ``human``."""
@@ -44,6 +49,10 @@ category_app.command("list")(edit_cmds.category_list)
 category_app.command("add")(edit_cmds.category_add)
 app.add_typer(category_app, name="category")
 
+project_app = typer.Typer(help="Project lifecycle commands.")
+project_app.command("add")(verbs.project_add)
+app.add_typer(project_app, name="project")
+
 schema_app = typer.Typer(help="Reconcile portable and backend schemas.")
 schema_app.command("diff")(schema_cmds.diff)
 schema_app.command("apply")(schema_cmds.apply)
@@ -56,6 +65,10 @@ schema_relation_app = typer.Typer(help="Portable relation declarations.")
 schema_relation_app.command("add")(schema_cmds.relation_add)
 schema_app.add_typer(schema_relation_app, name="relation")
 app.add_typer(schema_app, name="schema")
+
+notion_app = typer.Typer(help="Initialize Notion schema and dashboard-style views.")
+notion_app.command("init")(schema_cmds.apply)
+app.add_typer(notion_app, name="notion")
 
 events_app = typer.Typer(help="Event log commands.")
 events_app.command("list")(admin.events_list)

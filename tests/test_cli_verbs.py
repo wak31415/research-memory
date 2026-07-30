@@ -64,6 +64,47 @@ def test_save_uses_context_project(service, tmp_path):
     (tmp_path / ".mem.yaml").write_text("project: ctxproj\n")
     assert service.read(_js("-m", "x")["id"]).project == "ctxproj"
 
+def test_status_only_replace_does_not_inject_new_context_project(service, tmp_path):
+    (tmp_path / ".mem.yaml").write_text("project: first\n")
+    made = json.loads(runner.invoke(app, [
+        "--json", "save", "--category", "bug", "--title", "B", "--status", "open",
+    ]).output)
+    (tmp_path / ".mem.yaml").write_text("project: second\n")
+    changed = runner.invoke(app, [
+        "--json", "save", "--id", made["id"], "--status", "fixed",
+        "--if-revision", made["revision"],
+    ])
+    assert changed.exit_code == 0, changed.output
+    assert service.read(made["id"]).projects == ["first"]
+
+def test_project_add_and_experiment_planning_flags(service):
+    added = runner.invoke(app, ["--json", "project", "add", "alpha", "--title", "Alpha"])
+    assert added.exit_code == 0, added.output
+    made = runner.invoke(app, [
+        "--json", "save", "--category", "experiment", "--title", "Sweep",
+        "--project", "alpha", "--outcome", "negative",
+        "--estimated-gpu-hours", "0", "--estimated-impact", "medium",
+    ])
+    assert made.exit_code == 0, made.output
+    got = service.read(json.loads(made.output)["id"])
+    assert got.status == "open" and got.projects == ["alpha"]
+    assert (got.outcome, got.estimated_gpu_hours, got.estimated_impact) == (
+        "negative", 0, "medium",
+    )
+
+def test_save_clear_removes_optional_experiment_field(service):
+    made = runner.invoke(app, [
+        "--json", "save", "--category", "experiment", "--title", "Sweep",
+        "--outcome", "promising",
+    ])
+    data = json.loads(made.output)
+    cleared = runner.invoke(app, [
+        "--json", "save", "--id", data["id"], "--clear", "outcome",
+        "--if-revision", data["revision"],
+    ])
+    assert cleared.exit_code == 0, cleared.output
+    assert service.read(data["id"]).outcome is None
+
 def test_search_finds_corpus_with_snippet_and_json_locators(service):
     _js("-m", "gradient descent optimization")
     hits = json.loads(runner.invoke(app, ["--json", "search", "gradient"]).output)

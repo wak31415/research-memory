@@ -48,18 +48,46 @@ def _read_human(d):
 
 @cli_guard
 def save(ctx: typer.Context, category: str = typer.Option(None, "--category"),
-         title: str = typer.Option(None, "--title"), project: str = typer.Option(None, "--project"),
+         title: str = typer.Option(None, "--title"),
+         project: list[str] = typer.Option([], "--project"),
+         project_key: str = typer.Option(None, "--project-key"),
          tag: list[str] = typer.Option([], "--tag"), link: list[str] = typer.Option([], "--link"),
          message: str = typer.Option(None, "-m"), file: Path = typer.Option(None, "--file"),
          id: str = typer.Option(None, "--id"), append: bool = typer.Option(False, "--append"),
          if_revision: str = typer.Option(None, "--if-revision"),
          status: str = typer.Option(None, "--status"),
+         outcome: str = typer.Option(None, "--outcome"),
+         estimated_gpu_hours: float = typer.Option(None, "--estimated-gpu-hours"),
+         estimated_impact: str = typer.Option(None, "--estimated-impact"),
+         clear: list[str] = typer.Option([], "--clear"),
          fields: str = typer.Option(None, "--fields"),
          idempotency_key: str = typer.Option(None, "--idempotency-key")) -> None:
-    payload = {"category": category, "title": title, "id": id, "append": append, "status": status,
-               "project": project or ctx.obj.settings.project, "tags": tag,
-               "links": [_link(x) for x in link]}
-    payload = {k: v for k, v in payload.items() if v not in (None, [], False)}
+    projects = project or (
+        [ctx.obj.settings.project] if id is None and ctx.obj.settings.project else []
+    )
+    payload = {
+        "category": category, "title": title, "id": id, "append": append, "status": status,
+        "projects": projects, "project_key": project_key, "tags": tag,
+        "outcome": outcome, "estimated_gpu_hours": estimated_gpu_hours,
+        "estimated_impact": estimated_impact, "links": [_link(x) for x in link],
+    }
+    payload = {
+        k: v for k, v in payload.items()
+        if v is not None and v != [] and v is not False
+    }
+    clear_names = {
+        "projects": ("projects", []), "status": ("status", None),
+        "outcome": ("outcome", None),
+        "estimated-gpu-hours": ("estimated_gpu_hours", None),
+        "estimated-impact": ("estimated_impact", None),
+    }
+    for name in clear:
+        if name not in clear_names:
+            raise CliError(1, f"invalid --clear field '{name}'")
+        key, value = clear_names[name]
+        if key in payload:
+            raise CliError(1, f"cannot set and clear '{name}' together")
+        payload[key] = value
     if (body := _body(message, file)) is not _OMIT:
         payload["body"] = body
     if fields is not None:  # --fields JSON -> namespaced frontmatter tables (server: set_fields)
@@ -69,6 +97,22 @@ def save(ctx: typer.Context, category: str = typer.Option(None, "--category"),
             raise CliError(1, f"invalid --fields JSON: {exc}") from exc
     headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
                     "Idempotency-Key": idempotency_key})
+    _call(ctx, "POST", "/entities", lambda d: f"{d['id']} {d['slug']} rev {d['revision'][:12]}",
+          json_body=payload, headers=headers)
+
+
+@cli_guard
+def project_add(ctx: typer.Context, key: str = typer.Argument(...),
+                title: str = typer.Option(..., "--title"),
+                message: str = typer.Option(None, "-m"),
+                idempotency_key: str = typer.Option(None, "--idempotency-key")) -> None:
+    payload = {
+        "category": "project", "title": title, "project_key": key,
+        "status": "active",
+    }
+    if message is not None:
+        payload["body"] = message
+    headers = _q(**{"Idempotency-Key": idempotency_key})
     _call(ctx, "POST", "/entities", lambda d: f"{d['id']} {d['slug']} rev {d['revision'][:12]}",
           json_body=payload, headers=headers)
 
