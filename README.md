@@ -292,7 +292,8 @@ mem jobs show <job-id>
 ```
 
 Paper ingestion never requires AI by default. Subscription mode returns a
-`/digest-paper <paper-id>` next action for the repo-local skill; API mode queues
+`research-digest-paper <paper-id>` next action naming the skill in
+[`skills/`](skills/README.md) that finishes the job; API mode queues
 a separate digest job after Marker artifacts are durable. The legacy
 `summary_agent` input remains temporarily supported, but the digest pipeline is
 its replacement.
@@ -316,8 +317,15 @@ http://127.0.0.1:6363/mcp
 
 It exposes the seven core verbs plus `action_list`, `action_describe`, and
 `action_invoke`. When authentication is configured, supply the same bearer
-token used by the HTTP API. The repository also includes an agent workflow at
-`.claude/skills/mem-research/SKILL.md`.
+token used by the HTTP API.
+
+## Agent skills
+
+[`skills/`](skills/README.md) ships a pack of agent skills that structure a
+research project on top of mem — ideation, literature, coding, experimentation,
+and writing — with the memory contract each stage must satisfy. The pack works
+with Claude Code, Codex, and Gemini/Antigravity from one canonical source;
+`.claude/skills/` and `.agents/skills/` are symlink farms pointing into it.
 
 ## Development
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Research Audit"
+  short_description: "Find and report drift between mem and reality"
+  default_prompt: "Use $research-audit to sync and audit this project's research memory, then report what's drifted before fixing anything."

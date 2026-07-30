@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Virtual envs / pixi
+.pixi/
+.venv/
+.python-version
+
+# Tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Hydra / experiments
+outputs/
+multirun/
+logs/
+wandb/
+.hydra/
+
+# Git worktrees (feature branches checked out under the repo)
+.worktrees/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Data (override per project)
+data/
+checkpoints/
+*.ckpt
+*.pt
+*.pth

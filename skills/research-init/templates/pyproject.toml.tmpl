@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "{{project_name}}"
+version = "0.0.0"
+description = "{{description}}"
+readme = "README.md"
+requires-python = ">={{python_version}}"
+authors = [{ name = "{{author_name}}", email = "{{author_email}}" }]
+license = { text = "{{license}}" }
+# Runtime deps are declared in pixi.toml. Keep this file slim so there's a
+# single source of truth for the environment.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"*" = ["*.yaml", "*.yml"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py{{python_version_nodot}}"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

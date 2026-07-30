@@ -184,7 +184,7 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
     next_action = None
     if summary is None and digest["mode"] == "subscription":
         digest_status = "action_required"
-        next_action = f"/digest-paper {saved.id}"
+        next_action = f"research-digest-paper {saved.id}"  # skill name; agents add their own prefix
     elif summary is None and digest["mode"] == "api":
         digest_status = "queued"
         digest_job_id = ctx.jobs.enqueue(

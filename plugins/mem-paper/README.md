@@ -33,8 +33,8 @@ model = "gpt-5"
 
 Marker VLM is off in both fast and accurate modes unless configuration or the
 per-ingest `vlm` input explicitly enables it. Digest mode `none` keeps ingestion
-fully non-AI. `subscription` returns `/digest-paper <paper-id>` after artifacts
-are readable. `api` validates its provider, model, and key before conversion,
+fully non-AI. `subscription` returns `research-digest-paper <paper-id>` after
+artifacts are readable. `api` validates its provider, model, and key before conversion,
 then queues `paper.digest.generate` after artifacts are attached. API digest
 failure does not remove the ingested paper.
 

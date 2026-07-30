@@ -1,0 +1,4 @@
+interface:
+  display_name: "Find Related Papers"
+  short_description: "Citation-graph sweep from a seed paper"
+  default_prompt: "Use $research-find-papers to expand the citation graph from <seed> and triage candidates against this project's open problems and hypotheses."
