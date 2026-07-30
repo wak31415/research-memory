@@ -152,8 +152,13 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
         digest=summary or "", figures=figure_blocks,
     )
     if rendered_body != canonical_body:
+        # Uploading the figures above can move the entity's revision on its own:
+        # a provider-backed store rewrites inline references to the uploads it
+        # now holds, so what a read canonicalizes changed without an entity
+        # write. Re-read rather than reusing the pre-upload revision.
+        current = ctx.entities.read(saved.id)
         saved = ctx.entities.save(
-            id=saved.id, body=rendered_body, if_revision=saved.revision, actor="paper")
+            id=saved.id, body=rendered_body, if_revision=current.revision, actor="paper")
 
     # The owner-qualified shape works for every store and lets remote providers
     # attach uploads to the canonical entity without maintaining a second lookup.
@@ -176,7 +181,10 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
                         "role": "figure"}
             )
         )
-    revision = saved.revision
+    # Rendering the figures can settle the stored page somewhere the write that
+    # triggered it could not predict, so start the attach chain from what the
+    # store reports now rather than from the revision that write handed back.
+    revision = ctx.entities.read(saved.id).revision
     for artifact in artifacts:
         attached = ctx.artifacts.attach(saved.id, artifact=artifact, if_revision=revision,
                                         actor="paper")

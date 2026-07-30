@@ -2,7 +2,7 @@ import importlib
 from types import SimpleNamespace
 
 import pytest
-from mem.errors import MemError
+from mem.errors import MemError, RevisionMismatchError
 
 from mem_paper.ingest import ingest
 from mem_paper.models import ConversionResult, MarkerBlock, PaperIngestInput, ResolvedPaper
@@ -35,7 +35,9 @@ def test_ingest_stores_outputs_and_emits(monkeypatch):
     attached, emitted, presented = [], [], []
     ctx = SimpleNamespace(
         entities=SimpleNamespace(
-            list=lambda **k: [], save=save, read=lambda id: None,
+            list=lambda **k: [], save=save,
+            read=lambda id: SimpleNamespace(
+                id=id, revision=f"r{len(saves)}", frontmatter={}),
         ),
         presentation=SimpleNamespace(put=lambda id, **k: (
             presented.append((id, k)) or SimpleNamespace(markdown_url="notion://plot")
@@ -85,7 +87,11 @@ def _ctx_for_ocr(marker_config, saves):
         return SimpleNamespace(id="paper_1", revision=f"r{len(saves)}", path="papers/paper.md")
 
     return SimpleNamespace(
-        entities=SimpleNamespace(list=lambda **k: [], save=save, read=lambda id: None),
+        entities=SimpleNamespace(
+            list=lambda **k: [], save=save,
+            read=lambda id: SimpleNamespace(
+                id=id, revision=f"r{len(saves)}", frontmatter={}),
+        ),
         presentation=SimpleNamespace(
             put=lambda id, **k: SimpleNamespace(markdown_url="notion://plot")
         ),
@@ -146,3 +152,59 @@ def test_dedupe_skips_marker_without_force(monkeypatch):
     )
     assert ingest(PaperIngestInput(source="ignored"), ctx).paper_id == "paper_1"
     assert emitted[0][0] == "paper.ingested"
+
+
+def test_uploading_figures_invalidates_the_revision_held_for_the_figure_save(monkeypatch):
+    """A provider-backed store can change a page's canonical content when an
+    inline asset is uploaded -- the Notion backend restores stable upload refs
+    on read, so ``presentation.put`` moves the revision without an entity write.
+    Ingest must therefore re-read before the figure-carrying save instead of
+    reusing the revision it captured before the uploads."""
+    monkeypatch.setattr(ingest_module, "resolve_source", lambda *a: ResolvedPaper(
+        pdf=b"%PDF", title="Resolved",
+    ))
+    monkeypatch.setattr(ingest_module, "convert_pdf", lambda *a, **k: ConversionResult(
+        markdown="# Paper\n\n![Plot](plot.png)", blocks=[MarkerBlock(text="body", page=1)],
+        figures={"plot.png": b"png"},
+    ))
+    state = {"revision": "r0"}
+
+    def _bump(suffix):
+        state["revision"] = state["revision"] + suffix
+        return state["revision"]
+
+    def _guard(expected):
+        if expected is not None and expected != state["revision"]:
+            raise RevisionMismatchError(expected, state["revision"])
+
+    def save(**kwargs):
+        _guard(kwargs.get("if_revision"))
+        returned = _bump("s")
+        if "notion://plot" in (kwargs.get("body") or ""):
+            # Rendering the figures settles the stored page somewhere the write
+            # itself could not predict, so the revision it handed back is stale.
+            _bump("x")
+        return SimpleNamespace(id="paper_1", revision=returned, path="papers/paper.md")
+
+    def put_inline(id, **k):
+        _bump("u")  # the upload alone changes what a later read canonicalizes
+        return SimpleNamespace(markdown_url="notion://plot")
+
+    def attach(id, **k):
+        _guard(k.get("if_revision"))
+        return SimpleNamespace(revision=_bump("a"))
+
+    ctx = SimpleNamespace(
+        entities=SimpleNamespace(
+            list=lambda **k: [], save=save,
+            read=lambda id: SimpleNamespace(
+                id=id, revision=state["revision"], frontmatter={}),
+        ),
+        presentation=SimpleNamespace(put=put_inline),
+        artifacts=SimpleNamespace(attach=attach),
+        artifact_store=Store(),
+        events=SimpleNamespace(emit=lambda name, payload: None),
+    )
+
+    output = ingest(PaperIngestInput(source="ignored"), ctx)
+    assert output.paper_id == "paper_1"
