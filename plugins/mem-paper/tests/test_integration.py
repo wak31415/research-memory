@@ -64,7 +64,7 @@ def test_subscription_returns_action_after_artifacts_are_readable(tmp_path, monk
         assert harness.service.jobs.run_once()
         result = harness.service.jobs.get(job_id)["result"]
         assert result["digest_status"] == "action_required"
-        assert result["next_action"] == f"/digest-paper {result['paper_id']}"
+        assert result["next_action"] == f"research-digest-paper {result['paper_id']}"
         assert harness.service.read_artifact(result["paper_id"], "full-text").text
 
 

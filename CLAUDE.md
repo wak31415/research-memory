@@ -17,6 +17,16 @@ design before making architectural decisions:
 - Tests ship in the same PR as the code they cover — never land
   implementation without its tests.
 
+## Agent skills
+
+`skills/` holds the research-pipeline skill pack — the canonical files.
+`.claude/skills/` and `.agents/skills/` are symlink farms pointing into it;
+add a symlink to **both** whenever you add a skill. `skills/README.md` defines
+the memory contract, the exit conditions, and the subagent policy every skill
+must follow. `tests/test_skills_pack.py` enforces the mechanical parts.
+
+The 200-line cap below does not constrain skill Markdown.
+
 ## PR size limit
 
 Every PR is capped at **200 lines of code changed** (insertions + deletions,

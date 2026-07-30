@@ -1,0 +1,4 @@
+interface:
+  display_name: "Compute Submission"
+  short_description: "Scheduling discipline for batch/GPU job submission"
+  default_prompt: "Use $research-compute to debug locally, smoke-test, and submit a compute job for the current experiment, then report its state back."

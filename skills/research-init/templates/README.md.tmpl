@@ -1,0 +1,23 @@
+# {{project_name}}
+
+{{description}}
+
+## Setup
+
+```bash
+pixi install
+```
+
+## Run
+
+```bash
+bash launch/local.sh                          # local
+sbatch launch/slurm.sh                         # cluster (see research-compute)
+pixi run python scripts/train.py model=foo    # hydra override
+```
+
+## Layout and research memory
+
+See [`CLAUDE.md`](./CLAUDE.md) / [`AGENTS.md`](./AGENTS.md) for the layout and
+the research pipeline. This project's memory lives in mem, bound by
+`.mem.yaml`.

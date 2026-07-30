@@ -1,0 +1,15 @@
+defaults:
+  - data: default
+  - model: default
+  - training: default
+  - _self_
+
+experiment_name: ${now:%Y-%m-%d_%H-%M-%S}
+seed: 42
+
+hydra:
+  run:
+    dir: outputs/${experiment_name}
+  sweep:
+    dir: outputs/multirun/${now:%Y-%m-%d_%H-%M-%S}
+    subdir: ${hydra.job.num}
