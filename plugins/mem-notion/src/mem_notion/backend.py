@@ -140,6 +140,90 @@ def _region(body: str, start: str, end: str) -> str | None:
     return body[begin + len(start) : finish].strip()
 
 
+_UPLOAD_IMAGE = re.compile(r"!\[[^\]]*\]\(notion-upload://[^)\s]+\)")
+
+
+def _isolate_upload_images(markdown: str) -> str:
+    """Give every upload image reference a line of its own.
+
+    Notion only turns a Markdown image into an image block when the image is
+    the entire line; anything else on the line makes it a paragraph and the
+    image is dropped. Marker prefixes most figures with a ``<span id=...>``
+    anchor on the same line, so those uploads were silently discarded and left
+    fewer empty slots than ``_append_inline_images`` had uploads to place.
+    """
+    if not _UPLOAD_IMAGE.search(markdown):
+        return markdown
+    lines: list[str] = []
+    for line in markdown.splitlines():
+        cursor, parts = 0, []
+        for match in _UPLOAD_IMAGE.finditer(line):
+            parts.append(line[cursor : match.start()])
+            parts.append(match.group(0))
+            cursor = match.end()
+        if not parts:
+            lines.append(line)
+            continue
+        parts.append(line[cursor:])
+        lines.extend(part for part in (piece.strip() for piece in parts) if part)
+    return "\n".join(lines) + ("\n" if markdown.endswith("\n") else "")
+
+
+_STANDALONE_IMAGE = re.compile(r"^!\[[^\]]*\]\([^)\s]+\)$")
+# One-line constructs: heading, table row, thematic break, blockquote, and any
+# line opening with raw HTML -- which includes our own `<!-- mem:... -->` region
+# markers, so they keep their own lines.
+_ONE_LINE_BLOCK = re.compile(r"^(?:#{1,6}\s|\||>|<|-{3,}$|\*{3,}$|_{3,}$)")
+_LIST_ITEM = re.compile(r"^(?:[-*+]\s|\d+[.)]\s)")
+
+
+def _unwrap_paragraphs(markdown: str) -> str:
+    """Rejoin the wrapped lines of a paragraph onto a single line.
+
+    Notion's Markdown import creates one block per line: it has no concept of a
+    soft break, so a hard-wrapped paragraph -- the shape most writers and models
+    produce -- arrives as one paragraph block per source line and the prose
+    reads as disconnected fragments. Everything whose meaning depends on line
+    boundaries (fenced and indented code, tables, headings, thematic breaks,
+    standalone images, raw HTML) is emitted untouched; list items absorb their
+    own continuation lines.
+    """
+    out: list[str] = []
+    run: list[str] = []
+    fence: str | None = None
+
+    def flush() -> None:
+        if run:
+            out.append(" ".join(run))
+            run.clear()
+
+    for line in markdown.splitlines():
+        stripped = line.strip()
+        if fence is not None:  # inside a code fence nothing is reflowed
+            out.append(line)
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        if stripped.startswith(("```", "~~~")):
+            flush()
+            fence, _ = stripped[:3], out.append(line)
+            continue
+        if (
+            not stripped
+            or line.startswith(("    ", "\t"))  # indented code
+            or _STANDALONE_IMAGE.match(stripped)
+            or _ONE_LINE_BLOCK.match(stripped)
+        ):
+            flush()
+            out.append(line)
+            continue
+        if _LIST_ITEM.match(stripped):
+            flush()  # a new item ends the previous one, then absorbs its own wrap
+        run.append(stripped)
+    flush()
+    return "\n".join(out) + ("\n" if markdown.endswith("\n") else "")
+
+
 def _toggle(title: str, content: str) -> str:
     children = "\n".join(f"\t{line}" if line else "\t<empty-block/>"
                          for line in content.splitlines())
@@ -1352,13 +1436,13 @@ class NotionStorageBackend:
         if category == "project":
             return render_project_narrative(document.body)
         if category != "paper":
-            body = document.body
+            body = _unwrap_paragraphs(document.body)
             if ref is not None and self.state.get("pages", {}).get(ref, {}).get("inline_images"):
                 body = re.sub(
                     r"(?m)^!\[[^\]]*\]\(notion-upload://[^)]+\)\s*$", "", body
                 )
             return body
-        body = document.body
+        body = _unwrap_paragraphs(_isolate_upload_images(document.body))
         digest = _region(body, DIGEST_START, DIGEST_END)
         full_text = _region(body, FULL_TEXT_START, FULL_TEXT_END)
         figures = _region(body, FIGURES_START, FIGURES_END)
@@ -1827,7 +1911,15 @@ class NotionStorageBackend:
         self.state["pages"][ref]["revision"] = rev
         self.state["pages"][ref]["properties"] = properties
         self._save_state()
-        return StoredContent(ref, rev, canonical)
+        # ``canonical`` was built from the provisional properties, but the page
+        # now stores the ones derived from ``canonical`` itself. Settle by
+        # reading back -- as ``create`` already does -- so the revision handed
+        # to a caller is the one its next read will report. Callers chain
+        # writes on this value; returning an unreproducible one breaks them.
+        # Any content a scan primed for this ref predates this write, and
+        # ``read`` would serve it instead of going back to Notion.
+        self._scan_content.pop(ref, None)
+        return self.read(ref)
 
     @locked
     def update(

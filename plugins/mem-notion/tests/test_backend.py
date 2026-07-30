@@ -13,6 +13,8 @@ from mem_notion.backend import (
     DEFAULT_HIDDEN_PROPERTIES,
     STANDARD_PROPERTIES,
     NotionStorageBackend,
+    _isolate_upload_images,
+    _unwrap_paragraphs,
     normalize_markdown,
 )
 from mem_notion.client import NotionClient
@@ -1256,3 +1258,102 @@ def test_state_is_written_atomically(vault, notion_env):
     mem_dir = vault.root / ".mem"
     assert (mem_dir / "notion-provider.json").exists()
     assert not [p for p in mem_dir.iterdir() if p.suffix == ".tmp"]
+
+
+ANCHORED_FIGURE_PAPER = """---
+id: 01Q
+category: paper
+title: Anchored Figures
+created: 2026-01-01T00:00:00Z
+updated: 2026-01-02T00:00:00Z
+---
+<!-- mem:digest:start -->
+<!-- mem:digest:end -->
+
+<!-- mem:full-text:start -->
+# Paper
+
+<span id="page-3-1"></span>![](notion-upload://upload-1)
+
+![](notion-upload://upload-2)
+<!-- mem:full-text:end -->
+
+<!-- mem:figures:start -->
+<!-- mem:figures:end -->
+"""
+
+
+def test_anchored_figure_gets_its_own_line_so_notion_renders_every_upload(
+    vault, notion_env
+):
+    """Marker prefixes most figures with a ``<span id=...>`` anchor on the same
+    line. Notion only turns an image into an image block when it is the whole
+    line, so an anchored image is silently dropped -- leaving fewer empty slots
+    than uploads and failing the substitution in ``_append_inline_images``."""
+    mock = NotionMock()
+    store = backend(vault, mock)
+    store.create("papers/anchored.md", ANCHORED_FIGURE_PAPER)
+    sent = mock.pages["page-1"]
+
+    standalone = [
+        line.strip() for line in sent.splitlines()
+        if line.strip().startswith("![") and "notion-upload://" in line
+    ]
+    assert standalone == [
+        "![](notion-upload://upload-1)",
+        "![](notion-upload://upload-2)",
+    ]
+    # the anchor survives, just no longer sharing the image's line
+    assert '<span id="page-3-1"></span>' in sent
+    # every ref mem counts must be one Notion will actually materialize
+    assert len(store._upload_ids(sent)) == len(standalone)
+
+
+WRAPPED_BODY = """A sentence that the writer hard-wrapped
+across three source lines but which is one
+paragraph.
+
+- A list item whose text also wraps
+  onto a second line.
+
+| Method | Score |
+|--------|-------|
+| Spatia | 69.73 |
+
+```python
+first = 1
+second = 2
+```
+
+## A heading
+
+<!-- mem:marker -->
+Tail paragraph.
+"""
+
+
+def test_wrapped_prose_is_rejoined_but_structure_is_left_alone():
+    """Notion's Markdown import makes one block per line -- it has no notion of
+    a soft break -- so hard-wrapped prose arrives as one paragraph block per
+    line and sentences read as fragments."""
+    unwrapped = _unwrap_paragraphs(WRAPPED_BODY)
+    lines = unwrapped.splitlines()
+
+    assert lines[0] == (
+        "A sentence that the writer hard-wrapped across three source lines "
+        "but which is one paragraph."
+    )
+    assert "- A list item whose text also wraps onto a second line." in lines
+    # tables, fences, headings and markers keep their own lines verbatim
+    assert "| Method | Score |" in lines and "| Spatia | 69.73 |" in lines
+    assert lines.count("```python") == 1
+    assert "first = 1" in lines and "second = 2" in lines  # never joined
+    assert "## A heading" in lines
+    assert "<!-- mem:marker -->" in lines
+    assert "Tail paragraph." in lines
+
+
+def test_unwrapping_keeps_isolated_upload_images_on_their_own_line():
+    body = '<span id="a"></span>![](notion-upload://u1)\ntrailing prose\n'
+    rendered = _unwrap_paragraphs(_isolate_upload_images(body))
+    assert "![](notion-upload://u1)" in rendered.splitlines()
