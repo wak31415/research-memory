@@ -49,14 +49,12 @@ def test_live_provision_markdown_crud_and_upload(tmp_path, monkeypatch):
     )
     backend = NotionStorageBackend(vault)
     category = f"mem-live-{uuid.uuid4().hex[:10]}"
-    database_id = None
     try:
         content = (
             f"---\nid: LIVE-{uuid.uuid4().hex}\ncategory: {category}\n"
             "title: Live smoke\n---\nunique live body\n"
         )
         created = backend.create("live/smoke.md", content)
-        database_id = backend.state["databases"][category]
         assert backend.read(created.ref).content == content.rstrip()
         changed = backend.update(created.ref, {"title": "Live smoke updated"}, created.revision)
         assert "Live smoke updated" in changed.content
@@ -73,7 +71,7 @@ def test_live_provision_markdown_crud_and_upload(tmp_path, monkeypatch):
         assert "![inline test]" in backend.read(created.ref).content
         backend.delete(created.ref, final.revision)
     finally:
-        if database_id is not None:
+        for database_id in set(backend.state.get("databases", {}).values()):
             backend.client.request(
                 "PATCH", f"databases/{database_id}", json={"in_trash": True}
             )
@@ -96,14 +94,13 @@ def test_live_paper_artifact_set_with_nested_figure(tmp_path, monkeypatch):
     )
     backend = NotionStorageBackend(vault)
     category = f"mem-live-artifacts-{uuid.uuid4().hex[:10]}"
-    database_id = page_id = None
+    page_id = None
     try:
         content = (
             f"---\nid: LIVE-{uuid.uuid4().hex}\ncategory: {category}\n"
             "title: Live paper artifacts\n---\nartifact owner\n"
         )
         created = backend.create("live/paper.md", content)
-        database_id = backend.state["databases"][category]
         page_id = backend.state["pages"][created.ref]["page_id"]
         store = NotionArtifactStore(vault, client=backend.client)
         payloads = {
@@ -129,7 +126,7 @@ def test_live_paper_artifact_set_with_nested_figure(tmp_path, monkeypatch):
     finally:
         if page_id is not None:
             backend.client.request("PATCH", f"pages/{page_id}", json={"in_trash": True})
-        if database_id is not None:
+        for database_id in set(backend.state.get("databases", {}).values()):
             backend.client.request(
                 "PATCH", f"databases/{database_id}", json={"in_trash": True}
             )
@@ -149,13 +146,12 @@ def test_live_direct_edit_syncs_core_search_without_content_replica(tmp_path, mo
     config = config_path.read_text().replace('backend = "file"', 'backend = "notion"', 1)
     config_path.write_text(config)
     service = MemService(root, embedder=FakeEmbedder(), plugins=False)
-    database_id = page_ref = None
+    page_ref = None
     try:
         created = service.save(
             category="paper", title=f"Live sync {uuid.uuid4().hex[:10]}", body="initial prose"
         )
         page_ref = created.path
-        database_id = service.storage.state["databases"]["paper"]
         before_vectors = {
             row["embedding"] for row in service.index.execute("SELECT embedding FROM vectors")
         }
@@ -187,7 +183,7 @@ def test_live_direct_edit_syncs_core_search_without_content_replica(tmp_path, mo
         if page_ref is not None:
             current = service.storage.read(page_ref)
             service.storage.delete(page_ref, current.revision)
-        if database_id is not None:
+        for database_id in set(service.storage.state.get("databases", {}).values()):
             service.storage.client.request(
                 "PATCH", f"databases/{database_id}", json={"in_trash": True}
             )
