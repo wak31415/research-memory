@@ -1230,3 +1230,29 @@ def test_a_stale_writer_cannot_silently_overwrite_a_properties_only_change(
     with pytest.raises(RevisionMismatchError):
         second.replace(created.ref, CONTENT.replace("title: Test", "title: Other"),
                        stale.revision)
+
+
+def test_a_second_backend_instance_does_not_lose_the_first_ones_pages(
+    vault, notion_env
+):
+    """Provider state is one JSON blob. Two backends on one vault -- which a
+    single `mem serve` already creates, one for requests and one for the job
+    worker -- must not overwrite each other's page registrations."""
+    mock = NotionMock()
+    first = backend(vault, mock)
+    second = backend(vault, mock)  # loaded its own snapshot before `first` wrote
+
+    first.create("papers/first.md", CONTENT)
+    second.create("papers/second.md", CONTENT.replace("01A", "01B"))
+
+    on_disk = json.loads((vault.root / ".mem" / "notion-provider.json").read_text())
+    assert set(on_disk["pages"]) == {"papers/first.md", "papers/second.md"}
+
+
+def test_state_is_written_atomically(vault, notion_env):
+    store = backend(vault, lambda request: httpx.Response(200, json={}))
+    store._save_state()
+
+    mem_dir = vault.root / ".mem"
+    assert (mem_dir / "notion-provider.json").exists()
+    assert not [p for p in mem_dir.iterdir() if p.suffix == ".tmp"]

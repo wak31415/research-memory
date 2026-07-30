@@ -1,11 +1,15 @@
 """Canonical Notion storage backend using one managed data source per category."""
 from __future__ import annotations
 
+import fcntl
+import functools
 import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -58,6 +62,16 @@ FULL_TEXT_START = "<!-- mem:full-text:start -->"
 FULL_TEXT_END = "<!-- mem:full-text:end -->"
 FIGURES_START = "<!-- mem:figures:start -->"
 FIGURES_END = "<!-- mem:figures:end -->"
+
+
+def locked(method):
+    """Run a public entry point under the vault's provider-state lock."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._state_lock():
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 def revision(content: str | bytes) -> str:
@@ -239,7 +253,10 @@ class NotionStorageBackend:
         self.client = client or NotionClient(token)
         self.resource_prefix = os.environ.get("MEM_NOTION_RESOURCE_PREFIX", "mem")
         self.state_path = Path(vault.root) / ".mem" / "notion-provider.json"
+        self.lock_path = self.state_path.with_suffix(".lock")
+        self._nesting = threading.local()
         self.state = self._load_state()
+        self._state_stamp = self._stamp()
         self._scan_content: dict[str, str] = {}
         configured = os.environ.get("MEM_NOTION_EVENT_MODE", "").lower() in {
             "1", "true", "yes",
@@ -254,9 +271,50 @@ class NotionStorageBackend:
             return {"categories": {}, "databases": {}, "pages": {}}
 
     def _save_state(self) -> None:
+        """Replace the state file atomically; a torn write loses every mapping."""
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(json.dumps(self.state, sort_keys=True))
+        tmp = self.state_path.with_name(f"{self.state_path.name}.tmp")
+        tmp.write_text(json.dumps(self.state, sort_keys=True))
+        tmp.replace(self.state_path)
+        self._state_stamp = self._stamp()
 
+    def _stamp(self) -> tuple[int, int] | None:
+        """Identity of the state file as last read or written by this instance."""
+        try:
+            info = self.state_path.stat()
+        except FileNotFoundError:
+            return None
+        return (info.st_mtime_ns, info.st_size)
+
+    @contextmanager
+    def _state_lock(self) -> Iterator[None]:
+        """Serialise state-mutating operations across instances and processes.
+
+        State is one JSON document rewritten wholesale, and a single
+        ``mem serve`` already runs two backends against one vault — one for
+        requests, one for the job worker — each holding its own snapshot. An
+        advisory lock plus a reload under it stops them discarding each other's
+        writes. ``flock`` is per open file description, so it serialises threads
+        in one process as well as separate processes.
+        """
+        if getattr(self._nesting, "depth", 0):
+            yield  # already held further up this call chain
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            if self._stamp() != self._state_stamp:
+                # Someone else committed since we last read or wrote; adopt it.
+                self.state = self._load_state()
+                self._state_stamp = self._stamp()
+            self._nesting.depth = 1
+            try:
+                yield
+            finally:
+                self._nesting.depth = 0
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    @locked
     def configure_event_source(self, active: bool = True) -> None:
         """Select webhook-backed scans; disabling restores full snapshot scans."""
         events = self.state.setdefault("events", {})
@@ -264,6 +322,7 @@ class NotionStorageBackend:
         events.setdefault("dirty_pages", {})
         self._save_state()
 
+    @locked
     def ingest_events(
         self, events: list[Mapping[str, object]], *, cursor: str
     ) -> None:
@@ -696,6 +755,7 @@ class NotionStorageBackend:
         # next item in the layout.
         return database_id
 
+    @locked
     def reconcile_presentation(self) -> dict[str, list[str]]:
         """Sweep managed presentation and rebuild it in the designed order.
 
@@ -823,6 +883,7 @@ class NotionStorageBackend:
         self._save_state()
         return ScanBatch(items=items, cursor=next_cursor, complete_snapshot=False)
 
+    @locked
     def provision(self, category: str) -> str:
         if (
             category != "project"
@@ -926,6 +987,7 @@ class NotionStorageBackend:
             "select_option_additions": option_additions,
         }
 
+    @locked
     def apply_schema(self) -> dict[str, list[str]]:
         """Create missing managed properties; never remove or rename user properties."""
         applied = {}
@@ -959,6 +1021,7 @@ class NotionStorageBackend:
                 applied[category] = sorted(desired)
         return applied
 
+    @locked
     def schema_apply(self, portable_schema: Mapping[str, object]) -> dict[str, list[str]]:
         categories = portable_schema.get("categories", {})
         self.state["portable_categories"] = categories
@@ -980,6 +1043,7 @@ class NotionStorageBackend:
         self._save_state()
         return self.apply_schema()
 
+    @locked
     def schema_import(
         self, portable_schema: Mapping[str, object]
     ) -> dict[str, object]:
@@ -1132,6 +1196,7 @@ class NotionStorageBackend:
             moved.append(category)
         return moved
 
+    @locked
     def schema_repair(
         self, portable_schema: Mapping[str, object], confirmed: bool = False
     ) -> dict[str, list[str]]:
@@ -1198,6 +1263,7 @@ class NotionStorageBackend:
         self.apply_schema()
         return repaired
 
+    @locked
     def declare_relation(self, kind: str, origin: str, target: str) -> None:
         self.provision(origin)
         self.provision(target)
@@ -1575,6 +1641,7 @@ class NotionStorageBackend:
         except KeyError as exc:
             raise NotFoundError(ref) from exc
 
+    @locked
     def scan(self, cursor: str | None = None) -> ScanBatch:
         """Return a complete hash snapshot.
 
@@ -1647,6 +1714,7 @@ class NotionStorageBackend:
         self.state["pages"][ref]["properties"] = dict(properties)
         return properties
 
+    @locked
     def read(self, ref: str) -> StoredContent:
         page_id = self._page_id(ref)
         content = self._scan_content.pop(ref, None)
@@ -1666,6 +1734,7 @@ class NotionStorageBackend:
         self._save_state()
         return StoredContent(ref, current, content)
 
+    @locked
     def create(self, ref: str, content: str) -> StoredContent:
         if ref in self.state["pages"]:
             raise MemError(f"content already exists: {ref}")
@@ -1710,6 +1779,7 @@ class NotionStorageBackend:
             raise RevisionMismatchError(expected, current.revision)
         return current
 
+    @locked
     def replace(self, ref: str, content: str, if_revision: str) -> StoredContent:
         self._check(ref, if_revision)
         page_id = self._page_id(ref)
@@ -1759,6 +1829,7 @@ class NotionStorageBackend:
         self._save_state()
         return StoredContent(ref, rev, canonical)
 
+    @locked
     def update(
         self, ref: str, fields: Mapping[str, object], if_revision: str
     ) -> StoredContent:
@@ -1767,12 +1838,14 @@ class NotionStorageBackend:
         document.frontmatter.update(fields)
         return self.replace(ref, render_document(document), current.revision)
 
+    @locked
     def delete(self, ref: str, if_revision: str) -> None:
         self._check(ref, if_revision)
         self.client.request("PATCH", f"pages/{self._page_id(ref)}", json={"in_trash": True})
         del self.state["pages"][ref]
         self._save_state()
 
+    @locked
     def put_inline_asset(
         self, ref: str, name: str, content: bytes, media_type: str
     ) -> InlineAsset:
