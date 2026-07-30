@@ -20,7 +20,7 @@ class ServerSection(BaseModel):
 
 class SearchSection(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    embedder: str = "local:bge-small-en-v1.5"
+    embedder: str = "local:BAAI/bge-small-en-v1.5"
 
 class RelationDeclaration(BaseModel):
     type: str
@@ -98,7 +98,7 @@ port = 6363
 token = ""
 
 [search]
-embedder = "local:bge-small-en-v1.5"
+embedder = "local:BAAI/bge-small-en-v1.5"
 
 [relations]
 suggested = ["addresses", "tests", "resolves", "based-on", "references", "relates-to"]
@@ -116,10 +116,16 @@ folder = "hypotheses"
 
 [categories.experiment]
 dated = true
+status = ["open", "thinking", "running", "need-input", "done"]
+default_status = "open"
 
 [categories.paper]
 external = true
 
 [categories.dataset]
 external = true
+
+[categories.project]
+status = ["active", "paused", "archived"]
+default_status = "active"
 """

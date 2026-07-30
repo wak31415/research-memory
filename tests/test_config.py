@@ -40,7 +40,7 @@ def test_missing_file_yields_all_defaults(tmp_path):
     assert cfg.artifacts.backend == "local"
     assert cfg.vault.link_style == "wikilink"
     assert (cfg.server.host, cfg.server.port, cfg.server.token) == ("127.0.0.1", 6363, "")
-    assert cfg.search.embedder == "local:bge-small-en-v1.5"
+    assert cfg.search.embedder == "local:BAAI/bge-small-en-v1.5"
     assert cfg.relations.suggested == [
         "addresses", "tests", "resolves", "based-on", "references", "relates-to",
     ]
@@ -63,15 +63,24 @@ def test_default_config_toml_round_trips_to_defaults_and_presets(tmp_path):
     assert cfg.vault.link_style == "wikilink"
     assert cfg.server.port == 6363
     assert cfg.plugin == {}
-    assert set(cfg.categories) == {"problem", "bug", "hypothesis", "experiment", "paper", "dataset"}
+    assert set(cfg.categories) == {
+        "problem", "bug", "hypothesis", "experiment", "paper", "dataset", "project",
+    }
     assert cfg.categories["problem"] == {"status": ["open", "resolved"]}
     assert cfg.categories["bug"] == {"status": ["open", "fixed"]}
     assert cfg.categories["hypothesis"] == {
         "status": ["untested", "testing", "supported", "refuted"], "folder": "hypotheses",
     }
-    assert cfg.categories["experiment"] == {"dated": True}
+    assert cfg.categories["experiment"] == {
+        "dated": True,
+        "status": ["open", "thinking", "running", "need-input", "done"],
+        "default_status": "open",
+    }
     assert cfg.categories["paper"] == {"external": True}
     assert cfg.categories["dataset"] == {"external": True}
+    assert cfg.categories["project"] == {
+        "status": ["active", "paused", "archived"], "default_status": "active",
+    }
 
 def test_invalid_port_raises_validation_error(tmp_path):
     _write(tmp_path, '[server]\nport = "abc"\n')
@@ -94,3 +103,13 @@ def test_unknown_keys_ignored(tmp_path):
     cfg = load_config(tmp_path)
     assert cfg.vault.link_style == "wikilink"
     assert not hasattr(cfg.vault, "bogus")
+
+
+def test_default_embedder_names_its_huggingface_org():
+    """sentence-transformers resolves a bare model id under its own org, which
+    does not host bge-small, so an org-less default 404s and mem serve dies."""
+    from mem.config import DEFAULT_CONFIG_TOML, SearchSection
+
+    prefix, _, model = SearchSection().embedder.partition(":")
+    assert prefix == "local" and "/" in model
+    assert f"embedder = \"local:{model}\"" in DEFAULT_CONFIG_TOML
