@@ -17,6 +17,9 @@ def test_schema_operations_dispatch_portable_schema(tmp_path):
         def schema_apply(self, portable):
             return {"applied": len(portable["categories"])}
 
+        def reconcile_presentation(self):
+            return {"changed": ["_dashboards/Home.md"]}
+
         def schema_import(self, portable):
             return {
                 **portable,
@@ -29,7 +32,9 @@ def test_schema_operations_dispatch_portable_schema(tmp_path):
 
     svc.storage = Backend()
     assert "paper" in svc.schema_diff()["categories"]
-    assert svc.schema_apply()["applied"] == 6
+    applied = svc.schema_apply()
+    assert applied["applied"] == 7
+    assert applied["presentation"] == {"changed": ["_dashboards/Home.md"]}
     imported = svc.schema_import()
     assert imported["imported_categories"] == ["design"]
     assert imported["imported_relations"] == 1

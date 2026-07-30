@@ -83,3 +83,37 @@ def test_dated_category_filename_has_date_prefix(svc):
     assert r.path == f"experiments/{today}-castle-run.md"
     assert r.slug == "castle-run"  # slug itself carries no date prefix
     assert get_entity(svc.index, "castle-run").id == r.id  # index slug is date-stripped
+
+
+def test_workspace_defaults_projects_and_typed_experiment_fields(svc):
+    r = svc.save(
+        category="experiment", title="Sweep", projects=["castle", "scaling"],
+        outcome="promising", estimated_gpu_hours=12.5, estimated_impact="high",
+    )
+    ent = entity_from_document(parse_document((svc.vault.root / r.path).read_text()))
+    assert ent.status == "open" and ent.projects == ["castle", "scaling"]
+    assert (ent.outcome, ent.estimated_gpu_hours, ent.estimated_impact) == (
+        "promising", 12.5, "high")
+    assert get_entity(svc.index, r.id).projects == ["castle", "scaling"]
+
+
+def test_project_keys_are_project_only_and_unique(svc):
+    first = svc.save(category="project", title="Castle", project_key="castle")
+    assert entity_from_document(
+        parse_document((svc.vault.root / first.path).read_text())).status == "active"
+    with pytest.raises(MemError, match="project_key"):
+        svc.save(category="paper", title="No", project_key="no")
+    with pytest.raises(MemError, match="already exists"):
+        svc.save(category="project", title="Duplicate", project_key="castle")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"outcome": "unknown"},
+    {"estimated_gpu_hours": -0.1},
+    {"estimated_gpu_hours": float("inf")},
+    {"estimated_impact": "huge"},
+])
+def test_invalid_experiment_fields_write_nothing(svc, kwargs):
+    with pytest.raises((MemError, ValueError)):
+        svc.save(category="experiment", title="Bad", **kwargs)
+    assert svc.index.execute("SELECT COUNT(*) FROM entities").fetchone()[0] == 0

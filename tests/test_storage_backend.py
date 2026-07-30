@@ -3,7 +3,8 @@ from pathlib import Path
 import pytest
 
 from mem.errors import NotFoundError, RevisionMismatchError
-from mem.storage import FileStorageBackend, load_provider
+from mem.obsidian import ObsidianStorageBackend
+from mem.storage import FileStorageBackend, load_provider, open_storage_backend_named
 
 
 def test_file_backend_contract(vault):
@@ -36,6 +37,17 @@ def test_provider_loader_uses_named_entry_point(monkeypatch):
     assert load_provider("demo", "mem.storage_backends") == "provider"
     with pytest.raises(LookupError, match="missing"):
         load_provider("missing", "mem.storage_backends")
+
+
+def test_obsidian_is_builtin_file_alias_with_presentation_seam(vault):
+    calls = []
+    backend = ObsidianStorageBackend(
+        vault, presentation_reconciler=lambda target: calls.append(target) or {"changed": ["Home.md"]}
+    )
+
+    assert isinstance(open_storage_backend_named(vault, "obsidian"), ObsidianStorageBackend)
+    assert backend.reconcile_presentation() == {"changed": ["Home.md"]}
+    assert calls == [vault]
 
 
 def test_file_artifact_store_contract(vault):

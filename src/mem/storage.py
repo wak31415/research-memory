@@ -212,7 +212,14 @@ def open_storage_backend(vault: Vault) -> StorageBackend:
 
 
 def open_storage_backend_named(vault: Vault, name: str) -> StorageBackend:
-    provider = FileStorageBackend if name == "file" else load_provider(name, STORAGE_ENTRY_POINT)
+    if name == "file":
+        provider = FileStorageBackend
+    elif name == "obsidian":
+        from mem.obsidian import ObsidianStorageBackend
+
+        provider = ObsidianStorageBackend
+    else:
+        provider = load_provider(name, STORAGE_ENTRY_POINT)
     return provider(vault)
 
 

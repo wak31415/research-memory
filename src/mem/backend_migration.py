@@ -89,6 +89,8 @@ def migrate(vault, source, target, *, source_name: str, target_name: str,
         raise MemError("migration requires --copy --verify --cutover")
     if source_name == target_name:
         raise MemError("source and target backends must differ")
+    if {source_name, target_name} == {"file", "obsidian"}:
+        raise MemError("file and obsidian use the same physical storage")
     items = _snapshot(source, "source")
     refs, revisions = [item.ref for item in items], {item.ref: item.revision for item in items}
     existing = {item.ref for item in _snapshot(target, "target")}

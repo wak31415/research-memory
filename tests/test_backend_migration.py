@@ -78,6 +78,16 @@ def test_migration_requires_all_explicit_phases(tmp_path):
         )
 
 
+@pytest.mark.parametrize(("source", "target"), [("file", "obsidian"), ("obsidian", "file")])
+def test_migration_rejects_aliases_of_same_physical_store(tmp_path, source, target):
+    vault = Vault.init(tmp_path / "vault")
+    with pytest.raises(MemError, match="same physical storage"):
+        migrate(
+            vault, Backend(), Backend(), source_name=source, target_name=target,
+            copy=True, verify=True, cutover=True,
+        )
+
+
 def test_cleanup_requires_confirmation_and_unchanged_source(tmp_path):
     vault = Vault.init(tmp_path / "vault")
     source = Backend({"papers/test.md": TEXT})

@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from mem.actions import ActionRegistry
 from mem.artifacts import validate_artifact_path
@@ -31,7 +31,10 @@ from mem.frontmatter import parse_document, render_document
 from mem.idempotency import run_idempotent
 from mem.ids import new_id
 from mem.jobs import JobQueue
-from mem.index_db import EntityRow, _from_row, all_entities, delete_entity, get_entity, open_index
+from mem.index_db import (
+    EntityRow, _from_row, all_entities, delete_entity, get_entity,
+    mark_full_sync_complete, open_index, requires_full_sync,
+)
 from mem.ops_db import (delete_head, log_search, mark_op, open_ops, pending_ops,
                         record_op, set_head, set_op_after_revision)
 from mem.plugins.registry import PluginContext, PluginRegistry, load_plugins
@@ -56,6 +59,21 @@ def _kept(value: Any, empty: Any) -> Any:  # omitted (_UNSET) arg -> its create 
 
 def _jsonable(value: Any) -> Any:  # _UNSET arg -> a stable sentinel in the request hash
     return "\x00unset" if value is _UNSET else value
+
+
+def _project_values(project: Any, projects: Any) -> Any:
+    """Normalize the deprecated singular alias without losing omitted-vs-clear."""
+    if project is not _UNSET and projects is not _UNSET:
+        raise MemError("pass either project or projects, not both")
+    if project is not _UNSET:
+        return [] if project is None else [project]
+    if projects is _UNSET:
+        return _UNSET
+    if projects is None:
+        return []
+    if isinstance(projects, str):
+        raise MemError("projects must be a sequence of project keys")
+    return list(projects)
 
 
 _FIELD_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")  # namespaced key: the category-add token rule
@@ -130,8 +148,13 @@ class ReadResult(BaseModel):
     title: str
     revision: str
     project: str | None
+    projects: list[str]
+    project_key: str | None
     tags: list[str]
     status: str | None
+    outcome: str | None
+    estimated_gpu_hours: float | None
+    estimated_impact: str | None
     created: str
     updated: str
     body: str
@@ -163,7 +186,10 @@ class MemService:
         if embedder == "auto":
             try:
                 embedder = get_embedder(self.vault.config.search.embedder)
-            except MemError as exc:
+            except Exception as exc:
+                # Any load failure (missing package, unknown prefix, unreachable
+                # or misnamed model repo) degrades to keyword-only search rather
+                # than taking down every MemService, and with it ``mem serve``.
                 logger.warning("embedder unavailable; search will be keyword-only: %s", exc)
                 embedder = None
         self.embedder = embedder
@@ -212,7 +238,10 @@ class MemService:
             cursor_path = self.vault.mem_dir() / "cursors" / (
                 f"{self.vault.config.storage.backend}.cursor")
             cursor = None
-            if not rebuild:
+            full_sync = rebuild or requires_full_sync(self.index)
+            if full_sync:
+                cursor_path.unlink(missing_ok=True)
+            else:
                 try:
                     cursor = cursor_path.read_text(encoding="utf-8")
                 except FileNotFoundError:
@@ -223,28 +252,43 @@ class MemService:
                 artifact_store=self.artifact_store)
             if report.next_cursor is not None and not report.errors:
                 self.vault.atomic_write(cursor_path, report.next_cursor)
+            if not report.errors:
+                mark_full_sync_complete(self.index)
             return report, absorb_external(self.vault, self.index, self.ops, report)
 
     def save(self, *, category: str | None = None, title: str | None = _UNSET,
              body: str = _UNSET, project: str | None = _UNSET, tags: Sequence[str] = _UNSET,
+             projects: Sequence[str] | None = _UNSET, project_key: str | None = _UNSET,
              links: Sequence[tuple[str, str]] = (), status: str | None = _UNSET,
+             outcome: str | None = _UNSET, estimated_gpu_hours: float | None = _UNSET,
+             estimated_impact: str | None = _UNSET,
              actor: str = "user", id: str | None = None,
              if_revision: str | None = None, append: bool = False,
              set_fields: Mapping[str, Any] | None = None,
              idempotency_key: str | None = None, scope: str = "local") -> SaveResult:
         if set_fields is not None:  # slug/collision/serializable checks BEFORE any write
             _validate_set_fields(set_fields)
+        project_values = _project_values(project, projects)
         def _run() -> SaveResult:
             if append or id is not None:
                 if links:  # links are frontmatter relations set at create time only
                     raise MemError("links are only accepted on create; use the link verb")
-                return self._write_existing(id, category, title, body, project, tags,
-                                            status, if_revision, append, set_fields, actor)
-            return self._create(category, _kept(title, None), _kept(body, ""), _kept(project, None),
-                                _kept(tags, ()), links, _kept(status, None), set_fields, actor)
+                return self._write_existing(
+                    id, category, title, body, project_values, project_key, tags, status,
+                    outcome, estimated_gpu_hours, estimated_impact, if_revision, append,
+                    set_fields, actor)
+            return self._create(
+                category, _kept(title, None), _kept(body, ""),
+                _kept(project_values, ()), _kept(project_key, None), _kept(tags, ()), links,
+                status, _kept(outcome, None), _kept(estimated_gpu_hours, None),
+                _kept(estimated_impact, None), set_fields, actor)
         request = {"category": category, "title": _jsonable(title), "body": _jsonable(body),
-                   "project": _jsonable(project), "tags": _jsonable(tags),
+                   "project": _jsonable(project), "projects": _jsonable(projects),
+                   "project_key": _jsonable(project_key), "tags": _jsonable(tags),
                    "links": [list(x) for x in links], "status": _jsonable(status),
+                   "outcome": _jsonable(outcome),
+                   "estimated_gpu_hours": _jsonable(estimated_gpu_hours),
+                   "estimated_impact": _jsonable(estimated_impact),
                    "actor": actor, "id": id, "if_revision": if_revision, "append": append,
                    "set_fields": set_fields}
         with self._write_lock():
@@ -252,7 +296,8 @@ class MemService:
                                        request, _run, SaveResult)
             return result
 
-    def _write_existing(self, id, category, title, body, project, tags, status,
+    def _write_existing(self, id, category, title, body, projects, project_key, tags,
+                        status, outcome, estimated_gpu_hours, estimated_impact,
                         if_revision, append, set_fields, actor) -> SaveResult:
         """Upsert an existing entity: conditional replace or blind append. The file is
         truth -- mutate the entity parsed from disk in place (unknown frontmatter and
@@ -269,7 +314,9 @@ class MemService:
         entity = entity_from_document(doc)
         if append:
             if (if_revision is not None or category is not None or set_fields is not None
-                    or any(v is not _UNSET for v in (title, project, tags, status))):
+                    or any(v is not _UNSET for v in (
+                        title, projects, project_key, tags, status, outcome,
+                        estimated_gpu_hours, estimated_impact))):
                 raise MemError("append cannot change metadata or take --if-revision")
             if body is _UNSET:  # append has nothing to append without a body
                 raise MemError("append requires a body")
@@ -287,13 +334,24 @@ class MemService:
                 if not title:  # explicit clear of a required field -- refuse before any write
                     raise MemError("title is required")
                 entity.title = title
-            if project is not _UNSET:
-                entity.project = project
-            if tags is not _UNSET:
-                entity.tags = list(tags)
-            if status is not _UNSET:
-                self._check_status(self.vault.registry.get(entity.category), status)
-                entity.status = status
+            try:
+                if projects is not _UNSET:
+                    entity.projects = list(projects)
+                if project_key is not _UNSET and project_key != entity.project_key:
+                    raise MemError("project_key is immutable")
+                if tags is not _UNSET:
+                    entity.tags = list(tags)
+                if status is not _UNSET:
+                    self._check_status(self.vault.registry.get(entity.category), status)
+                    entity.status = status
+                if outcome is not _UNSET:
+                    entity.outcome = outcome
+                if estimated_gpu_hours is not _UNSET:
+                    entity.estimated_gpu_hours = estimated_gpu_hours
+                if estimated_impact is not _UNSET:
+                    entity.estimated_impact = estimated_impact
+            except ValidationError as exc:
+                raise MemError(str(exc)) from exc
             if body is not _UNSET:  # omitted -> keep current body; explicit "" clears it
                 entity.body = body
             op = "entity.replace"
@@ -455,7 +513,11 @@ class MemService:
                 if with_links else None)
         return ReadResult(id=entity.id, slug=row.slug, category=entity.category,
                           title=entity.title, revision=stored.revision,
-                          project=entity.project, tags=entity.tags, status=entity.status,
+                          project=entity.project, projects=entity.projects,
+                          project_key=entity.project_key, tags=entity.tags,
+                          status=entity.status, outcome=entity.outcome,
+                          estimated_gpu_hours=entity.estimated_gpu_hours,
+                          estimated_impact=entity.estimated_impact,
                           created=format_ts(entity.created), updated=format_ts(entity.updated),
                           body=entity.body, frontmatter=_json_safe(doc.frontmatter), links=links)
 
@@ -490,7 +552,14 @@ class MemService:
 
     def schema_apply(self) -> dict:
         method = getattr(self.storage, "schema_apply", None)
-        return method(self.portable_schema()) if method else {"applied": [], "destructive": False}
+        result = (
+            method(self.portable_schema())
+            if method else {"applied": [], "destructive": False}
+        )
+        reconcile = getattr(self.storage, "reconcile_presentation", None)
+        if reconcile is not None:
+            result["presentation"] = reconcile()
+        return result
 
     def schema_import(self) -> dict:
         method = getattr(self.storage, "schema_import", None)
@@ -722,8 +791,9 @@ class MemService:
                 raise RevisionMismatchError(if_revision, current.revision)
             asset = self.storage.put_inline_asset(row.path, name, content, media_type)
             markdown = f"![{alt}]({asset.markdown_url})"
-            return self._write_existing(row.id, None, _UNSET, markdown, _UNSET, _UNSET,
-                                        _UNSET, None, True, None, actor)
+            return self._write_existing(
+                row.id, None, _UNSET, markdown, _UNSET, _UNSET, _UNSET, _UNSET,
+                _UNSET, _UNSET, _UNSET, None, True, None, actor)
 
     def put_inline_asset(self, id_or_slug: str, *, name: str, content: bytes,
                          media_type: str = "image/png") -> InlineAsset:
@@ -775,20 +845,30 @@ class MemService:
             raise NotFoundError(f"entity '{id_or_slug}' not found")
         return traverse(self.index, row.id, direction, [rel] if rel else None, depth)
 
-    def _create(self, category, title, body, project, tags, links, status, set_fields,
-                actor) -> SaveResult:
+    def _create(self, category, title, body, projects, project_key, tags, links, status,
+                outcome, estimated_gpu_hours, estimated_impact, set_fields, actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)
         if not title:
             raise MemError("title is required to create")
+        if project_key is not None and self.index.execute(
+                "SELECT 1 FROM entities WHERE project_key = ?", (project_key,)).fetchone():
+            raise MemError(f"project_key '{project_key}' already exists")
+        status = spec.default_status if status is _UNSET else status
         self._check_status(spec, status)
         relations = self._resolve_links(links)  # NotFoundError before any write
         entity_id, now = new_id(), datetime.now(UTC)
         slug = unique_slug(title, entity_id, self._taken_slugs(spec))
         path = self.vault.path_for(spec, slug, now)
         rel = path.relative_to(self.vault.root).as_posix()
-        entity = Entity(id=entity_id, category=category, title=title, project=project,
-                        tags=list(tags), created=now, updated=now, status=status,
-                        provenance=Provenance(writer=actor), relations=relations, body=body)
+        try:
+            entity = Entity(
+                id=entity_id, category=category, title=title, projects=list(projects),
+                project_key=project_key, tags=list(tags), created=now, updated=now,
+                status=status, outcome=outcome, estimated_gpu_hours=estimated_gpu_hours,
+                estimated_impact=estimated_impact, provenance=Provenance(writer=actor),
+                relations=relations, body=body)
+        except ValidationError as exc:
+            raise MemError(str(exc)) from exc
         doc = apply_entity_to_document(entity, None)
         if set_fields:  # namespaced writes appended after the known fields
             _apply_set_fields(doc, set_fields)
