@@ -2,10 +2,6 @@
 
 {{description}}
 
-This file and `AGENTS.md` are identical — kept in sync so every agent working
-in this repo gets the same briefing regardless of which file its harness
-loads.
-
 ## Working principles
 
 Behavioral guidelines to reduce common LLM coding mistakes. Bias toward caution
@@ -118,12 +114,11 @@ When you do non-trivial work, leave a trail in `docs/`. The convention:
   file. Update the README in the same change as the file. Stale READMEs are
   worse than none.
 - **Every subdirectory under `src/{{package_name}}/` ships its own
-  `CLAUDE.md`/`AGENTS.md` pair** — most harnesses load the nearest one
-  automatically. Same shape as the docs READMEs: one-line aggregate
+  `AGENTS.md`** — most harnesses load the nearest one automatically. Same shape as the docs READMEs: one-line aggregate
   description at the top, 1–2 sentence summary of each file/submodule, plus
   any local conventions (naming, allowed dependencies, gotchas). When you add
-  or rename a file in a module, update that module's `CLAUDE.md`/`AGENTS.md`
-  in the same change.
+  or rename a file in a module, update that module's `AGENTS.md` in the same
+  change.
 - **The durable conclusion goes to mem, not just `docs/`.** A resolved bug's
   root cause, a hypothesis's outcome, an experiment's result — record those
   through `research-memory` / `research-run-experiment` so they're searchable

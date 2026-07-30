@@ -29,11 +29,10 @@ Starter files for `research-init`. All `{{token}}` placeholders are substituted 
 - `gitignore` — Python + research outputs, including `.pixi/` (renames to `.gitignore` on copy)
 - `mem.yaml` — binds the repo to its mem project (renames to `.mem.yaml` on copy)
 - `README.md.tmpl` — short top-level readme (renames to `README.md` on copy)
-- `claude.md` — copied to **both** `CLAUDE.md` and `AGENTS.md` at the repo
-  root, unchanged — one set of content behind two filenames so every agent's
-  auto-loaded context stays in sync
+- `agents.md` — copied to `AGENTS.md` at the repo root, unchanged.
+  `CLAUDE.md` is written alongside it containing only `@AGENTS.md`
 - `examples.md` — copied to `EXAMPLES.md`; worked examples for the four
-  working principles in `claude.md`. No token substitution.
+  working principles in `agents.md`. No token substitution.
 - `configs/` — root + group defaults for hydra
 - `scripts/train.py`, `scripts/eval.py` — hydra entrypoints
 - `launch/local.sh`, `launch/slurm.sh` — launch wrappers; `slurm.sh` is a
@@ -43,10 +42,10 @@ Starter files for `research-init`. All `{{token}}` placeholders are substituted 
   `test_smoke.py` on copy; kept as `.tmpl` here because its literal
   `import {{package_name}}` isn't valid Python until substituted)
 - `package_init.py` — copied to `src/{{package_name}}/__init__.py`
-- `module_claude.md` — copied to **both**
-  `src/{{package_name}}/<module>/CLAUDE.md` and the matching `AGENTS.md` for
-  each module subdirectory; `{{module_name}}` and
-  `{{one_line_module_description}}` are substituted per module
+- `module_agents.md` — copied to `src/{{package_name}}/<module>/AGENTS.md`
+  for each module subdirectory, with a `CLAUDE.md` alongside containing only
+  `@AGENTS.md`; `{{module_name}}` and `{{one_line_module_description}}` are
+  substituted per module
 - `notebooks_readme.md`, `docs_readme.md`, `bugs_readme.md`,
   `experiments_readme.md` — directory README stubs
 

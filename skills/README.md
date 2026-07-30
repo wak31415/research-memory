@@ -4,8 +4,7 @@ A pack of agent skills that structure a research project — ideation, literatur
 coding, experimentation, writing — on top of [`mem`](../README.md), so the
 project's memory stays current as a step in the work rather than an afterthought.
 
-The skills are agent-agnostic. Canonical files live here; `.claude/skills/` and
-`.agents/skills/` are symlink farms pointing back at them.
+The skills are agent-agnostic.
 
 ## Install
 
@@ -13,16 +12,9 @@ The skills are agent-agnostic. Canonical files live here; `.claude/skills/` and
 npx skills add <owner>/research-memory --all      # any of ~27 agents
 ```
 
-Or symlink by hand into whichever directory your agent reads:
-
-| Agent | Project | Global |
-|---|---|---|
-| Claude Code | `.claude/skills/<name>` | `~/.claude/skills/<name>` |
-| Codex | `.agents/skills/<name>` | `~/.agents/skills/<name>` |
-| Gemini CLI | `.agents/skills/<name>` | `~/.agents/skills/<name>` |
-| Antigravity | `.agents/skills/<name>` | `~/.gemini/config/skills/<name>` |
-
-Claude Code does not read `.agents/skills/`, which is why both farms exist.
+Or link the pack into whichever directory your agent reads — `.agents/skills`
+project-wide, `~/.agents/skills` globally, `~/.gemini/config/skills` for
+Antigravity.
 
 ## Invoking
 

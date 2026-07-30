@@ -1,6 +1,6 @@
 ---
 name: research-init
-description: Bootstrap a NEW research project repository from scratch with the standard stack — pixi, hydra configs/, packaged src/<package>/ layout, scripts/ as thin entrypoints, notebooks/, tests/, launch/ for local and Slurm runs, per-module CLAUDE.md/AGENTS.md — and bind it to mem from the first commit via .mem.yaml. Trigger ONLY when the user clearly wants a brand-new repository — "spin up a new project", "init a research repo", "create a new ML project", "starter template for [a paper/thesis/idea]", scaffolding a fresh codebase, or working in an empty directory that obviously needs a project. Do NOT trigger when the user wants to try a new idea, experiment, or research direction inside an existing project — that's a new branch plus `research-ideate`, not a new repo. If unsure, ask before scaffolding anything.
+description: Bootstrap a NEW research project repository from scratch with the standard stack — pixi, hydra configs/, packaged src/<package>/ layout, scripts/ as thin entrypoints, notebooks/, tests/, launch/ for local and Slurm runs, per-module AGENTS.md — and bind it to mem from the first commit via .mem.yaml. Trigger ONLY when the user clearly wants a brand-new repository — "spin up a new project", "init a research repo", "create a new ML project", "starter template for [a paper/thesis/idea]", scaffolding a fresh codebase, or working in an empty directory that obviously needs a project. Do NOT trigger when the user wants to try a new idea, experiment, or research direction inside an existing project — that's a new branch plus `research-ideate`, not a new repo. If unsure, ask before scaffolding anything.
 ---
 
 # research-init — Bootstrap a New Research Project
@@ -20,7 +20,7 @@ for the pipeline map.
    - **Empty directory** (nothing, or only `.git/` and maybe a stub
      `README.md`/`.gitignore`): proceed to scaffold here.
    - **Inside an existing project** (any of: `pixi.toml`, `pyproject.toml`,
-     `src/`, `CLAUDE.md`/`AGENTS.md`, non-trivial `git log`): this skill is
+     `src/`, `AGENTS.md`, non-trivial `git log`): this skill is
      almost certainly the wrong tool. Stop and clarify — the user most likely
      wants a new idea or direction *within this repo*, which means a branch, a
      `docs/experiments/<area>/YYYY-MM-DD-<question>.md` entry, and
@@ -41,8 +41,8 @@ for the pipeline map.
    requested.
 4. **Bind the repo to mem.** Write `.mem.yaml`, then create the project
    entity. See "Binding to mem" below.
-5. **Wire `CLAUDE.md` and `AGENTS.md`** (root and per-module), pointing at the
-   research pipeline and naming the mem project key.
+5. **Wire `AGENTS.md`** (root and per-module), pointing at the research
+   pipeline and naming the mem project key.
 6. **Install the skill pack** into the new repo and print the command used.
 7. **Initial commit + first push.** Run `pixi install` (or the equivalent
    build step) first and fix any failure before declaring success — don't
@@ -104,8 +104,8 @@ a make/just replacement.
 ├── .github/workflows/ci.yml          # only if user wants CI; otherwise skip
 ├── .gitignore
 ├── .mem.yaml                         # binds this repo to its mem project
-├── AGENTS.md                         # identical content to CLAUDE.md
-├── CLAUDE.md
+├── AGENTS.md                         # the briefing itself
+├── CLAUDE.md                         # one line: @AGENTS.md
 ├── LICENSE                           # ask user; default MIT
 ├── README.md
 ├── pixi.toml                         # env / deps / features / tasks
@@ -136,24 +136,24 @@ a make/just replacement.
 ├── src/
 │   └── <package_name>/
 │       ├── __init__.py               # exports __version__
-│       ├── CLAUDE.md                 # required in every src subdirectory
-│       ├── AGENTS.md                 # identical content
+│       ├── AGENTS.md                 # required in every src subdirectory
+│       ├── CLAUDE.md                 # one line: @AGENTS.md
 │       ├── data/
 │       │   ├── __init__.py
-│       │   ├── CLAUDE.md
-│       │   └── AGENTS.md
+│       │   ├── AGENTS.md
+│       │   └── CLAUDE.md
 │       ├── models/
 │       │   ├── __init__.py
-│       │   ├── CLAUDE.md
-│       │   └── AGENTS.md
+│       │   ├── AGENTS.md
+│       │   └── CLAUDE.md
 │       ├── training/
 │       │   ├── __init__.py
-│       │   ├── CLAUDE.md
-│       │   └── AGENTS.md
+│       │   ├── AGENTS.md
+│       │   └── CLAUDE.md
 │       └── utils/
 │           ├── __init__.py
-│           ├── CLAUDE.md
-│           └── AGENTS.md
+│           ├── AGENTS.md
+│           └── CLAUDE.md
 └── tests/
     ├── __init__.py
     └── test_smoke.py                 # imports the package, asserts version
@@ -182,7 +182,7 @@ future sessions a second, competing place to write them.
   landing in the wrong project's memory.
 - **`docs/bugs/` and `docs/experiments/`** exist to give a consistent place to
   write things down as work happens. The convention, enforced by
-  `CLAUDE.md`/`AGENTS.md`:
+  `AGENTS.md`:
   - Long-running debugging task → `docs/bugs/YYYY-MM-DD-<short-description>.md`
   - Research question / experiment / ablation idea →
     `docs/experiments/<area>/YYYY-MM-DD-<specific>.md`
@@ -194,11 +194,11 @@ future sessions a second, competing place to write them.
     experiment's outcome — also goes to mem via `research-memory` /
     `research-run-experiment`. `docs/` is the working log; mem is the system
     of record.
-- **Every subdirectory under `src/<package>/` ships its own `CLAUDE.md` and
-  `AGENTS.md`.** Most harnesses auto-load the nearest one when working inside
-  a module. Same one-line-description-plus-per-file-summary shape as the docs
-  READMEs, plus local conventions (naming, allowed dependencies, gotchas).
-  Update in the same change as the code.
+- **Every subdirectory under `src/<package>/` ships its own `AGENTS.md`.**
+  Most harnesses auto-load the nearest one when working inside a module. Same
+  one-line-description-plus-per-file-summary shape as the docs READMEs, plus
+  local conventions (naming, allowed dependencies, gotchas). Update in the
+  same change as the code.
 
 ### Generating the files
 
@@ -206,9 +206,8 @@ Use the templates in `templates/` (see `templates/README.md` for the file
 list and substitution map). For each template: read it, substitute the
 project-specific tokens (`{{project_name}}`, `{{package_name}}`,
 `{{description}}`, `{{mem_url}}`, etc.), and write it to the target location.
-`claude.md` and `module_claude.md` are each written twice — once as
-`CLAUDE.md`, once as `AGENTS.md` — with identical content; see "Wiring
-CLAUDE.md and AGENTS.md" below.
+`agents.md` and `module_agents.md` become `AGENTS.md` files; see "Wiring
+AGENTS.md" below.
 
 After writing all files, run:
 
@@ -238,7 +237,7 @@ layout's spirit (clear src/include split, tests, docs, launch/).
 ├── CMakeLists.txt
 ├── .mem.yaml
 ├── AGENTS.md
-├── CLAUDE.md
+├── CLAUDE.md                         # one line: @AGENTS.md
 ├── README.md
 ├── .gitignore
 ├── include/<project_name>/           # public headers
@@ -263,22 +262,19 @@ For mixed Python+CUDA extensions, use `scikit-build-core` as the
 toolkit via `cuda-version` in `[dependencies]` if a specific version is needed
 reproducibly.
 
-## Wiring CLAUDE.md and AGENTS.md
+## Wiring AGENTS.md
 
-Copy `templates/claude.md`, substitute the tokens, and write the **same
-content** to both `<project>/CLAUDE.md` and `<project>/AGENTS.md` — one set of
-guidance behind two filenames, so whichever file a given harness auto-loads
-carries the full briefing. Don't rewrite the content from scratch. The
-template covers: working principles; layout; the research pipeline
-(`research-memory`, `research-ideate`, `research-add-paper`,
-`research-find-papers`, `research-run-experiment`, `research-compute`,
-`research-write-paper`, `research-auto`, `research-audit`) by bare name; the
-"writing things down" rule; the per-module `CLAUDE.md`/`AGENTS.md` rule; quick
-commands; pixi conventions; code style, debugging, and pre-commit checklist;
-the hydra-composition note.
+Copy `templates/agents.md`, substitute the tokens, and write it to
+`<project>/AGENTS.md`. Don't rewrite the content from scratch. The template
+covers: working principles; layout; the research pipeline (`research-memory`,
+`research-ideate`, `research-add-paper`, `research-find-papers`,
+`research-run-experiment`, `research-compute`, `research-write-paper`,
+`research-auto`, `research-audit`) by bare name; the "writing things down"
+rule; the per-module `AGENTS.md` rule; quick commands; pixi conventions; code
+style, debugging, and pre-commit checklist; the hydra-composition note.
 
-Do the same per module with `templates/module_claude.md`, writing identical
-content to `src/<package>/<module>/CLAUDE.md` and `.../AGENTS.md`.
+Then write `<project>/CLAUDE.md` containing exactly `@AGENTS.md` and nothing
+else. Do the same per module with `templates/module_agents.md`.
 
 Also copy `templates/examples.md` verbatim to `<project>/EXAMPLES.md` (no
 token substitution) unless the user explicitly declines it.
@@ -329,7 +325,7 @@ Substitute the actual GitHub owner of this pack's repository — check its
   one.
 - **Don't add CI by default.** Ask first.
 - **Don't write a long README.** Ten lines is enough: title, one-paragraph
-  description, install, run, pointer to `CLAUDE.md`/`AGENTS.md`.
+  description, install, run, pointer to `AGENTS.md`.
 - **Don't `git push` without confirmation**, especially to public repos.
 - **Don't pre-create empty subdirectories** under `src/<package>/` like
   `data/`, `models/` if the project clearly doesn't need them yet.
@@ -350,8 +346,8 @@ templates minimal — the goal is "compiles and runs," not "feature-complete."
 - A `project` entity exists in mem and `.mem.yaml` names it (or, if the server
   was unreachable, `.mem.yaml` is written and the user knows to run `mem
   project add` themselves once it's back).
-- `CLAUDE.md` and `AGENTS.md` exist at the repo root with identical content,
-  both pointing at this pack.
+- `AGENTS.md` exists at the repo root pointing at this pack, and `CLAUDE.md`
+  contains exactly `@AGENTS.md`.
 - `pixi install` (or equivalent) succeeded and the smoke test passes.
 - The skill pack is installed into the new repo, and the exact install command
   was printed to the user.

@@ -86,11 +86,10 @@ def _backticked_research_tokens(line: str) -> list[str]:
 
 
 @pytest.mark.parametrize("adapter_dir", ADAPTER_DIRS, ids=lambda p: p.parent.name)
-def test_adapter_dir_mirrors_the_pack_exactly(adapter_dir):
-    entries = {p.name: p for p in adapter_dir.iterdir()} if adapter_dir.is_dir() else {}
-    assert set(entries) == _skill_names(), (
-        f"{adapter_dir.relative_to(REPO)} must mirror skills/ one-for-one"
+def test_adapter_dir_is_a_symlink_to_the_pack(adapter_dir):
+    """One link per agent directory, not one per skill: a new skill is then
+    visible everywhere the moment it lands, with no farm left to drift."""
+    assert adapter_dir.is_symlink(), (
+        f"{adapter_dir.relative_to(REPO)} must be a symlink, not a directory of copies"
     )
-    for name, entry in entries.items():
-        assert entry.is_symlink(), f"{name} must be a symlink, not a copy"
-        assert entry.resolve() == (PACK / name).resolve()
+    assert adapter_dir.resolve() == PACK.resolve()
