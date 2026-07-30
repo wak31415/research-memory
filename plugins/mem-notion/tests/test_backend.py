@@ -942,7 +942,7 @@ def test_direct_edit_marked_dirty_updates_core_without_canonical_copy(
 ):
     root = tmp_path / "workspace"
     Vault.init(root)
-    service = MemService(root, plugins=False)
+    service = MemService(root, embedder=None, plugins=False)
     mock = NotionMock()
     service.storage = backend(service.vault, mock, event_source=True)
     try:
