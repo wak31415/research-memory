@@ -92,13 +92,17 @@ def test_read_block_context_neighbors_and_complete_locator(client, service):
     assert client.get("/entities/01A/artifacts/fulltext/blocks/nope").status_code == 404
 
 
-def test_categories_lists_six_presets_with_trait_values(client):
+def test_categories_lists_seven_presets_with_trait_values(client):
     r = client.get("/categories")
     assert r.status_code == 200
     by_name = {c["name"]: c for c in r.json()}
-    assert set(by_name) == {"problem", "bug", "hypothesis", "experiment", "paper", "dataset"}
+    assert set(by_name) == {
+        "problem", "bug", "hypothesis", "experiment", "paper", "dataset", "project",
+    }
     assert by_name["hypothesis"]["status"] == ["untested", "testing", "supported", "refuted"]
     assert by_name["experiment"]["dated"] is True
+    assert by_name["experiment"]["default_status"] == "open"
+    assert by_name["project"]["default_status"] == "active"
     assert by_name["paper"]["external"] is True
     assert by_name["problem"]["folder"] == "problems"
 

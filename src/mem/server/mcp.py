@@ -29,18 +29,35 @@ def build_mcp(service: MemService) -> FastMCP:
         return register(fn) if fn else register
     @tool
     def save(category: str | None = None, title: str | None = None, body: str | None = None,
-             project: str | None = None, tags: list[str] | None = None,
+             project: str | None = None, projects: list[str] | None = None,
+             project_key: str | None = None, tags: list[str] | None = None,
              links: list[tuple[str, str]] | None = None, status: str | None = None,
+             outcome: str | None = None, estimated_gpu_hours: float | None = None,
+             estimated_impact: str | None = None, clear_fields: list[str] | None = None,
              id: str | None = None, if_revision: str | None = None, append: bool = False,
              fields: dict | None = None, idempotency_key: str | None = None) -> dict:
         """Create an entity, or update one by id (replace with if_revision, or append=True);
         omitted fields keep their value on replace; links [[target, reltype], ...] are create-only;
         fields {namespace: table} writes namespaced frontmatter tables (a null table deletes it)."""
-        opt = {"title": title, "body": body, "project": project, "tags": tags,
-               "status": status, "links": links, "set_fields": fields}
+        opt = {
+            "title": title, "body": body, "project": project, "projects": projects,
+            "project_key": project_key, "tags": tags, "status": status, "outcome": outcome,
+            "estimated_gpu_hours": estimated_gpu_hours,
+            "estimated_impact": estimated_impact, "links": links, "set_fields": fields,
+        }
+        clearable = {
+            "projects", "status", "outcome", "estimated_gpu_hours", "estimated_impact",
+        }
+        for field in clear_fields or []:
+            if field not in clearable:
+                raise MemError(f"field '{field}' cannot be cleared")
+            opt[field] = [] if field == "projects" else None
+        kwargs = {k: v for k, v in opt.items() if v is not None}
+        for field in (clear_fields or []):
+            if field != "projects":
+                kwargs[field] = None
         return service.save(category=category, id=id, if_revision=if_revision, append=append,
-                            idempotency_key=idempotency_key,
-                            **{k: v for k, v in opt.items() if v is not None}).model_dump()
+                            idempotency_key=idempotency_key, **kwargs).model_dump()
     @tool
     def search(query: str, categories: list[str] | None = None, tags: list[str] | None = None,
                project: str | None = None, all_projects: bool = False, status: str | None = None,

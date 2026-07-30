@@ -98,6 +98,20 @@ def test_save_body_omission_keeps_body_on_replace(mcp):
     assert got["body"] == "original\n" and got["project"] == "thesis"
 
 
+def test_save_experiment_fields_and_clear_outcome(mcp):
+    d = call(
+        mcp, "save", category="experiment", title="Sweep",
+        outcome="inconclusive", estimated_gpu_hours=4, estimated_impact="low",
+    )
+    updated = call(
+        mcp, "save", id=d["id"], if_revision=d["revision"],
+        clear_fields=["outcome"],
+    )
+    got = call(mcp, "read", id_or_slug=d["id"])
+    assert updated["created"] is False and got["status"] == "open"
+    assert got["outcome"] is None and got["estimated_gpu_hours"] == 4
+
+
 def test_edit_zero_match_error_reaches_caller_verbatim(mcp):
     d = call(mcp, "save", category="paper", title="E", body="alpha beta\n")
     with pytest.raises(ToolError) as exc:
