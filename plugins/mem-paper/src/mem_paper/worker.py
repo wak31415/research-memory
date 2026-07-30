@@ -1,5 +1,6 @@
 """Parent-side Marker subprocess boundary."""
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,22 @@ from pathlib import Path
 from mem.errors import MemError
 
 from mem_paper.models import ConversionResult
+
+# A traceback's final block starts with a line shaped like "<ExceptionType>: message"
+# (dotted module path allowed). Exception messages can themselves span several
+# lines, so once found we keep everything through the end of stderr, bounded.
+_EXCEPTION_LINE = re.compile(r"^[\w.]*(?:Error|Exception|Warning):\s")
+_MAX_DETAIL_LINES = 20
+
+
+def _error_detail(stderr: str) -> str:
+    lines = stderr.strip().splitlines()
+    if not lines:
+        return "unknown error"
+    for index in range(len(lines) - 1, -1, -1):
+        if _EXCEPTION_LINE.match(lines[index]):
+            return "\n".join(lines[index:][:_MAX_DETAIL_LINES])
+    return lines[-1]
 
 
 def convert_pdf(pdf: bytes, *, mode: str = "fast", ocr: bool | None = None,
@@ -28,7 +45,7 @@ def convert_pdf(pdf: bytes, *, mode: str = "fast", ocr: bool | None = None,
             command, capture_output=True, text=True, timeout=timeout, check=False
         )
         if completed.returncode:
-            detail = completed.stderr.strip().splitlines()[-1] if completed.stderr else "unknown error"
+            detail = _error_detail(completed.stderr) if completed.stderr else "unknown error"
             raise MemError(f"Marker conversion failed: {detail}")
         try:
             data = json.loads(output.read_text(encoding="utf-8"))

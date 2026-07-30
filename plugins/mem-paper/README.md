@@ -19,6 +19,7 @@ Real Marker tests are gated behind `MEM_PAPER_REAL_MARKER=1`.
 ```toml
 [plugin.paper.marker]
 vlm = false
+ocr = false
 
 [plugin.paper.page]
 full_text = "collapsed" # collapsed | expanded | omit
@@ -37,6 +38,18 @@ fully non-AI. `subscription` returns `research-digest-paper <paper-id>` after
 artifacts are readable. `api` validates its provider, model, and key before conversion,
 then queues `paper.digest.generate` after artifacts are attached. API digest
 failure does not remove the ingested paper.
+
+Marker OCR is off by default: `disable_ocr` is set unless configuration or the
+per-ingest `ocr` input explicitly enables it. This keeps `paper.ingest` from
+routing pages to Marker's `surya`-based OCR backend, which requires a local
+inference backend (e.g. `llama.cpp` on macOS) that most installs won't have.
+If a PDF is a genuine scan with no text layer, set `ocr = true` here or pass
+`{"ocr": true}` per call — otherwise Marker will trust a nonexistent text
+layer and silently emit empty or garbled content.
+
+`[plugin.paper.*]` config is snapshotted once when `mem serve` starts. Editing
+it while the server is running (including in digest mode) has no effect until
+the server is restarted.
 
 `execution = "call"` sends only Marker Markdown to the provider.
 `execution = "agent"` also enables the provider's hosted public web search; it

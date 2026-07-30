@@ -36,6 +36,28 @@ def test_worker_failure_is_a_mem_error(monkeypatch):
         convert_pdf(b"%PDF")
 
 
+def test_worker_failure_surfaces_full_final_exception_block(monkeypatch):
+    stderr = (
+        "Traceback (most recent call last):\n"
+        '  File "worker.py", line 10, in run\n'
+        "    convert()\n"
+        "surya.recognition.util.SpawnError: llama-server binary not found."
+        " Install with: brew install llama.cpp\n"
+        "Alternatively, provide the full path to the binary by setting LLAMA_CPP_BINARY.\n"
+        "in your PATH, or download a release from https://github.com/ggml-org/llama.cpp.\n"
+        "Or set LLAMA_CPP_BINARY in your env to the binary path.\n"
+    )
+    monkeypatch.setattr(
+        "mem_paper.worker.subprocess.run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stderr=stderr),
+    )
+    with pytest.raises(MemError) as exc_info:
+        convert_pdf(b"%PDF")
+    message = str(exc_info.value)
+    assert "brew install llama.cpp" in message
+    assert "Or set LLAMA_CPP_BINARY in your env to the binary path." in message
+
+
 def test_marker_config_honors_mode_without_llm_in_fast_path():
     assert marker_config("fast", None) == {
         "output_format": "markdown",

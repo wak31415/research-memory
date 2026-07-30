@@ -79,6 +79,52 @@ def test_invalid_api_digest_config_fails_before_source_or_marker(monkeypatch):
         ingest(PaperIngestInput(source="ignored"), ctx)
 
 
+def _ctx_for_ocr(marker_config, saves):
+    def save(**kwargs):
+        saves.append(kwargs)
+        return SimpleNamespace(id="paper_1", revision=f"r{len(saves)}", path="papers/paper.md")
+
+    return SimpleNamespace(
+        entities=SimpleNamespace(list=lambda **k: [], save=save, read=lambda id: None),
+        presentation=SimpleNamespace(
+            put=lambda id, **k: SimpleNamespace(markdown_url="notion://plot")
+        ),
+        artifacts=SimpleNamespace(
+            attach=lambda id, **k: SimpleNamespace(revision="r2")
+        ),
+        artifact_store=Store(),
+        events=SimpleNamespace(emit=lambda name, payload: None),
+        secrets=SimpleNamespace(
+            get=lambda key, default=None: marker_config if key == "marker" else default
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "marker_config, input_ocr, expected_ocr",
+    [
+        ({}, None, False),  # default: no config, no input -> OCR disabled
+        ({"ocr": True}, None, True),  # config enables OCR
+        ({"ocr": True}, False, False),  # explicit input overrides config off
+        ({}, True, True),  # explicit input overrides default on
+    ],
+)
+def test_ingest_resolves_ocr_precedence(monkeypatch, marker_config, input_ocr, expected_ocr):
+    monkeypatch.setattr(ingest_module, "resolve_source", lambda *a: ResolvedPaper(
+        pdf=b"%PDF", title="Resolved", doi="10/test",
+    ))
+    calls = []
+
+    def convert_pdf(*args, **kwargs):
+        calls.append(kwargs.get("ocr"))
+        return ConversionResult(markdown="# Paper", blocks=[MarkerBlock(text="body", page=1)])
+
+    monkeypatch.setattr(ingest_module, "convert_pdf", convert_pdf)
+    ctx = _ctx_for_ocr(marker_config, saves=[])
+    ingest(PaperIngestInput(source="ignored", ocr=input_ocr), ctx)
+    assert calls == [expected_ocr]
+
+
 def test_dedupe_skips_marker_without_force(monkeypatch):
     monkeypatch.setattr(ingest_module, "resolve_source", lambda *a: ResolvedPaper(
         pdf=b"%PDF", title="Resolved", doi="10/test",

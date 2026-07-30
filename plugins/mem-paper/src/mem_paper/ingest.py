@@ -112,8 +112,10 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
     marker = secrets.get("marker", {}) if secrets is not None else {}
     marker = marker or {}
     configured_vlm = marker.get("vlm", False) if isinstance(marker, dict) else False
+    configured_ocr = marker.get("ocr", False) if isinstance(marker, dict) else False
     converted = convert_pdf(
-        resolved.pdf, mode=inp.marker_mode, ocr=inp.ocr,
+        resolved.pdf, mode=inp.marker_mode,
+        ocr=configured_ocr if inp.ocr is None else inp.ocr,
         vlm=configured_vlm if inp.vlm is None else inp.vlm,
     )
     summary = summarize(inp.summary_agent, converted.markdown, inp, ctx)
