@@ -7,25 +7,28 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 
 from mem.db import connect
 from mem.vectors import _load, delete_vectors
 
-INDEX_SCHEMA_VERSION = 1
+INDEX_SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entities (
   id TEXT PRIMARY KEY, category TEXT NOT NULL, slug TEXT NOT NULL UNIQUE,
-  path TEXT NOT NULL, title TEXT NOT NULL, project TEXT, status TEXT,
+  path TEXT NOT NULL, title TEXT NOT NULL, projects TEXT NOT NULL DEFAULT '[]',
+  project_key TEXT, status TEXT, outcome TEXT, estimated_gpu_hours REAL,
+  estimated_impact TEXT,
   tags TEXT NOT NULL DEFAULT '[]',
   created TEXT NOT NULL, updated TEXT NOT NULL,
   frontmatter TEXT NOT NULL,
   revision TEXT NOT NULL, mtime REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_entities_category ON entities(category);
-CREATE INDEX IF NOT EXISTS idx_entities_project ON entities(project);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_project_key
+  ON entities(project_key) WHERE project_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS relations (
   source TEXT NOT NULL,            -- entity id
   target TEXT,                     -- resolved entity id, NULL if unresolved
@@ -56,8 +59,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
 );
 """
 _TABLES = ("entities", "meta", "relations", "blocks_fts", "blocks", "artifacts")
-_COLS = ("id", "category", "slug", "path", "title", "project", "status", "tags",
-         "created", "updated", "frontmatter", "revision", "mtime")
+_COLS = (
+    "id", "category", "slug", "path", "title", "projects", "project_key", "status",
+    "outcome", "estimated_gpu_hours", "estimated_impact", "tags", "created", "updated",
+    "frontmatter", "revision", "mtime",
+)
 
 
 class EntityRow(BaseModel):
@@ -66,14 +72,32 @@ class EntityRow(BaseModel):
     slug: str
     path: str
     title: str
-    project: str | None = None
+    projects: list[str] = []
+    project_key: str | None = None
     status: str | None = None
+    outcome: str | None = None
+    estimated_gpu_hours: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    estimated_impact: str | None = None
     tags: list[str] = []
     created: str
     updated: str
     frontmatter: dict[str, Any] = {}
     revision: str
     mtime: float
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_project(cls, data):
+        if isinstance(data, dict):
+            data = dict(data)
+            legacy = data.pop("project", None)
+            if "projects" not in data and legacy is not None:
+                data["projects"] = [legacy]
+        return data
+
+    @property
+    def project(self) -> str | None:
+        return self.projects[0] if self.projects else None
 
 
 def wipe_index(conn: sqlite3.Connection) -> None:
@@ -89,6 +113,8 @@ def wipe_index(conn: sqlite3.Connection) -> None:
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
         (str(INDEX_SCHEMA_VERSION),),
     )
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('requires_full_sync', '1')")
     conn.commit()
 
 
@@ -101,9 +127,25 @@ def open_index(path: Path | str) -> sqlite3.Connection:
     return conn
 
 
+def requires_full_sync(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = 'requires_full_sync'").fetchone()
+    return row is not None and row["value"] == "1"
+
+
+def mark_full_sync_complete(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('requires_full_sync', '0') "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    conn.commit()
+
+
 def upsert_entity(conn: sqlite3.Connection, row: EntityRow) -> None:
-    values = {**row.model_dump(exclude={"tags", "frontmatter"}),
-              "tags": json.dumps(row.tags), "frontmatter": json.dumps(row.frontmatter)}
+    values = {
+        **row.model_dump(exclude={"projects", "tags", "frontmatter"}),
+        "projects": json.dumps(row.projects), "tags": json.dumps(row.tags),
+        "frontmatter": json.dumps(row.frontmatter),
+    }
     cols, params = ", ".join(_COLS), ", ".join(f":{c}" for c in _COLS)
     updates = ", ".join(f"{c}=excluded.{c}" for c in _COLS if c != "id")
     conn.execute(
@@ -115,6 +157,7 @@ def upsert_entity(conn: sqlite3.Connection, row: EntityRow) -> None:
 
 def _from_row(r: sqlite3.Row) -> EntityRow:
     d = dict(r)
+    d["projects"] = json.loads(d["projects"])
     d["tags"], d["frontmatter"] = json.loads(d["tags"]), json.loads(d["frontmatter"])
     return EntityRow(**d)
 

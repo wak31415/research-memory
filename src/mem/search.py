@@ -75,8 +75,10 @@ def _filter_clause(conn, f: SearchFilters, now: datetime) -> tuple[str, list]:
     for tag in f.tags:  # AND: every named tag must be present in the JSON array
         where.append("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
         p.append(tag)
-    if not f.all_projects and f.project is not None:  # exact project; project-less stays visible
-        where.append("(project = ? OR project IS NULL)")
+    if not f.all_projects and f.project is not None:  # any membership; project-less stays visible
+        where.append(
+            "(EXISTS (SELECT 1 FROM json_each(projects) WHERE value = ?) "
+            "OR json_array_length(projects) = 0)")
         p.append(f.project)
     if f.status is not None:
         where.append("status = ?")

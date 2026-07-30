@@ -174,6 +174,29 @@ def test_service_persists_cursor_only_after_successful_batch(tmp_path):
         service.close()
 
 
+def test_service_discards_stale_cursor_when_derived_index_is_empty(tmp_path):
+    class Backend:
+        cursors = []
+
+        def scan(self, cursor=None):
+            self.cursors.append(cursor)
+            return ScanBatch([], cursor="fresh", complete_snapshot=False)
+
+    service = MemService(tmp_path / "vault", embedder=None, plugins=False)
+    backend = Backend()
+    service.storage = backend
+    cursor_path = service.vault.mem_dir() / "cursors" / "file.cursor"
+    service.vault.atomic_write(cursor_path, "stale")
+    try:
+        service.sync()
+        assert backend.cursors == [None]
+        assert cursor_path.read_text() == "fresh"
+        service.sync()
+        assert backend.cursors == [None, "fresh"]
+    finally:
+        service.close()
+
+
 def test_backend_sync_reindexes_changed_artifact_store_revision(vault, index_conn):
     from mem.storage import LocalArtifactStore
 
@@ -231,6 +254,17 @@ def test_duplicate_id_first_by_path_wins(vault, index_conn):
     report = sync_vault(vault, index_conn)
     assert len(report.errors) == 1 and "papers/zzz.md" in report.errors[0]
     assert report.added == ["papers/aaa.md"] and get_entity(index_conn, "01D").title == "First"
+
+
+def test_duplicate_project_key_is_contained_during_external_sync(vault, index_conn):
+    extra = "project_key: castle\n"
+    we(vault, "projects/a.md", id="01A", category="project", title="First", extra=extra)
+    we(vault, "projects/b.md", id="01B", category="project", title="Second", extra=extra)
+    report = sync_vault(vault, index_conn)
+    assert report.added == ["projects/a.md"]
+    assert len(report.errors) == 1 and "projects/b.md" in report.errors[0]
+    assert get_entity(index_conn, "01A").project_key == "castle"
+    assert get_entity(index_conn, "01B") is None
 
 
 def test_bad_files_are_contained_and_scan_continues(vault, index_conn):
