@@ -312,11 +312,8 @@ Install the pack into the new repo and print the exact command used, so the
 user has a record:
 
 ```bash
-npx skills add <owner>/research-memory --all
+npx skills add wak31415/research-memory --all
 ```
-
-Substitute the actual GitHub owner of this pack's repository — check its
-`origin` remote, or ask if it isn't obvious.
 
 ## What not to do
 

@@ -8,13 +8,18 @@ The skills are agent-agnostic.
 
 ## Install
 
+From the research project you want the skills in:
+
 ```bash
-npx skills add <owner>/research-memory --all      # any of ~27 agents
+npx skills add wak31415/research-memory --all
 ```
 
-Or link the pack into whichever directory your agent reads — `.agents/skills`
-project-wide, `~/.agents/skills` globally, `~/.gemini/config/skills` for
-Antigravity.
+Add `-g` to install for every project at once — that also avoids having to know
+each agent's global skills directory, which differs per agent and is not
+consistently documented. `npx skills update` pulls in later changes.
+
+See the [repository README](../README.md#agent-skills) for linking a clone
+directly, which keeps every project current with a single `git pull`.
 
 ## Invoking
 
