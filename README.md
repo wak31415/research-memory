@@ -323,9 +323,29 @@ token used by the HTTP API.
 
 [`skills/`](skills/README.md) ships a pack of agent skills that structure a
 research project on top of mem — ideation, literature, coding, experimentation,
-and writing — with the memory contract each stage must satisfy. The pack works
-with Claude Code, Codex, and Gemini/Antigravity from one canonical source;
-`.claude/skills/` and `.agents/skills/` are symlink farms pointing into it.
+and writing — with the memory contract each stage must satisfy. They work with
+Claude Code, Codex, and Gemini/Antigravity.
+
+The skills belong in the research project you are working on, not here. Install
+them from that project's directory:
+
+```bash
+npx skills add wak31415/research-memory --all
+```
+
+`--all` takes every skill for every agent it detects; drop it to pick
+interactively. `-g` installs once for every project rather than the current
+one, which also avoids having to know each agent's global directory. Re-run
+`npx skills update` to pull in later changes.
+
+To follow this repository directly instead, clone it once and link the pack in.
+A `git pull` then refreshes every project that points at it:
+
+```bash
+git clone https://github.com/wak31415/research-memory ~/src/research-memory
+ln -s ~/src/research-memory/skills .agents/skills   # Codex, Gemini, Antigravity
+ln -s ../.agents/skills .claude/skills              # Claude Code reads only this
+```
 
 ## Development
 

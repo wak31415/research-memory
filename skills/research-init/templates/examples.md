@@ -1,6 +1,6 @@
 # Examples
 
-Real-world code examples for the four working principles in `CLAUDE.md`. Each
+Real-world code examples for the four working principles in `AGENTS.md`. Each
 example shows what LLMs commonly do wrong and how to fix it. Adapted from
 [multica-ai/andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpathy-skills).
 
