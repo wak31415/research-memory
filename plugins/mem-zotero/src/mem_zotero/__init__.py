@@ -80,7 +80,14 @@ def _webdav(settings: dict) -> ZoteroWebDAV:
 def handle(payload: dict, ctx) -> None:
     """Write-path event handler: validate cheaply, then hand the filing to a job.
     No network and no entity write happen here -- a synchronous write would re-enter
-    the single-writer lock; the event bus logs any raise as this handler's outcome."""
+    the single-writer lock; the event bus logs any raise as this handler's outcome.
+
+    A vault with no [plugin.zotero] table at all means Zotero filing was never
+    opted into -- silently no-op rather than raising on every paper.ingested. A
+    table that IS present but missing/broken keys is a configuration mistake and
+    must keep raising loudly (see _secrets)."""
+    if not ctx.secrets.configured:
+        return
     if not payload.get("paper_id"):
         raise MemError("paper.ingested payload missing required 'paper_id'")
     _secrets(ctx)  # fail loud on the event before enqueuing an unfileable job

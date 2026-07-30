@@ -71,8 +71,9 @@ def load_plugins(registry: PluginRegistry, group: str = "mem.plugins") -> list[s
 
 
 class _Secrets:  # a plugin's [plugin.<name>] config table plus a process-env helper
-    def __init__(self, table: dict):
+    def __init__(self, table: dict, configured: bool):
         self._table = table
+        self.configured = configured  # True iff the vault declares a [plugin.<name>] table
 
     def get(self, key: str, default: Any = None) -> Any:
         return self._table.get(key, default)
@@ -116,4 +117,5 @@ class PluginContext:
 
     @property
     def secrets(self) -> _Secrets:
-        return _Secrets(self._service.vault.config.plugin.get(self.name, {}))
+        plugin_config = self._service.vault.config.plugin
+        return _Secrets(plugin_config.get(self.name, {}), self.name in plugin_config)

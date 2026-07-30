@@ -116,6 +116,22 @@ def test_missing_secrets_logs_error_leaves_paper_unchanged(tmp_path, monkeypatch
         assert "zotero" not in h.service.read(paper_id).frontmatter
 
 
+def test_unconfigured_vault_silently_skips_filing(tmp_path, monkeypatch, caplog):
+    """A vault with no [plugin.zotero] table at all (the default from Vault.init)
+    must not raise, enqueue a job, or log a warning -- this is "not configured",
+    distinct from the "configured but broken" case above."""
+    monkeypatch.setattr(mem_zotero, "plugin_transport", httpx.MockTransport(_boom))
+    with caplog.at_level("WARNING"), _harness(tmp_path, None) as h:
+        paper_id = _save_paper(h)
+        h.emit("paper.ingested", {"paper_id": paper_id, "title": "A Paper"})  # must not raise
+        h.run_jobs()  # nothing was enqueued -- the handler returned before enqueue
+        ingested = [e for e in h.service.events.recent() if e["name"] == "paper.ingested"]
+        assert ingested and ingested[0]["handler"] == "zotero.file"
+        assert ingested[0]["outcome"] == "ok"  # not an error outcome
+        assert "zotero" not in h.service.read(paper_id).frontmatter
+    assert not caplog.records  # no traceback noise for the unconfigured case
+
+
 def test_job_reads_pdf_artifact_bytes(tmp_path, monkeypatch):
     calls = []
 
