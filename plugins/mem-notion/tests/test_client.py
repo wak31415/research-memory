@@ -110,3 +110,72 @@ def test_proactively_spaces_requests_at_three_per_second():
 
     assert calls == pytest.approx([0.0, 1 / 3, 2 / 3, 1.0])
     assert clock.waits == pytest.approx([1 / 3, 1 / 3, 1 / 3])
+
+
+def test_default_timeout_survives_a_large_page_create():
+    """httpx defaults to 5s; a paper's converted Markdown routinely exceeds it."""
+    client = NotionClient("token")
+
+    assert client._client.timeout.read >= 60
+    assert NotionClient("token", timeout=7.5)._client.timeout.read == 7.5
+
+
+def _counting_client(response_or_raise):
+    calls = []
+    clock = FakeClock()
+
+    def handler(request):
+        calls.append(request)
+        return response_or_raise()
+
+    return calls, clock, NotionClient(
+        "secret",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=clock.sleep,
+        clock=clock,
+        max_retries=3,
+    )
+
+
+def test_a_create_is_never_retried_after_a_timeout_or_server_error():
+    """Notion may already have applied a POST that timed out; retrying duplicates it."""
+    def timeout():
+        raise httpx.ReadTimeout("slow")
+
+    calls, _, client = _counting_client(timeout)
+    with pytest.raises(httpx.ReadTimeout):
+        client.request("POST", "pages", json={})
+    assert len(calls) == 1
+
+    calls, _, client = _counting_client(lambda: httpx.Response(502))
+    with pytest.raises(httpx.HTTPStatusError):
+        client.request("POST", "views", json={})
+    assert len(calls) == 1
+
+
+def test_rate_limiting_is_still_retried_for_creates():
+    """429 means Notion rejected the request outright, so nothing was created."""
+    responses = [httpx.Response(429, headers={"Retry-After": "0"}), httpx.Response(200, json={})]
+    calls, _, client = _counting_client(lambda: responses.pop(0))
+
+    assert client.request("POST", "pages", json={}).status_code == 200
+    assert len(calls) == 2
+
+
+def test_reads_and_deletes_still_retry_transport_errors_and_server_errors():
+    attempts = {"n": 0}
+
+    def flaky():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise httpx.ReadTimeout("transient")
+        return httpx.Response(200, json={})
+
+    calls, _, client = _counting_client(flaky)
+    assert client.request("get", "users/me").status_code == 200
+    assert len(calls) == 2
+
+    responses = [httpx.Response(503), httpx.Response(200, json={})]
+    calls, _, client = _counting_client(lambda: responses.pop(0))
+    assert client.request("DELETE", "blocks/abc").status_code == 200
+    assert len(calls) == 2

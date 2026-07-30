@@ -10,6 +10,16 @@ import httpx
 
 API_VERSION = "2026-03-11"
 
+# httpx defaults to 5s, which a page create carrying a converted paper's
+# Markdown (tens of thousands of characters) routinely exceeds. Creates are not
+# idempotent, so a premature timeout risks duplicating a page on retry.
+DEFAULT_TIMEOUT = 120.0
+
+# Creates (POST pages/databases/views, PATCH block children) are not idempotent:
+# replaying one Notion already applied duplicates the resource. Only methods
+# that can be repeated without adding anything are retried on timeouts and 5xx.
+REPLAYABLE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
+
 
 class NotionClient:
     def __init__(
@@ -22,10 +32,11 @@ class NotionClient:
         clock: Callable[[], float] = time.monotonic,
         requests_per_second: float = 3.0,
         max_retries: int = 5,
+        timeout: float = DEFAULT_TIMEOUT,
     ):
         if requests_per_second <= 0:
             raise ValueError("requests_per_second must be positive")
-        self._client = client or httpx.Client()
+        self._client = client or httpx.Client(timeout=timeout)
         self.base_url = base_url.rstrip("/")
         self.sleep = sleep
         self.clock = clock
@@ -50,6 +61,8 @@ class NotionClient:
             self._last_request_at = max(target, self.clock())
 
     def request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        method = method.upper()
+        replayable = method in REPLAYABLE_METHODS
         delay = 0.5
         for attempt in range(self.max_retries + 1):
             self._throttle()
@@ -58,12 +71,17 @@ class NotionClient:
                     method, f"{self.base_url}/{path.lstrip('/')}", headers=self.headers, **kwargs
                 )
             except httpx.TransportError:
-                if attempt == self.max_retries:
+                # Notion may have applied a create whose response never arrived.
+                if attempt == self.max_retries or not replayable:
                     raise
                 self.sleep(delay)
                 delay = min(delay * 2, 8.0)
                 continue
-            retryable = response.status_code == 429 or response.status_code >= 500
+            # 429 means the request was rejected outright, so replaying it is
+            # safe for any method. A 5xx may have been applied server-side.
+            retryable = response.status_code == 429 or (
+                response.status_code >= 500 and replayable
+            )
             if not retryable or attempt == self.max_retries:
                 response.raise_for_status()
                 return response
