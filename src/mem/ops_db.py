@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, nam
   payload TEXT NOT NULL DEFAULT '{}', handler TEXT, outcome TEXT);
 CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, type TEXT NOT NULL,
   payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'done', 'failed')),
-  attempts INTEGER NOT NULL DEFAULT 0, run_after TEXT);
+  attempts INTEGER NOT NULL DEFAULT 0, run_after TEXT, last_error TEXT);
 CREATE TABLE IF NOT EXISTS job_results (job_id INTEGER PRIMARY KEY, result TEXT NOT NULL,
   FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, op TEXT NOT NULL, key TEXT NOT NULL,
@@ -52,9 +52,19 @@ def wipe_ops(conn: sqlite3.Connection) -> None:
                  (str(OPS_SCHEMA_VERSION),))
     conn.commit()
 
+def _migrate_jobs_last_error(conn: sqlite3.Connection) -> None:
+    """Idempotent in-place migration for pre-existing vaults: add jobs.last_error
+    without the destructive full-table wipe a schema_version bump would trigger.
+    Additive-only column changes belong here, not behind the version gate."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+    if "last_error" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN last_error TEXT")
+        conn.commit()
+
 def open_ops(path: Path | str) -> sqlite3.Connection:
     conn = connect(path)
     conn.executescript(_SCHEMA)
+    _migrate_jobs_last_error(conn)
     # Seed on cold start so a fresh (or ":memory:") db reads as version-matched,
     # not as a mismatch -- the loud wipe below must fire only on a genuine change.
     conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",

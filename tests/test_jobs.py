@@ -27,7 +27,8 @@ def q():
 
 
 def _st(q, jid):
-    return q.ops.execute("SELECT status, attempts, run_after FROM jobs WHERE id=?", (jid,)).fetchone()
+    return q.ops.execute("SELECT status, attempts, run_after, last_error FROM jobs WHERE id=?",
+                         (jid,)).fetchone()
 
 
 def test_enqueue_runs_handlers_in_fifo_order_marks_done_then_drains(q):
@@ -83,8 +84,11 @@ def test_failure_backs_off_is_not_yet_due_then_fails_on_third_attempt(q):
         q.ops.execute("UPDATE jobs SET run_after=NULL WHERE id=?", (jid,))
         q.ops.commit()
     assert q.run_once() is True  # third attempt -> permanent failure
-    assert _st(q, jid)["status"] == "failed" and _st(q, jid)["attempts"] == MAX_ATTEMPTS
-    assert q.get(jid)["result"] is None
+    failed = _st(q, jid)
+    assert failed["status"] == "failed" and failed["attempts"] == MAX_ATTEMPTS
+    assert "RuntimeError" in failed["last_error"] and "nope" in failed["last_error"]
+    # a failed job still exposes no result, only the diagnostic
+    assert q.get(jid)["result"] is None and "RuntimeError" in q.get(jid)["last_error"]
     q.retry(jid)  # failed -> queued, attempts and backoff reset from the top
     reset = _st(q, jid)
     assert reset["status"] == "queued" and reset["attempts"] == 0 and reset["run_after"] is None
@@ -94,8 +98,32 @@ def test_unknown_type_fails_immediately_with_message(q, caplog):
     jid = q.enqueue("mystery", {})
     with caplog.at_level(logging.WARNING):
         assert q.run_once() is True
-    assert _st(q, jid)["status"] == "failed"
+    failed = _st(q, jid)
+    assert failed["status"] == "failed"
     assert "no handler" in caplog.text and "mystery" in caplog.text
+    assert "mystery" in failed["last_error"]
+
+
+def test_last_error_cleared_after_transient_failure_then_success(q):
+    calls = {"n": 0}
+
+    def flaky(p):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient boom")
+
+    q.register("flaky", flaky)
+    jid = q.enqueue("flaky", {})
+    assert q.run_once() is True  # first attempt fails, backs off, error recorded
+    backed_off = _st(q, jid)
+    assert backed_off["status"] == "queued"
+    assert "RuntimeError" in backed_off["last_error"] and "transient boom" in backed_off["last_error"]
+
+    q.ops.execute("UPDATE jobs SET run_after=NULL WHERE id=?", (jid,))
+    q.ops.commit()
+    assert q.run_once() is True  # second attempt succeeds
+    done = _st(q, jid)
+    assert done["status"] == "done" and done["last_error"] is None
 
 
 def test_idempotent_enqueue_replays_same_id_and_conflicts_on_change(q):

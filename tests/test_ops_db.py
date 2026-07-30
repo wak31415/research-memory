@@ -1,5 +1,6 @@
 import json
 import logging
+import sqlite3
 
 import pytest
 
@@ -34,6 +35,44 @@ def test_fresh_open_seeds_version_silently_and_keeps_data_on_reopen(tmp_path, ca
         conn2 = open_ops(path)  # reopen: must not warn, must not lose data
     assert not [r for r in caplog.records if r.name == "mem.ops_db"]
     assert get_head(conn2, "01A")["revision"] == "rev1"
+
+def test_open_ops_migrates_jobs_last_error_column_in_place(tmp_path, caplog):
+    # Hand-build a pre-migration ops.db: correct schema_version, but the jobs
+    # table predates the last_error column. This must NOT trip the version-gate
+    # wipe -- only an additive ALTER TABLE -- so oplog/entity_heads/jobs data
+    # from before the migration all survive untouched.
+    path = tmp_path / "ops.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+                 (str(OPS_SCHEMA_VERSION),))
+    conn.execute("CREATE TABLE entity_heads (entity_id TEXT PRIMARY KEY, path TEXT NOT NULL, "
+                 "revision TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    conn.execute("INSERT INTO entity_heads VALUES ('01A', 'papers/x.md', 'rev1', 't')")
+    conn.execute("CREATE TABLE oplog (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, actor TEXT NOT NULL, "
+                 "op TEXT NOT NULL, entity_id TEXT, before_revision TEXT, after_revision TEXT, "
+                 "detail TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL)")
+    conn.execute("INSERT INTO oplog (ts, actor, op, state) VALUES ('t', 'user', 'entity.create', 'applied')")
+    conn.execute(  # pre-migration jobs table: no last_error column
+        "CREATE TABLE jobs (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, type TEXT NOT NULL, "
+        "payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
+        "run_after TEXT)")
+    conn.execute("INSERT INTO jobs (ts, type, payload, status, attempts) VALUES "
+                 "('t', 'x', '{}', 'failed', 3)")
+    conn.commit()
+    conn.close()
+
+    with caplog.at_level(logging.WARNING):
+        reopened = open_ops(path)
+
+    assert not [r for r in caplog.records if r.name == "mem.ops_db"]  # additive migration, no wipe
+    cols = {r["name"] for r in reopened.execute("PRAGMA table_info(jobs)")}
+    assert "last_error" in cols
+    job = reopened.execute("SELECT type, status, attempts FROM jobs").fetchone()
+    assert job["type"] == "x" and job["status"] == "failed" and job["attempts"] == 3
+    assert get_head(reopened, "01A")["revision"] == "rev1"
+    assert pending_ops(reopened) == []  # the seeded row was 'applied', not 'pending'
+    assert reopened.execute("SELECT COUNT(*) FROM oplog").fetchone()[0] == 1
 
 def test_schema_version_mismatch_wipes_loudly(tmp_path, caplog):
     path = tmp_path / "ops.db"
