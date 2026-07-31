@@ -1357,3 +1357,18 @@ def test_unwrapping_keeps_isolated_upload_images_on_their_own_line():
     body = '<span id="a"></span>![](notion-upload://u1)\ntrailing prose\n'
     rendered = _unwrap_paragraphs(_isolate_upload_images(body))
     assert "![](notion-upload://u1)" in rendered.splitlines()
+
+
+def test_deliberate_hard_breaks_survive_unwrapping():
+    """Two trailing spaces and a trailing backslash are Markdown's only ways to
+    ask for a line break. Reflowing them would discard the one thing the author
+    was explicit about -- an address or a verse would collapse into a run-on."""
+    spaces = _unwrap_paragraphs("Ada Lovelace  \n12 Mayfair  \nLondon\n")
+    assert spaces.splitlines() == ["Ada Lovelace  ", "12 Mayfair  ", "London"]
+
+    backslash = _unwrap_paragraphs("First line\\\nsecond line\n")
+    assert backslash.splitlines() == ["First line\\", "second line"]
+
+    # a wrapped paragraph next to them is still rejoined
+    mixed = _unwrap_paragraphs("Signed,  \nprose that wraps\nonto two lines.\n")
+    assert mixed.splitlines() == ["Signed,  ", "prose that wraps onto two lines."]

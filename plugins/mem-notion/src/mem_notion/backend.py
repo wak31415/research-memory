@@ -175,6 +175,7 @@ _STANDALONE_IMAGE = re.compile(r"^!\[[^\]]*\]\([^)\s]+\)$")
 # markers, so they keep their own lines.
 _ONE_LINE_BLOCK = re.compile(r"^(?:#{1,6}\s|\||>|<|-{3,}$|\*{3,}$|_{3,}$)")
 _LIST_ITEM = re.compile(r"^(?:[-*+]\s|\d+[.)]\s)")
+_HARD_BREAK = re.compile(r"(?:  +|\\)$")
 
 
 def _unwrap_paragraphs(markdown: str) -> str:
@@ -219,7 +220,13 @@ def _unwrap_paragraphs(markdown: str) -> str:
             continue
         if _LIST_ITEM.match(stripped):
             flush()  # a new item ends the previous one, then absorbs its own wrap
-        run.append(stripped)
+        hard = _HARD_BREAK.search(line)
+        # Two trailing spaces or a trailing backslash are the only ways Markdown
+        # spells a deliberate line break. Reflowing those would discard the one
+        # thing the author was explicit about, so honour them and end the run.
+        run.append(stripped + ("  " if hard and not stripped.endswith("\\") else ""))
+        if hard:
+            flush()
     flush()
     return "\n".join(out) + ("\n" if markdown.endswith("\n") else "")
 
