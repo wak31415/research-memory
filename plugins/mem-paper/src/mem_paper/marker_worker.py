@@ -16,12 +16,18 @@ def marker_config(mode: str | None, ocr: bool | None) -> dict:
     never set: it would route Marker to its default cloud `GoogleGeminiService`.
     mem-paper only ever runs Marker's local models, and "balanced" *is* the
     local VLM layout/OCR path.
+
+    Fast mode pins `pdftext_workers=1` to keep text extraction single-process
+    inside the job worker. Marker's `--disable_multiprocessing` CLI flag is only
+    sugar for exactly this (`marker/config/parser.py` maps it to
+    `pdftext_workers = 1`); as a raw converter config key it is inert, since
+    `PdfProvider` reads `pdftext_workers` and nothing reads the flag.
     """
     config: dict = {"output_format": "markdown"}
     if mode is not None:
         config["mode"] = mode
     if mode == "fast":
-        config["disable_multiprocessing"] = True
+        config["pdftext_workers"] = 1
     if ocr is True:
         config["force_ocr"] = True
     elif ocr is False:
