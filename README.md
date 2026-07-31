@@ -89,6 +89,20 @@ mem search "hierarchical memory" --project pyramid-vidmem
 mem list experiment --project pyramid-vidmem
 ```
 
+Writes that can lose content — replace, `edit`, `link`, and `forget` — are
+revision-guarded, so they take the revision `save` and `read` print:
+
+```bash
+mem read hierarchical-memory-improves-recall   # ... rev 8162e3da13d6
+mem edit hierarchical-memory-improves-recall --replace "flat" "hierarchical" \
+  --if-revision 8162e3da13d6
+mem forget hierarchical-memory-improves-recall --if-revision <revision>
+```
+
+The full 64-character revision works too; anything shorter than the printed 12
+characters, or a revision that is no longer current, is refused and writes
+nothing.
+
 `mem serve` binds to `127.0.0.1:6363` by default. Run it from a service manager
 for long-lived use, and point clients at it with `MEM_URL`.
 

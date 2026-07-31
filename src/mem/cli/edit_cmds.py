@@ -6,7 +6,7 @@ from pathlib import Path
 import typer
 
 from mem.cli.client import CliError, cli_guard
-from mem.cli.verbs import _call, _q
+from mem.cli.verbs import _call, _q, _rev
 from mem.config import load_config
 
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")  # name/folder/status tokens: safe to splice into TOML
@@ -19,7 +19,7 @@ def edit(ctx: typer.Context, id: str = typer.Argument(...),
     old, new = replace
     headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
                     "Idempotency-Key": idempotency_key})
-    _call(ctx, "PATCH", f"/entities/{id}", lambda d: f"{d['id']} rev {d['revision'][:12]}",
+    _call(ctx, "PATCH", f"/entities/{id}", lambda d: f"{d['id']} rev {_rev(d['revision'])}",
           json_body={"old_string": old, "new_string": new}, headers=headers)
 
 @cli_guard
@@ -30,7 +30,7 @@ def link(ctx: typer.Context, a: str = typer.Argument(...), b: str = typer.Argume
          idempotency_key: str = typer.Option(None, "--idempotency-key")) -> None:
     headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
                     "Idempotency-Key": idempotency_key})
-    _call(ctx, "POST", "/relations", lambda d: f"{d['id']} rev {d['revision'][:12]}",
+    _call(ctx, "POST", "/relations", lambda d: f"{d['id']} rev {_rev(d['revision'])}",
           json_body={"source": a, "target": b, "type": type, "remove": remove}, headers=headers)
 
 @cli_guard

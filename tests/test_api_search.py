@@ -83,7 +83,7 @@ def test_relations_stale_if_match_is_412(client):
     a = _create(client, title="Source")
     b = _create(client, title="Target")
     r = client.post("/relations", json={"source": a["id"], "target": b["id"]},
-                    headers={"If-Match": '"deadbeef"'})
+                    headers={"If-Match": '"' + "deadbeef" * 8 + '"'})
     assert r.status_code == 412
 
 def test_relations_missing_if_match_is_428(client):

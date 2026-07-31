@@ -25,7 +25,7 @@ from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
 from mem.entity import (KNOWN_FIELDS, ArtifactDecl, Entity, Provenance, Relation,
                         apply_entity_to_document, entity_from_document, format_ts)
-from mem.errors import MemError, NotFoundError, RevisionMismatchError
+from mem.errors import MemError, NotFoundError
 from mem.events import EventBus
 from mem.frontmatter import parse_document, render_document
 from mem.idempotency import run_idempotent
@@ -39,7 +39,7 @@ from mem.ops_db import (delete_head, log_search, mark_op, open_ops, pending_ops,
                         record_op, set_head, set_op_after_revision)
 from mem.plugins.registry import PluginContext, PluginRegistry, load_plugins
 from mem.reconcile import absorb_external, heal_pending
-from mem.revision import compute_revision
+from mem.revision import check_revision, compute_revision
 from mem.search import Locator, SearchFilters, SearchResult, _filter_clause, search as run_search
 from mem.slugs import unique_slug
 from mem.storage import (FileStorageBackend, InlineAsset, open_artifact_store,
@@ -326,8 +326,7 @@ class MemService:
         else:
             if if_revision is None:
                 raise MemError("--if-revision is required to replace")
-            if before != if_revision:
-                raise RevisionMismatchError(if_revision, before)  # nothing written
+            check_revision(if_revision, before)  # nothing written on mismatch
             if category is not None and category != entity.category:
                 raise MemError(f"cannot change category of '{entity.id}'")
             if title is not _UNSET:
@@ -385,8 +384,7 @@ class MemService:
             path = self.vault.root / row.path
             stored = self.storage.read(row.path)
             current, before = stored.content or "", stored.revision
-            if before != if_revision:
-                raise RevisionMismatchError(if_revision, before)  # before any matching
+            check_revision(if_revision, before)  # checked before any matching
             doc = parse_document(current)
             entity = entity_from_document(doc)
             entity.body = apply_patch(entity.body, old_string, new_string, path=row.path)
@@ -425,8 +423,7 @@ class MemService:
             path = self.vault.root / row.path
             stored = self.storage.read(row.path)
             current, before = stored.content or "", stored.revision
-            if before != if_revision:
-                raise RevisionMismatchError(if_revision, before)  # nothing written
+            check_revision(if_revision, before)  # nothing written on mismatch
             doc = parse_document(current)
             entity = entity_from_document(doc)
             rel = Relation(type=reltype, target=target_row.id)
@@ -473,8 +470,7 @@ class MemService:
             if row is None:
                 raise NotFoundError(f"entity '{id_or_slug}' not found")
             before = self.storage.read(row.path).revision
-            if before != if_revision:
-                raise RevisionMismatchError(if_revision, before)  # nothing deleted
+            check_revision(if_revision, before)  # nothing deleted on mismatch
             op_id = record_op(self.ops, actor=actor, op="entity.forget", entity_id=row.id,
                               before_revision=before, detail={"path": row.path, "slug": row.slug})
             try:
@@ -731,8 +727,7 @@ class MemService:
             path = self.vault.root / row.path
             stored = self.storage.read(row.path)
             current, before = stored.content or "", stored.revision
-            if before != if_revision:
-                raise RevisionMismatchError(if_revision, before)  # nothing written
+            check_revision(if_revision, before)  # nothing written on mismatch
             if content is not None and art_path is None:
                 raise MemError("artifact bytes require a vault-relative path")
             if content is not None:  # bytes land BEFORE the manifest (readers never see a partial)
@@ -787,8 +782,7 @@ class MemService:
             current = self.storage.read(row.path)
             if if_revision is None:
                 raise MemError("--if-revision is required to include an image")
-            if current.revision != if_revision:
-                raise RevisionMismatchError(if_revision, current.revision)
+            check_revision(if_revision, current.revision)
             asset = self.storage.put_inline_asset(row.path, name, content, media_type)
             markdown = f"![{alt}]({asset.markdown_url})"
             return self._write_existing(
