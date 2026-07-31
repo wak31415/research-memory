@@ -1,7 +1,8 @@
 import httpx
 import pytest
+from mem.errors import PermanentJobError
 
-from mem_notion.client import API_VERSION, NotionClient
+from mem_notion.client import API_VERSION, NotionBlockedError, NotionClient
 
 
 class FakeClock:
@@ -178,4 +179,71 @@ def test_reads_and_deletes_still_retry_transport_errors_and_server_errors():
     responses = [httpx.Response(503), httpx.Response(200, json={})]
     calls, _, client = _counting_client(lambda: responses.pop(0))
     assert client.request("DELETE", "blocks/abc").status_code == 200
+    assert len(calls) == 2
+
+
+# Trimmed from a real api.notion.com WAF rejection (public block page, no secrets).
+CLOUDFLARE_BLOCK = (
+    '<!DOCTYPE html><html lang="en-US"><head>'
+    "<title>Attention Required! | Cloudflare</title></head><body>"
+    '<div id="cf-error-details" class="cf-error-details-wrapper">'
+    '<h1 data-translate="block_headline">Sorry, you have been blocked</h1>'
+    '<h2 class="cf-subheadline">You are unable to access notion.com</h2>'
+    "<p>This website is using a security service to protect itself from online "
+    "attacks. The action you just performed triggered the security solution.</p>"
+    '</div><div class="cf-footer-item">Ray ID: <strong>a23e5d581be2d649</strong>'
+    "</div></body></html>"
+)
+
+
+def _blocked(status: int = 403) -> httpx.Response:
+    return httpx.Response(
+        status,
+        headers={
+            "content-type": "text/html; charset=UTF-8",
+            "server": "cloudflare",
+            "cf-ray": "a23e5d581be2d649-IAD",
+            "Retry-After": "0",
+        },
+        text=CLOUDFLARE_BLOCK,
+    )
+
+
+def test_a_cloudflare_html_block_is_named_as_such_and_never_retried():
+    """The WAF in front of file_uploads/*/send scores the raw multipart body and
+    403s attack-shaped scientific text. The body is a Cloudflare HTML page, not
+    Notion's JSON error envelope, and the same bytes block again (#108)."""
+    calls, _, client = _counting_client(_blocked)
+
+    with pytest.raises(NotionBlockedError) as caught:
+        client.request("POST", "file_uploads/abc/send", files={"file": ("t.txt", b"x")})
+
+    message = str(caught.value)
+    assert isinstance(caught.value, PermanentJobError)
+    assert "Cloudflare" in message and "not a Notion API error" in message
+    assert "file_uploads/abc/send" in message
+    assert "a23e5d581be2d649-IAD" in message
+    assert "Sorry, you have been blocked" in message
+    assert "<html" not in message and len(message) < 600
+    assert len(calls) == 1
+
+
+def test_a_real_notion_json_error_is_left_alone():
+    """Only a non-JSON edge response is a Cloudflare block; Notion's own 4xx keeps
+    raising httpx.HTTPStatusError, so existing handling is unchanged."""
+    calls, _, client = _counting_client(
+        lambda: httpx.Response(403, json={"object": "error", "code": "restricted_resource"})
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.request("GET", "pages/abc")
+    assert len(calls) == 1
+
+
+def test_cloudflare_rate_limiting_still_retries():
+    """A 429 is transient however it is dressed; only 4xx rejections are permanent."""
+    responses = [_blocked(429), httpx.Response(200, json={})]
+    calls, _, client = _counting_client(lambda: responses.pop(0))
+
+    assert client.request("POST", "file_uploads", json={}).status_code == 200
     assert len(calls) == 2
