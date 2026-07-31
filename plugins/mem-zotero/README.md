@@ -38,7 +38,7 @@ Then add a `[plugin.zotero]` table to your vault's `.mem/config.toml`:
 | key | required | meaning |
 | --- | --- | --- |
 | `api_key_env` | yes (for web writes) | name of the environment variable holding your Zotero API key — the plugin reads the key via this indirection, never from config directly |
-| `library_id` | yes (for web writes) | your numeric Zotero user (or group) library id |
+| `library_id` | yes (for web writes) | your Zotero user (or group) library id — **numeric**, e.g. `"1234567"`. It is shown at [zotero.org/settings/keys](https://www.zotero.org/settings/keys) as *"Your userID for use in API calls"* (a group's id is the number in its group URL). Your Zotero **username** is not a library id: it sits next to the key on that page, but filing with it only produces opaque `400`s, so a non-numeric value is rejected as a misconfiguration up front |
 | `default_collection` | no (default `"mem"`) | collection new items are filed into when the ingest payload doesn't specify one |
 | `pdf_attachment_backend` | no (default `"zotero"`) | where the PDF copy attached to Zotero is stored: `"zotero"` or `"webdav"` |
 | `webdav_url_env` | for WebDAV | environment variable containing the same parent WebDAV URL configured in Zotero; `/zotero` is appended when absent |
@@ -72,6 +72,13 @@ webdav_auth = "basic"
 The three WebDAV settings name environment variables; credentials are never
 stored in `config.toml`. WebDAV attachment syncing is supported by Zotero only
 for personal libraries. Group-library attachments must use Zotero File Storage.
+
+When Zotero rejects a filing job with a client error (`403` from an invalid or
+read-only key, `404` from a library the key cannot see, `400` from a malformed
+request), the job fails on its first attempt with the diagnostic preserved in
+`mem jobs show <id>` — replaying it would only produce the same answer. Server
+errors, rate limits, and network failures keep their normal retry-with-backoff,
+and `mem jobs retry <id>` re-runs a job once the config is fixed.
 
 Create the API key at [zotero.org/settings/keys](https://www.zotero.org/settings/keys)
 with **library read/write** access (write access is required — this

@@ -25,6 +25,12 @@ api_key_env = "ZOTERO_KEY_UNSET"
 library_id = "9999"
 """
 
+USERNAME_CONFIG = """\
+[plugin.zotero]
+api_key_env = "ZOTERO_KEY_TEST"
+library_id = "some-username"
+"""
+
 
 class RecordingZotero:
     """A MockTransport handler faking api.zotero.org and recording every request."""
@@ -116,6 +122,30 @@ def test_missing_secrets_logs_error_leaves_paper_unchanged(tmp_path, monkeypatch
         assert "zotero" not in h.service.read(paper_id).frontmatter
 
 
+def test_username_as_library_id_is_rejected_before_anything_is_enqueued(tmp_path, monkeypatch):
+    """A Zotero username in library_id (it sits next to the API key on the settings
+    page) yields opaque 400s at run time -- reject it as a misconfiguration instead."""
+    monkeypatch.setenv("ZOTERO_KEY_TEST", "secret-key")
+    monkeypatch.setattr(mem_zotero, "plugin_transport", httpx.MockTransport(_boom))
+    with _harness(tmp_path, USERNAME_CONFIG) as h:
+        paper_id = _save_paper(h)
+        h.emit("paper.ingested", {"paper_id": paper_id, "title": "A Paper"})  # must not raise
+        assert h.service.jobs.list() == []  # never enqueued an unfileable job
+        ingested = [e for e in h.service.events.recent() if e["name"] == "paper.ingested"]
+        assert ingested and ingested[0]["outcome"].startswith("error:")
+        assert "zotero.org/settings/keys" in ingested[0]["outcome"]  # where the numeric id is
+
+
+def test_non_numeric_library_id_names_the_numeric_id_and_the_bad_value():
+    ctx = SimpleNamespace(secrets=SimpleNamespace(
+        get=lambda key, default=None: {"api_key_env": "KEY",
+                                       "library_id": "some-username"}.get(key, default),
+        env=lambda key: "secret"))
+    with pytest.raises(MemError, match="zotero.org/settings/keys") as caught:
+        mem_zotero._secrets(ctx)
+    assert "some-username" in str(caught.value)  # library ids are not secret; name the value
+
+
 def test_unconfigured_vault_silently_skips_filing(tmp_path, monkeypatch, caplog):
     """A vault with no [plugin.zotero] table at all (the default from Vault.init)
     must not raise, enqueue a job, or log a warning -- this is "not configured",
@@ -165,7 +195,7 @@ def test_job_reads_pdf_artifact_bytes(tmp_path, monkeypatch):
     ctx = SimpleNamespace(
         secrets=SimpleNamespace(
             get=lambda key, default=None: {
-                "api_key_env": "KEY", "library_id": "LIB",
+                "api_key_env": "KEY", "library_id": "9999",
             }.get(key, default),
             env=lambda key: "secret",
         ),
@@ -210,7 +240,7 @@ def test_job_can_copy_artifact_pdf_to_zotero_webdav(tmp_path, monkeypatch):
         frontmatter={"artifacts": [{"id": "source-pdf", "uri": "artifact:pdf"}]},
     )
     settings = {
-        "api_key_env": "KEY", "library_id": "LIB",
+        "api_key_env": "KEY", "library_id": "9999",
         "pdf_attachment_backend": "webdav",
         "webdav_url_env": "DAV_URL", "webdav_username_env": "DAV_USER",
         "webdav_password_env": "DAV_PASSWORD",
@@ -268,6 +298,49 @@ def test_retry_after_partial_failure_does_not_duplicate_untitled_item(tmp_path, 
         h.run_jobs()  # attempt 2: succeeds -- and must reuse the first item
         assert len(zot.created_articles()) == 1, "retry created a duplicate Zotero item"
         assert h.service.read(paper_id).frontmatter["zotero"]["key"] == "NEWKEY1"
+
+
+class RejectingZotero(RecordingZotero):
+    """Answers every call 403 -- a revoked key, or a library this key cannot write."""
+
+    def __init__(self, status: int = 403):
+        super().__init__(existing=None)
+        self.status = status
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append((request.method, request.url.path, None))
+        return httpx.Response(self.status, json={"error": "Forbidden"})
+
+
+def test_client_error_fails_the_job_at_once_instead_of_burning_its_retries(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("ZOTERO_KEY_TEST", "secret-key")
+    zot = RejectingZotero()
+    monkeypatch.setattr(mem_zotero, "plugin_transport", httpx.MockTransport(zot))
+    with _harness(tmp_path, CONFIG) as h:
+        paper_id = _save_paper(h)
+        h.emit("paper.ingested", {"paper_id": paper_id, "title": "A Paper"})
+        h.run_jobs()
+        job = h.service.jobs.list()[0]
+        assert job["status"] == "failed" and job["attempts"] == 1  # not requeued twice more
+        assert "403" in job["last_error"] and "api_key_env" in job["last_error"]
+        assert "HTTPStatusError" in job["last_error"]  # original diagnostic preserved
+        calls = len(zot.requests)
+        h.service.jobs.ops.execute("UPDATE jobs SET run_after=NULL")
+        h.service.jobs.ops.commit()
+        h.run_jobs()  # failed stays failed -> no further Zotero traffic
+        assert len(zot.requests) == calls
+
+
+@pytest.mark.parametrize("status,permanent", [
+    (400, True), (403, True), (404, True),  # bad request / bad key / wrong library
+    (408, False), (429, False), (500, False), (503, False),  # come back later
+])
+def test_only_client_errors_that_can_never_succeed_are_permanent(status, permanent):
+    request = httpx.Request("GET", "https://api.zotero.org/users/9999/items")
+    exc = httpx.HTTPStatusError(
+        "boom", request=request, response=httpx.Response(status, request=request))
+    assert (mem_zotero._permanent(exc) is not None) is permanent
 
 
 def test_webdav_backend_requires_indirected_credentials():
