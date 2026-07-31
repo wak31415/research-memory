@@ -376,7 +376,7 @@ migrations and a backup/restore procedure begin at 1.0 (issue #5). Tables:
 - `oplog` — operation intent and outcome: ts, actor, op, entity id,
   before/after revision, request detail, state.
 - `events` — append-only emitted events and handler outcomes.
-- `jobs` — FIFO queue: type, payload, status, attempts, run_after.
+- `jobs` — work queue: type, payload, status, attempts, run_after, lane.
 - `idempotency` — caller scope, operation, key, request hash, state, response.
 - `search_log` — every query: params, legs, fused ranking, results.
 
@@ -483,15 +483,24 @@ is possible). Per-handler delivery tracking, dead-lettering, and
 
 ### Jobs
 
-A plain FIFO `jobs` table with retry-with-backoff, processed by one global
+A `jobs` table with retry-with-backoff, processed by one global
 worker — which also naturally serializes heavy marker ingestion. Handlers
 enqueue via context (`ctx.jobs.enqueue("paper.ingest", {...})`);
 `mem jobs retry` re-runs a failed job. Submission uses the core idempotency
 contract. A handler that knows a retry cannot help — an upstream 4xx, a
 misconfiguration — raises `mem.errors.PermanentJobError` (`from` the original
 error, so the diagnostic is kept) and the queue fails the job on that attempt
-instead of backing off. Named lanes and per-lane concurrency are deferred until
-a second job type needs isolation (issue).
+instead of backing off.
+
+Ordering is FIFO **within a lane**, round robin **across** lanes: the worker
+takes the smallest lane ordered after the one it served last, wrapping around
+when there is none, and skips lanes with nothing due. A job's lane is
+`enqueue(lane=...)` when given, else the payload's `project`, else the job
+type — so two agents working different projects take turns instead of one
+agent's bulk batch (or bulk `mem jobs retry --failed`, which resurrects low ids
+straight to the head of an id-ordered queue) starving the other for hours. One
+lane behaves exactly like the old global FIFO. Per-lane *concurrency* remains
+deferred: one worker still runs one job at a time.
 
 No cron/scheduling in v1.
 
@@ -703,7 +712,7 @@ In v1:
 - Immutable-id typed relations with directional, bounded recursive traversal.
 - Separate `index.db` (rebuildable) and `ops.db` (durable;
   schema-version gate pre-1.0, migrations at 1.0): op log, search log,
-  events, idempotency records, and FIFO jobs.
+  events, idempotency records, and lane-fair jobs.
 - Plugin system: entry points, transport-neutral Pydantic action registry,
   context, install flow, and testing harness.
 - First-party mem-zotero, mem-paper, and mem-notion workspace packages under
