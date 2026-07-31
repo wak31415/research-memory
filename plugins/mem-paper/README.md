@@ -58,11 +58,13 @@ If none is set, `mem-paper` passes no mode and Marker picks by device:
 `balanced` on CUDA, `fast` on CPU/MPS. Any other value is rejected with a
 `MemError` before conversion starts.
 
-Digest mode `none` keeps ingestion
-fully non-AI. `subscription` returns `research-digest-paper <paper-id>` after
-artifacts are readable. `api` validates its provider, model, and key before conversion,
-then queues `paper.digest.generate` after artifacts are attached. API digest
-failure does not remove the ingested paper.
+### Digest
+
+Digest mode `none` keeps ingestion fully non-AI. `subscription` returns
+`research-digest-paper <paper-id>` after artifacts are readable. `api`
+validates its provider, model, and key before conversion, then queues
+`paper.digest.generate` after artifacts are attached. API digest failure does
+not remove the ingested paper.
 
 Marker OCR is off by default: `disable_ocr` is set unless configuration or the
 per-ingest `ocr` input explicitly enables it. This keeps `paper.ingest` from
