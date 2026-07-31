@@ -87,4 +87,18 @@ def test_local_missing_sentence_transformers_raises_with_install_hint(monkeypatc
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)
     with pytest.raises(MemError) as exc_info:
         get_embedder("local:bge-small-en-v1.5")
-    assert "mem[embed]" in str(exc_info.value)
+    message = str(exc_info.value)
+    assert "uv sync --extra embed" in message
+    assert "uv tool install 'mem-research[embed]'" in message
+
+
+def test_local_install_hint_names_real_distribution_and_uv(monkeypatch):
+    """`mem` is an unrelated PyPI project: our distribution is `mem-research`,
+    and the documented install flows are uv-based, not pip (issue #84).
+    """
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    with pytest.raises(MemError) as exc_info:
+        get_embedder("local:bge-small-en-v1.5")
+    message = str(exc_info.value)
+    assert "mem[embed]" not in message
+    assert "pip install" not in message
