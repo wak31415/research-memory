@@ -13,11 +13,11 @@ class FrontmatterError(MemError):
 class RevisionMismatchError(MemError):
     """A conditional write named a revision that is no longer current."""
 
-    def __init__(self, expected: str, actual: str):
+    def __init__(self, expected: str, actual: str, message: str | None = None):
         self.expected = expected
         self.actual = actual
         super().__init__(
-            f"revision mismatch: expected {expected}, current is {actual}"
+            message or f"revision mismatch: expected {expected}, current is {actual}"
         )
 
 class StorageConflictError(RevisionMismatchError):

@@ -310,6 +310,12 @@ current revision** — patch, full replacement, link changes, and deletion
 (`If-Match` in HTTP, `--if-revision` elsewhere); mismatch returns HTTP 412
 and does not write. This is the service-side form of the read-before-edit
 rule agents already follow, so a well-behaved caller pays nothing extra.
+The named revision may be the full digest or, git-style, a leading prefix of
+at least 12 characters — exactly the width human-facing output prints, so a
+displayed revision round-trips. A prefix is never ambiguous (there is one
+current revision to compare against), a shorter value is refused with 412
+naming the minimum, and any non-prefix still fails; the compare-and-swap
+token handed to storage remains the full current revision.
 Two deliberate exemptions: **create** (nothing to precondition; the
 idempotency key guards duplicate creation) and **append** (cannot clobber
 existing content by construction, keeping blind quick-capture — e.g.

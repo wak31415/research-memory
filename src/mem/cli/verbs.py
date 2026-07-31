@@ -9,8 +9,13 @@ from pathlib import Path
 import typer
 
 from mem.cli.client import CliError, api_client, cli_guard, request
+from mem.revision import REVISION_PREFIX_MIN
 
 _OMIT: object = object()  # body not sent -> server keep-on-replace / empty-on-create
+
+def _rev(revision: str) -> str:
+    """Print exactly the shortest prefix the server accepts back, so it round-trips."""
+    return revision[:REVISION_PREFIX_MIN]
 
 def _call(ctx, method, path, human, **kw):
     from mem.cli.main import out
@@ -41,9 +46,9 @@ def _read_human(d):
         ctx = "".join(f"\n  ~ {s['text']}" for s in d.get("context") or [])
         return f"{loc['entity_id']}/{loc['artifact_id']}#{b['block_id']}\n{b['text']}{ctx}"
     if "media_type" in d:
-        return f"{d['path']} ({d['media_type']}) rev {d['revision'][:12]}\n{d['text']}"
+        return f"{d['path']} ({d['media_type']}) rev {_rev(d['revision'])}\n{d['text']}"
     links = "".join(f"\nlink: {e['type']} -> {e['target']}" for e in d.get("links") or [])
-    return (f"{d['id']} {d['category']}/{d['slug']} rev {d['revision'][:12]}\n"
+    return (f"{d['id']} {d['category']}/{d['slug']} rev {_rev(d['revision'])}\n"
             f"{d['title']}{links}\n\n{d['body']}")
 
 @cli_guard
@@ -97,7 +102,7 @@ def save(ctx: typer.Context, category: str = typer.Option(None, "--category"),
             raise CliError(1, f"invalid --fields JSON: {exc}") from exc
     headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
                     "Idempotency-Key": idempotency_key})
-    _call(ctx, "POST", "/entities", lambda d: f"{d['id']} {d['slug']} rev {d['revision'][:12]}",
+    _call(ctx, "POST", "/entities", lambda d: f"{d['id']} {d['slug']} rev {_rev(d['revision'])}",
           json_body=payload, headers=headers)
 
 
@@ -113,7 +118,7 @@ def project_add(ctx: typer.Context, key: str = typer.Argument(...),
     if message is not None:
         payload["body"] = message
     headers = _q(**{"Idempotency-Key": idempotency_key})
-    _call(ctx, "POST", "/entities", lambda d: f"{d['id']} {d['slug']} rev {d['revision'][:12]}",
+    _call(ctx, "POST", "/entities", lambda d: f"{d['id']} {d['slug']} rev {_rev(d['revision'])}",
           json_body=payload, headers=headers)
 
 @cli_guard

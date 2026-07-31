@@ -80,7 +80,7 @@ def test_stale_if_revision_writes_nothing(svc):
     eid, _ = _entity(svc)
     with pytest.raises(RevisionMismatchError):
         svc.attach_artifact(eid, artifact=DECL, content=b"data\n",
-                            blocks_content=BLOCKS, if_revision="deadbeef")
+                            blocks_content=BLOCKS, if_revision="deadbeef" * 8)
     assert not (svc.vault.root / "_fulltext/att.txt").exists()
     assert not (svc.vault.root / "_fulltext/att.blocks.jsonl").exists()
     assert _op_count(svc) == 0

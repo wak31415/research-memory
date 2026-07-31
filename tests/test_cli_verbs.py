@@ -57,7 +57,7 @@ def test_save_replace_keeps_omitted_body_then_append(service):
 def test_save_stale_revision_exits_1_with_mismatch(service):
     d = _js("-m", "x")
     r = runner.invoke(app, ["save", "--category", "paper", "--title", "T",
-                            "--id", d["id"], "--if-revision", "deadbeef", "-m", "y"])
+                            "--id", d["id"], "--if-revision", "deadbeef" * 8, "-m", "y"])
     assert r.exit_code == 1 and "revision mismatch" in r.output
 
 def test_save_uses_context_project(service, tmp_path):

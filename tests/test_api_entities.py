@@ -32,9 +32,27 @@ def test_replace_stale_if_match_412_and_file_untouched(client, service):
     path = service.vault.root / data["path"]
     snapshot = path.read_bytes()
     r = client.post("/entities", json={"id": data["id"], "body": "new\n"},
-                    headers={"If-Match": '"deadbeef"'})
+                    headers={"If-Match": '"' + "deadbeef" * 8 + '"'})
     assert r.status_code == 412
     assert path.read_bytes() == snapshot  # nothing written
+
+def test_printed_revision_prefix_round_trips_through_if_match(client):
+    data = _create(client, body="a\n").json()
+    short = data["revision"][:12]  # exactly what save/read print
+    patched = client.patch(f"/entities/{data['id']}", json={"old_string": "a", "new_string": "z"},
+                           headers={"If-Match": f'"{short}"'})
+    assert patched.status_code == 200
+    gone = client.delete(f"/entities/{data['id']}",
+                         headers={"If-Match": f'"{patched.json()["revision"][:12]}"'})
+    assert gone.status_code == 200 and gone.json()["deleted"] is True
+
+def test_if_match_prefix_under_the_minimum_is_412_and_names_the_minimum(client, service):
+    data = _create(client, body="a\n").json()
+    snapshot = (service.vault.root / data["path"]).read_bytes()
+    r = client.delete(f"/entities/{data['id']}",
+                      headers={"If-Match": f'"{data["revision"][:4]}"'})
+    assert r.status_code == 412 and "too short" in r.json()["detail"] and "12" in r.json()["detail"]
+    assert (service.vault.root / data["path"]).read_bytes() == snapshot  # nothing deleted
 
 def test_conditional_writes_require_if_match_428(client):
     eid = _create(client, body="a\n").json()["id"]
