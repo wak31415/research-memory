@@ -10,7 +10,7 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 from mem.db import connect
-from mem.vectors import _load, delete_vectors
+from mem.vectors import _load, delete_vectors, load_extension
 
 INDEX_SCHEMA_VERSION = 2
 
@@ -120,6 +120,11 @@ def wipe_index(conn: sqlite3.Connection) -> None:
 
 def open_index(path: Path | str) -> sqlite3.Connection:
     conn = connect(path)
+    # Register vec0 up front, before any statement opens a transaction: index.db is shared
+    # by several long-lived connections (request service, sync-runner service, job worker),
+    # and any of them may create the `vectors` table. Loading per connection at open time
+    # is what lets every other connection read that table -- not just the one that wrote it.
+    load_extension(conn)
     conn.executescript(_SCHEMA)
     row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     if row is None or row["value"] != str(INDEX_SCHEMA_VERSION):

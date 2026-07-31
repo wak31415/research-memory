@@ -1,6 +1,7 @@
 """sqlite-vec vector leg: a lazily-created ``vec0`` table (width depends on the embedder, so
 kept out of the static schema) of one embedding per block rowid, model id stamped per row.
 """
+import logging
 import sqlite3
 import struct
 
@@ -9,6 +10,8 @@ from pydantic import BaseModel
 
 from mem.embed import Embedder
 from mem.errors import MemError
+
+logger = logging.getLogger(__name__)
 
 
 class VectorHit(BaseModel):
@@ -36,6 +39,19 @@ def _load(conn: sqlite3.Connection) -> None:
         conn.enable_load_extension(False)
     except (AttributeError, sqlite3.OperationalError) as exc:
         raise MemError(f"sqlite-vec extension could not load: {exc}") from exc
+
+def load_extension(conn: sqlite3.Connection) -> bool:
+    """Best-effort ``_load`` for connection setup: whether vec0 is registered must be a
+    property of the connection, not of whoever happened to create the ``vectors`` table --
+    otherwise a reader opened before another connection created it hits 'no such module:
+    vec0'. A build that cannot load extensions at all degrades to keyword-only instead of
+    failing the open; the vec0 operations themselves still raise."""
+    try:
+        _load(conn)
+        return True
+    except MemError as exc:
+        logger.warning("sqlite-vec unavailable; this connection is keyword-only: %s", exc)
+        return False
 
 def ensure_vec_table(conn: sqlite3.Connection, dims: int) -> None:
     """Create ``vectors`` at ``dims`` if absent; a different existing width drops + recreates."""

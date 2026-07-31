@@ -10,6 +10,7 @@ from mem.index_db import (
     open_index,
     upsert_entity,
 )
+from mem.vectors import ensure_vec_table
 
 ROW = EntityRow(
     id="01A", category="paper", slug="attention", path="papers/attention.md",
@@ -69,3 +70,13 @@ def test_schema_version_mismatch_wipes_and_recreates(tmp_path):
     assert all_entities(conn2) == []
     ver = conn2.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
     assert ver == str(INDEX_SCHEMA_VERSION)
+
+
+def test_open_index_registers_vec0_before_any_vectors_table_exists(tmp_path):
+    """vec0 is a property of the connection, not of whoever created the table: a
+    connection opened while the index was keyword-only must still read ``vectors``
+    once another connection (the sync-runner service) creates it."""
+    path = tmp_path / "index.db"
+    early = open_index(path)                 # opened before any vectors table exists
+    ensure_vec_table(open_index(path), 8)    # a second connection creates it later
+    assert early.execute("SELECT COUNT(*) FROM vectors").fetchone()[0] == 0
