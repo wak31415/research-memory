@@ -31,7 +31,12 @@ from .markdown_regions import (
     render_project_narrative,
 )
 from .project_mapping import project_page_maps
-from .property_codecs import decode_managed_fields, encode_managed_fields
+from .property_codecs import (
+    decode_managed_fields,
+    encode_managed_fields,
+    property_text,
+    rich_text,
+)
 from .schema import (
     BASE_PROPERTIES,
     HIDDEN_PROPERTIES,
@@ -275,35 +280,8 @@ def _split_paper_page(body: str) -> tuple[str, str | None, str | None] | None:
     return digest, sections.get("Full text"), sections.get("Figures")
 
 
-def rich_text(value: object) -> dict[str, Any]:
-    text = "" if value is None else str(value)
-    return {
-        "rich_text": [
-            {"text": {"content": text[index : index + 2000]}}
-            for index in range(0, len(text), 2000)
-        ]
-    }
-
-
 def date_value(value: object) -> dict[str, Any]:
     return {"date": {"start": str(value)} if value is not None else None}
-
-
-def _property_text(prop: Mapping[str, Any]) -> str:
-    kind = str(prop.get("type") or next(
-        (name for name in ("rich_text", "title", "select", "date") if name in prop), ""
-    ))
-    value = prop.get(kind)
-    if kind in {"rich_text", "title"}:
-        return "".join(
-            item.get("plain_text") or item.get("text", {}).get("content", "")
-            for item in value or []
-        )
-    if kind == "select":
-        return str((value or {}).get("name", ""))
-    if kind == "date":
-        return str((value or {}).get("start", ""))
-    return ""
 
 
 def convert_property(prop: Mapping[str, Any], desired: Mapping[str, Any]) -> dict | None:
@@ -311,7 +289,7 @@ def convert_property(prop: Mapping[str, Any], desired: Mapping[str, Any]) -> dic
     target = next(iter(desired))
     if prop.get("type") == target:
         return {target: prop.get(target)}
-    text = _property_text(prop)
+    text = property_text(prop)
     if target == "rich_text":
         return rich_text(text)
     if target == "title" and text:
@@ -472,7 +450,7 @@ class NotionStorageBackend:
             return None
         props = page.get("properties", {})
         try:
-            manifest = json.loads(self._plain_text(props.get("Mem Manifest", {})))
+            manifest = json.loads(property_text(props.get("Mem Manifest", {})))
             ref = manifest["_mem_ref"]
         except (KeyError, json.JSONDecodeError):
             return None
@@ -485,7 +463,7 @@ class NotionStorageBackend:
             return None
         self.state["pages"][ref] = {
             "page_id": page_id,
-            "revision": self._plain_text(props.get("Revision", {})),
+            "revision": property_text(props.get("Revision", {})),
             "category": category,
             "entity_id": manifest.get("id"),
             "properties": props,
@@ -727,7 +705,7 @@ class NotionStorageBackend:
             return {}
         pages = {}
         for page in self.client.paginate("POST", f"data_sources/{source_id}/query"):
-            key = self._plain_text(dict(page.get("properties", {}).get("Project Key", {})))
+            key = property_text(page.get("properties", {}).get("Project Key", {}))
             if key:
                 pages[key] = str(page["id"])
         return pages
@@ -1631,7 +1609,7 @@ class NotionStorageBackend:
     ) -> str:
         if ref is not None:
             markdown = self._restore_upload_refs(markdown, ref)
-        manifest_text = self._plain_text(dict(properties.get("Mem Manifest", {})))
+        manifest_text = property_text(properties.get("Mem Manifest", {}))
         legacy = parse_document(markdown) if markdown.startswith(("---\n", "---\r\n")) else None
         if not manifest_text:
             if legacy is not None:
@@ -1644,8 +1622,8 @@ class NotionStorageBackend:
         if legacy is not None:
             fields = {**dict(legacy.frontmatter), **fields}
         fields.pop("_mem_ref", None)
-        fields["id"] = self._plain_text(dict(properties.get("Mem ID", {}))) or fields.get("id")
-        fields["title"] = self._plain_text(dict(properties.get("Title", {}))) or fields.get("title")
+        fields["id"] = property_text(properties.get("Mem ID", {})) or fields.get("id")
+        fields["title"] = property_text(properties.get("Title", {})) or fields.get("title")
         category = str(fields.get("category", ""))
         _, project_keys_by_page = self._project_page_maps()
         try:
@@ -1671,18 +1649,18 @@ class NotionStorageBackend:
             fields["tags"] = tags
         else:
             fields.pop("tags", None)
-        authors = self._plain_text(dict(properties.get("Authors", {})))
+        authors = property_text(properties.get("Authors", {}))
         if authors:
             fields["authors"] = [item.strip() for item in authors.splitlines() if item.strip()]
         else:
             fields.pop("authors", None)
         for field, prop_name in (("status", "Status"), ("created", "Created"),
                                  ("updated", "Updated")):
-            value = _property_text(properties.get(prop_name, {}))
+            value = property_text(properties.get(prop_name, {}))
             if value:
                 fields[field] = value
-        writer = self._plain_text(dict(properties.get("Writer", {})))
-        source = self._plain_text(dict(properties.get("Source", {})))
+        writer = property_text(properties.get("Writer", {}))
+        source = property_text(properties.get("Source", {}))
         if writer or source:
             fields["provenance"] = {
                 key: value for key, value in (("writer", writer), ("source", source)) if value
@@ -1717,15 +1695,6 @@ class NotionStorageBackend:
             ) + "\n"
         return render_document(new_document(fields, body))
 
-    @staticmethod
-    def _plain_text(prop: dict[str, Any]) -> str:
-        kind = prop.get("type") or ("title" if "title" in prop else "rich_text")
-        items = prop.get(kind, [])
-        return "".join(
-            item.get("plain_text") or item.get("text", {}).get("content", "")
-            for item in items
-        )
-
     def _page_id(self, ref: str) -> str:
         try:
             return self.state["pages"][ref]["page_id"]
@@ -1750,13 +1719,13 @@ class NotionStorageBackend:
         for category, source_id in self.state["categories"].items():
             for page in self.client.paginate("POST", f"data_sources/{source_id}/query"):
                 props = page.get("properties", {})
-                manifest_text = self._plain_text(props.get("Mem Manifest", {}))
+                manifest_text = property_text(props.get("Mem Manifest", {}))
                 try:
                     manifest = json.loads(manifest_text)
                     ref = manifest["_mem_ref"]
                 except (KeyError, json.JSONDecodeError):
                     continue
-                rev = self._plain_text(props.get("Revision", {}))
+                rev = property_text(props.get("Revision", {}))
                 known = self.state["pages"].get(ref, {})
                 edited = page.get("last_edited_time", "")
                 known.update(
