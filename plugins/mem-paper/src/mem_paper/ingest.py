@@ -11,12 +11,18 @@ from mem.entity import ArtifactDecl
 from mem.errors import MemError
 
 from mem_paper.blocks import blocks_jsonl
-from mem_paper.content import paper_body
+from mem_paper.content import current_digest, paper_body
 from mem_paper.digest import digest_config
-from mem_paper.models import PaperIngestInput, PaperIngestOutput
+from mem_paper.models import MARKER_MODES, PaperIngestInput, PaperIngestOutput
 from mem_paper.sources import resolve_source
 from mem_paper.summary import summarize
 from mem_paper.worker import convert_pdf
+
+
+CORE_ARTIFACT_IDS = frozenset({"source-pdf", "full-text", "blocks"})
+# Written by the save that opens an ingest: an attempt can die anywhere after it,
+# so the field must not look like a state the pipeline decided.
+DIGEST_PENDING = "pending"
 
 
 def _norm(value: str | None) -> str | None:
@@ -26,6 +32,51 @@ def _norm(value: str | None) -> str | None:
 def _paper_fields(entity) -> dict[str, Any]:
     value = entity.frontmatter.get("paper", {})
     return value if isinstance(value, dict) else {}
+
+
+def _fully_ingested(entity) -> bool:
+    """True when a previous attempt attached this paper's whole core artifact set.
+
+    The core artifacts attach last, so their presence also means every figure
+    landed. Anything less is a partial attempt whose unstored conversion output is
+    gone, so the retry must redo the work instead of deduping against it.
+    """
+    declared = entity.frontmatter.get("artifacts", [])
+    declared = declared if isinstance(declared, list) else []
+    return CORE_ARTIFACT_IDS <= {a.get("id") for a in declared if isinstance(a, dict)}
+
+
+def _finalize_digest(ctx, paper_id: str, digest: dict[str, Any], *,
+                     has_digest: bool) -> tuple[str, int | None, str | None]:
+    """Decide, persist, and report the digest state against the CURRENT config.
+
+    Every path ends here -- fresh ingest, resumed attempt, duplicate -- so no paper
+    keeps the pending marker or a status its config disagrees with. States that
+    already own work stand: re-queueing would run the model twice.
+    """
+    current = ctx.entities.read(paper_id)
+    status = _paper_fields(current).get("digest_status")
+    job_id = next_action = None
+    if has_digest:
+        decided = "complete"
+    elif status in {"complete", "failed"}:
+        decided = status
+    elif digest["mode"] == "subscription":
+        decided = "action_required"
+        next_action = f"research-digest-paper {paper_id}"  # skill name; agents add their own prefix
+    elif digest["mode"] == "api":
+        decided = "queued"
+        if status != "queued":  # an already-queued paper owns a digest job
+            job_id = ctx.jobs.enqueue("action.paper.digest.generate", {"paper_id": paper_id})
+    else:
+        decided = "disabled"
+    if decided != status:
+        ctx.entities.save(
+            id=current.id, if_revision=current.revision,
+            set_fields={"paper": {**_paper_fields(current), "digest_status": decided}},
+            actor="paper",
+        )
+    return decided, job_id, next_action
 
 
 def _find_existing(ctx, doi: str | None, arxiv_id: str | None,
@@ -39,6 +90,27 @@ def _find_existing(ctx, doi: str | None, arxiv_id: str | None,
         for entity in entities:
             if _norm(_paper_fields(entity).get(key)) == wanted:
                 return entity
+    return None
+
+
+def _marker_mode(inp: PaperIngestInput, marker: dict[str, Any]) -> str | None:
+    """Resolve Marker's layout mode; None defers to Marker's device default.
+
+    First setting wins: per-ingest `marker_mode`, per-ingest `vlm`, configured
+    `mode`, configured `vlm`. `vlm` is a shorthand for the LOCAL VLM path
+    (`balanced`) versus the lightweight CPU path (`fast`) — never a cloud LLM.
+    """
+    def vlm_mode(flag):
+        return None if flag is None else ("balanced" if flag else "fast")
+
+    for value in (inp.marker_mode, vlm_mode(inp.vlm),
+                  marker.get("mode"), vlm_mode(marker.get("vlm"))):
+        if value is None:
+            continue
+        if value not in MARKER_MODES:
+            raise MemError(
+                f"unknown Marker mode {value!r}; use one of {', '.join(MARKER_MODES)}")
+        return value
     return None
 
 
@@ -99,30 +171,35 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
     pdf_hash = hashlib.sha256(resolved.pdf).hexdigest()
     existing = _find_existing(ctx, resolved.doi, resolved.arxiv_id, pdf_hash)
     title = inp.title or resolved.title or f"Paper {pdf_hash[:8]}"
-    if existing is not None and not inp.force:
+    if existing is not None and not inp.force and _fully_ingested(existing):
+        # Nothing was lost, so never re-convert: settle the digest state and report it.
+        digest_status, digest_job_id, next_action = _finalize_digest(
+            ctx, existing.id, digest, has_digest=False)
         output = PaperIngestOutput(
             paper_id=existing.id, title=existing.title,
             doi=resolved.doi, arxiv_id=resolved.arxiv_id, collection=inp.collection,
-            digest_status=_paper_fields(existing).get("digest_status", "disabled"),
+            digest_status=digest_status, digest_job_id=digest_job_id, next_action=next_action,
         )
         ctx.events.emit("paper.ingested", output.model_dump())
         return output
 
     secrets = getattr(ctx, "secrets", None)
     marker = secrets.get("marker", {}) if secrets is not None else {}
-    marker = marker or {}
-    configured_vlm = marker.get("vlm", False) if isinstance(marker, dict) else False
-    configured_ocr = marker.get("ocr", False) if isinstance(marker, dict) else False
+    marker = marker if isinstance(marker, dict) else {}
+    configured_ocr = marker.get("ocr", False)
     converted = convert_pdf(
-        resolved.pdf, mode=inp.marker_mode,
+        resolved.pdf, mode=_marker_mode(inp, marker),
         ocr=configured_ocr if inp.ocr is None else inp.ocr,
-        vlm=configured_vlm if inp.vlm is None else inp.vlm,
     )
     summary = summarize(inp.summary_agent, converted.markdown, inp, ctx)
-    canonical_body = paper_body(converted.markdown, digest=summary or "")
+    # Resuming/forcing rebuilds the body from this conversion: carry the digest over.
+    digest_text = summary or (current_digest(existing.body) if existing is not None else "")
+    canonical_body = paper_body(converted.markdown, digest=digest_text)
     paper_fields = {
+        # Keep what other actors added to the namespace (bibtex, citation_key, venue).
+        **(_paper_fields(existing) if existing is not None else {}),
         "doi": resolved.doi, "arxiv_id": resolved.arxiv_id, "pdf_sha256": pdf_hash,
-        "source_url": resolved.source_url, "digest_status": "complete" if summary else "disabled",
+        "source_url": resolved.source_url, "digest_status": DIGEST_PENDING,
     }
     authors = inp.authors if inp.authors is not None else resolved.authors
     set_fields = {"paper": paper_fields, "authors": authors}
@@ -149,7 +226,7 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
     )
     rendered_body = paper_body(
         _rewrite_figure_refs(converted.markdown, presentation_urls),
-        digest=summary or "", figures=figure_blocks,
+        digest=digest_text, figures=figure_blocks,
     )
     if rendered_body != canonical_body:
         # Uploading the figures above can move the entity's revision on its own:
@@ -172,7 +249,7 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
         store, f"{prefix}full-text.md", converted.markdown.encode(),
         "text/markdown").model_copy(
             update={"id": "full-text", "role": "full-text", "blocks": blocks.uri})
-    artifacts = [pdf, full_text, blocks]
+    artifacts = []
     for name, content in converted.figures.items():
         media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
         artifacts.append(
@@ -181,6 +258,9 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
                         "role": "figure"}
             )
         )
+    # The core set attaches LAST: _fully_ingested reads it as the sentinel for a
+    # finished ingest, so it must not appear until the figures already have.
+    artifacts += [blocks, full_text, pdf]
     # Rendering the figures can settle the stored page somewhere the write that
     # triggered it could not predict, so start the attach chain from what the
     # store reports now rather than from the revision that write handed back.
@@ -189,26 +269,8 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
         attached = ctx.artifacts.attach(saved.id, artifact=artifact, if_revision=revision,
                                         actor="paper")
         revision = attached.revision
-    digest_status = "complete" if summary else "disabled"
-    digest_job_id = None
-    next_action = None
-    if summary is None and digest["mode"] == "subscription":
-        digest_status = "action_required"
-        next_action = f"research-digest-paper {saved.id}"  # skill name; agents add their own prefix
-    elif summary is None and digest["mode"] == "api":
-        digest_status = "queued"
-        digest_job_id = ctx.jobs.enqueue(
-            "action.paper.digest.generate", {"paper_id": saved.id}
-        )
-    if digest_status != paper_fields["digest_status"]:
-        current = ctx.entities.read(saved.id)
-        ctx.entities.save(
-            id=current.id, if_revision=current.revision,
-            set_fields={
-                "paper": {**_paper_fields(current), "digest_status": digest_status}
-            },
-            actor="paper",
-        )
+    digest_status, digest_job_id, next_action = _finalize_digest(
+        ctx, saved.id, digest, has_digest=bool(digest_text))
     output = PaperIngestOutput(
         paper_id=saved.id, title=title, doi=resolved.doi, arxiv_id=resolved.arxiv_id,
         collection=inp.collection, digest_status=digest_status,

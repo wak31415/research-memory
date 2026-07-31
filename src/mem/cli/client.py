@@ -85,6 +85,11 @@ def api_client(settings: Settings) -> httpx.Client:
         base_url=settings.url, headers=headers, timeout=timeout, **override
     )
 
+# 428 = a conditional write arrived without a revision. The server's detail speaks
+# HTTP ("If-Match"), so the CLI names its own flag and where a revision comes from.
+_IF_MATCH_HINT = ("\nhint: pass --if-revision <revision>; "
+                  "get the current one from 'mem read <id>'")
+
 def _detail(resp: httpx.Response) -> str:
     """``{"detail": ...}`` for handled errors; ``{"error": ..., "request_id": ...}`` for
     an unhandled 500 -- render the id so it can be matched to the server-side traceback."""
@@ -108,7 +113,8 @@ def request(client: httpx.Client, method: str, path: str, *, json_body=None,
     except httpx.TransportError as exc:
         raise CliError(2, f"cannot reach mem server at {client.base_url}: {exc}") from exc
     if resp.status_code >= 400:
-        raise CliError(1, f"error: {_detail(resp)}")
+        hint = _IF_MATCH_HINT if resp.status_code == 428 else ""
+        raise CliError(1, f"error: {_detail(resp)}{hint}")
     return resp
 
 def cli_guard(fn):

@@ -7,7 +7,7 @@ from pathlib import Path
 import typer
 import uvicorn
 
-from mem.cli.client import api_client, cli_guard, request
+from mem.cli.client import CliError, api_client, cli_guard, request
 from mem.errors import MemError
 from mem.server.app import create_app
 from mem.server.auth import validate_bind
@@ -123,7 +123,27 @@ def _job_human(d: dict) -> str:
     return "\n".join(lines)
 
 @cli_guard
-def jobs_retry(ctx: typer.Context, job_id: int = typer.Argument(...)) -> None:
+def jobs_retry(ctx: typer.Context, job_id: int | None = typer.Argument(None),
+               failed: bool = typer.Option(False, "--failed",
+                                           help="Requeue every failed job instead of one id."),
+               job_type: str | None = typer.Option(None, "--type",
+                                                   help="With --failed: only this job type.")) -> None:
     from mem.cli.main import out
-    resp = request(api_client(ctx.obj.settings), "POST", f"/admin/jobs/{job_id}/retry")
+    client = api_client(ctx.obj.settings)
+    if failed:
+        if job_id is not None:
+            raise CliError(1, "error: pass a job id or --failed, not both")
+        resp = request(client, "POST", "/admin/jobs/retry-failed", json_body={"type": job_type})
+        out(ctx, resp.json(), _retry_failed_human)
+        return
+    if job_id is None:
+        raise CliError(1, "error: pass a job id, or --failed to requeue all failed jobs")
+    if job_type is not None:
+        raise CliError(1, "error: --type only applies with --failed")
+    resp = request(client, "POST", f"/admin/jobs/{job_id}/retry")
     out(ctx, resp.json(), lambda d: f"job {d['id']}: {d['status']}")
+
+def _retry_failed_human(data: dict) -> str:
+    plural = "" if data["count"] == 1 else "s"
+    ids = ": " + " ".join(str(i) for i in data["ids"]) if data["ids"] else ""
+    return f"requeued {data['count']} failed job{plural}{ids}"

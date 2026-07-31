@@ -89,6 +89,20 @@ mem search "hierarchical memory" --project pyramid-vidmem
 mem list experiment --project pyramid-vidmem
 ```
 
+Writes that can lose content — replace, `edit`, `link`, and `forget` — are
+revision-guarded, so they take the revision `save` and `read` print:
+
+```bash
+mem read hierarchical-memory-improves-recall   # ... rev 8162e3da13d6
+mem edit hierarchical-memory-improves-recall --replace "flat" "hierarchical" \
+  --if-revision 8162e3da13d6
+mem forget hierarchical-memory-improves-recall --if-revision <revision>
+```
+
+The full 64-character revision works too; anything shorter than the printed 12
+characters, or a revision that is no longer current, is refused and writes
+nothing.
+
 `mem serve` binds to `127.0.0.1:6363` by default. Run it from a service manager
 for long-lived use, and point clients at it with `MEM_URL`.
 
@@ -245,6 +259,7 @@ Create projects and experiments through the CLI:
 
 ```bash
 mem project add compiler --title "Compiler research"
+mem project list          # key, status, and title per project (--json for machines)
 mem save --category experiment --title "Ablate tokenizer" \
   --project compiler --estimated-gpu-hours 12 --estimated-impact high
 ```
@@ -257,17 +272,34 @@ Experiments default to `open`. Their lifecycle is `open`, `thinking`, `running`,
 Plugins are normal Python packages exposing the `mem.plugins` entry-point
 group. The official plugins live as independently packaged workspace members
 under `plugins/`, keeping their optional dependencies out of the core package.
-Install a plugin into the same environment that runs `mem serve`:
+A plugin must end up in the same environment that runs `mem serve`.
+
+From a development checkout, one command installs every official plugin side by
+side:
 
 ```bash
-uv sync --package mem-notion
-uv sync --package mem-paper
-uv sync --package mem-zotero
-# External plugins remain installable by package or Git URL:
+uv sync --all-packages                 # core + mem-notion, mem-paper, mem-zotero
+# with the optional extras: local embeddings, and Marker for real PDF conversion
+uv sync --all-packages --extra embed --extra marker
+```
+
+Use `--all-packages`, not `uv sync --package <name>`: the latter syncs the
+environment to exactly that package, so each call uninstalls the plugin synced
+before it.
+
+From a `uv tool install`, `mem plugin install` adds a plugin to the environment
+running `mem` — a local checkout directory, a PyPI name, or an HTTPS Git URL:
+
+```bash
+mem plugin install ./plugins/mem-notion --vault /path/to/vault
 mem plugin install <pypi-package-or-https-github-url> --vault /path/to/vault
 mem plugin list --vault /path/to/vault
 # restart mem serve after install, update, or removal
 ```
+
+Extras are not part of that syntax; to get mem-paper's heavy `marker` extra in a
+tool environment, name it at install time instead:
+`uv tool install . --with './plugins/mem-paper[marker]'`.
 
 Only install trusted packages: plugins run in the server process with the same
 filesystem and network privileges as `mem`. Pins are recorded in
@@ -282,7 +314,8 @@ api_key_env = "ZOTERO_API_KEY"
 default_collection = "pyramid-vidmem"
 
 [plugin.paper.marker]
-vlm = false
+# mode = "balanced"   # fast | balanced (local VLM); unset = Marker device default
+# vlm = true          # shorthand for mode = "balanced"; never a cloud LLM
 
 [plugin.paper.page]
 full_text = "collapsed" # collapsed | expanded | omit
@@ -304,6 +337,8 @@ mem action list
 mem action describe paper.ingest
 mem action invoke paper.ingest --input '{"source":"paper.pdf"}'
 mem jobs show <job-id>
+mem jobs retry <job-id>              # requeue one failed job
+mem jobs retry --failed              # requeue every failed job (add --type to narrow)
 ```
 
 Paper ingestion never requires AI by default. Subscription mode returns a

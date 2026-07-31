@@ -1,7 +1,8 @@
-"""Plugin install flow (spec §11): `uv pip install` runs as a subprocess into the
-CURRENT env (trust model is pip's); pin lands in <vault>/.mem/plugins.toml."""
+"""Plugin install flow (spec §11): `uv pip install` runs as a subprocess into the env of
+the RUNNING mem interpreter (trust model is pip's); pin lands in <vault>/.mem/plugins.toml."""
 import re
 import subprocess
+import sys
 import tomllib
 from importlib.metadata import PackageNotFoundError, entry_points, version as pkg_version
 from pathlib import Path
@@ -33,22 +34,41 @@ def _write_pins(vault: Path, pins: dict) -> None:
     (vault / ".mem" / "plugins.toml").write_text(body, encoding="utf-8")
 
 def _run(*args: str) -> None:
-    result = subprocess.run(["uv", "pip", *args], capture_output=True, text=True)
+    # --python pins the target to the interpreter running mem (uv tool env, venv, or system)
+    # instead of whatever venv the caller happens to have active, which the server never sees.
+    cmd = ["uv", "pip", args[0], "--python", sys.executable, *args[1:]]
+    result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise CliError(1, f"error: {(result.stderr or result.stdout).strip()}")
+
+def _local_project(source: str) -> tuple[str, str]:
+    """Local checkout (how the official monorepo plugins ship) -> (absolute path, dist name)."""
+    path = Path(source).expanduser()
+    manifest = path / "pyproject.toml"
+    try:
+        project = tomllib.loads(manifest.read_text(encoding="utf-8")).get("project", {})
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise CliError(1, f"error: no Python project at '{source}' ({manifest}: {exc})") from exc
+    return str(path.resolve()), str(project.get("name") or "")
+
+def _resolve(source: str) -> tuple[str, str, str]:
+    """-> (pin source, uv pip target, distribution name) for a path, https URL, or pypi name."""
+    if source.startswith(("http://", "git+http://")):
+        raise CliError(1, "error: plugin URLs must use HTTPS")
+    if source.startswith(_URL):
+        target = source if source.startswith("git+") else f"git+{source}"
+        base = source.rstrip("/").rsplit("/", 1)[-1]  # github URL: repo basename, .git stripped
+        return source, target, base[:-4] if base.endswith(".git") else base
+    if source.startswith((".", "/", "~")) or "/" in source:  # meant as a local path, not a name
+        path, name = _local_project(source)  # pin the ABSOLUTE path so `update` resolves anywhere
+        return path, path, name
+    return source, source, source  # pypi name: also the pip target and the pin key
 
 def install(vault: Path, source: str, *, reinstall: bool = False) -> dict:
     _require_vault(vault)
     if not source or not source.strip():
         raise CliError(1, "error: source must not be empty")
-    if source.startswith(("http://", "git+http://")):
-        raise CliError(1, "error: plugin URLs must use HTTPS")
-    if not source.startswith(_URL):  # pypi name: also the pip target
-        name = target = source
-    else:
-        target = source if source.startswith("git+") else f"git+{source}"
-        base = source.rstrip("/").rsplit("/", 1)[-1]  # github URL: repo basename, .git stripped
-        name = base[:-4] if base.endswith(".git") else base
+    source, target, name = _resolve(source)
     if not name or not _NAME.match(name):
         raise CliError(1, f"error: invalid plugin name '{name}' derived from '{source}'")
     pins = _read_pins(vault)

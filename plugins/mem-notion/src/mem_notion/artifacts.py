@@ -4,8 +4,10 @@ from __future__ import annotations
 import io
 import json
 import math
+import mimetypes
 import os
 import re
+import zipfile
 from pathlib import Path, PurePosixPath
 
 from mem.errors import MemError, NotFoundError, RevisionMismatchError
@@ -15,18 +17,30 @@ from .backend import revision
 from .client import NotionClient
 
 PART_SIZE = 20 * 1024 * 1024
+
+# Cloudflare's WAF in front of file_uploads/*/send scores the raw multipart body
+# and 403s scientific text that merely looks attack-shaped -- "x = Concat(a, b)"
+# alone is enough, so real Marker output is blocked deterministically (#108).
+# Deflating hides the signature (a *stored* zip of the same text is still blocked)
+# and Notion accepts application/zip, so text-class artifacts travel packed and are
+# unpacked on read. Binaries already pass and keep their Notion preview.
+PACKED = (".zip", "application/zip")
 WIRE_TYPES = {
     "application/pdf": (".pdf", "application/pdf"),
-    "application/json": (".json", "application/json"),
-    "application/jsonl": (".json", "application/json"),
-    "application/x-ndjson": (".json", "application/json"),
-    "text/plain": (".txt", "text/plain"),
-    "text/markdown": (".txt", "text/plain"),
+    "application/json": PACKED,
+    "application/jsonl": PACKED,
+    "application/x-ndjson": PACKED,
+    "application/zip": PACKED,
+    "text/plain": PACKED,
+    "text/markdown": PACKED,
     "image/png": (".png", "image/png"),
     "image/jpeg": (".jpg", "image/jpeg"),
     "image/gif": (".gif", "image/gif"),
     "image/svg+xml": (".svg", "image/svg+xml"),
 }
+# Suffixes text artifacts were uploaded under before packing landed; reads still
+# have to find those attachments in vaults ingested earlier.
+LEGACY_SUFFIXES = (".txt", ".json")
 
 
 def notion_filename(name: str) -> str:
@@ -44,24 +58,42 @@ def notion_filename(name: str) -> str:
     return f"{safe}--{digest}{suffix}"
 
 
+def retype(filename: str, suffix: str) -> str:
+    current = PurePosixPath(filename).suffix
+    return filename if current.lower() == suffix else filename.removesuffix(current) + suffix
+
+
 def notion_wire_file(filename: str, media_type: str) -> tuple[str, str]:
     """Return a Notion-supported filename/MIME pair without changing the stable ref."""
     try:
         suffix, wire_type = WIRE_TYPES[media_type]
     except KeyError as exc:
         raise MemError(f"unsupported Notion artifact media type: {media_type}") from exc
-    path = PurePosixPath(filename)
-    if path.suffix.lower() != suffix:
-        filename = f"{filename[: -len(path.suffix)] if path.suffix else filename}{suffix}"
-    return filename, wire_type
+    return retype(filename, suffix), wire_type
+
+
+def pack(filename: str, content: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(filename, content)
+    return buffer.getvalue()
+
+
+def unpack(content: bytes) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        return archive.read(archive.namelist()[0])
 
 
 def upload_file(
     client: NotionClient, filename: str, content: bytes, media_type: str
 ) -> str:
-    filename, media_type = notion_wire_file(filename, media_type)
+    """Upload ``content`` under its logical ``filename`` and declared ``media_type``,
+    packing it if that type is one Cloudflare would otherwise scan as text."""
+    wire_name, wire_type = notion_wire_file(filename, media_type)
+    if wire_type == PACKED[1] and media_type != PACKED[1]:
+        content = pack(filename, content)
     parts = max(1, math.ceil(len(content) / PART_SIZE))
-    payload = {"filename": filename, "content_type": media_type}
+    payload = {"filename": wire_name, "content_type": wire_type}
     if parts > 1:
         payload.update(mode="multi_part", number_of_parts=parts)
     upload = client.request("POST", "file_uploads", json=payload).json()
@@ -72,7 +104,7 @@ def upload_file(
         client.request(
             "POST",
             f"file_uploads/{upload_id}/send",
-            files={"file": (filename, chunk, media_type)},
+            files={"file": (wire_name, chunk, wire_type)},
             data=data,
         )
     if parts > 1:
@@ -131,8 +163,9 @@ class NotionArtifactStore:
             if current.revision == digest:
                 return ArtifactInfo(ref, digest, len(content), media_type)
         page_id, name = self._owner(ref)
-        remote_name, wire_type = notion_wire_file(notion_filename(name), media_type)
-        upload_id = upload_file(self.client, remote_name, content, wire_type)
+        logical = notion_filename(name)
+        remote_name = notion_wire_file(logical, media_type)[0]
+        upload_id = upload_file(self.client, logical, content, media_type)
         page = self.client.request("GET", f"pages/{page_id}").json()
         existing = page["properties"]["Artifact Files"].get("files", [])
         files = [
@@ -154,8 +187,8 @@ class NotionArtifactStore:
         page = self.client.request("GET", f"pages/{page_id}").json()
         base = notion_filename(name)
         candidates = {name, base}
-        for media_type in WIRE_TYPES:
-            candidates.add(notion_wire_file(base, media_type)[0])
+        suffixes = {suffix for suffix, _ in WIRE_TYPES.values()} | set(LEGACY_SUFFIXES)
+        candidates.update(retype(base, suffix) for suffix in suffixes)
         for item in page["properties"]["Artifact Files"].get("files", []):
             if item.get("name") in candidates:
                 return item, page_id
@@ -166,13 +199,22 @@ class NotionArtifactStore:
         file_data = item.get("file")
         if not file_data:
             raise MemError("attached Notion file has no download URL yet")
-        return io.BytesIO(self.client.download(file_data["url"]))
+        content = self.client.download(file_data["url"])
+        name = self._split(ref)[1].lower()
+        # Only a wrapper is unpacked: an artifact that is itself a .zip is its own
+        # payload, and pre-#108 text attachments were stored raw under .txt/.json.
+        if str(item.get("name", "")).endswith(PACKED[0]) and not name.endswith(PACKED[0]):
+            content = unpack(content)
+        return io.BytesIO(content)
 
     def stat(self, ref: str) -> ArtifactInfo:
         item, _ = self._remote(ref)
         content = self.open(ref).read()
         media_type = item.get("content_type", "application/octet-stream")
         name = self._split(ref)[1].lower()
+        if media_type == PACKED[1] and not name.endswith(PACKED[0]):
+            # The wire type of a packed artifact says nothing about its payload.
+            media_type = mimetypes.guess_type(name)[0] or "text/plain"
         if name.endswith(".md"):
             media_type = "text/markdown"
         elif name.endswith(".jsonl"):

@@ -49,6 +49,29 @@ def test_forget_then_read_errors(service):
     assert r.exit_code == 0 and "deleted=True" in r.output
     assert runner.invoke(app, ["read", d["id"]]).exit_code == 1
 
+def test_forget_without_if_revision_names_the_flag_and_where_to_get_one(service):
+    d = _js("-m", "x")
+    r = runner.invoke(app, ["forget", d["id"]])
+    assert r.exit_code == 1 and "If-Match" in r.output          # server's reason, kept
+    assert "--if-revision" in r.output and "mem read" in r.output  # plus the way out
+
+def test_revision_printed_by_save_drives_forget_and_edit(service):
+    """Issue #93: the 12-char revision the CLI prints must be usable verbatim."""
+    eid, _slug, _rev, printed = runner.invoke(
+        app, ["save", "--category", "paper", "--title", "T", "-m", "alpha"]).output.split()
+    assert len(printed) == 12
+    edited = runner.invoke(app, ["edit", eid, "--replace", "alpha", "beta",
+                                 "--if-revision", printed])
+    assert edited.exit_code == 0
+    r = runner.invoke(app, ["forget", eid, "--if-revision", edited.output.split()[-1]])
+    assert r.exit_code == 0 and "deleted=True" in r.output
+
+def test_too_short_if_revision_is_rejected_with_the_minimum_length(service):
+    d = _js("-m", "x")
+    r = runner.invoke(app, ["forget", d["id"], "--if-revision", d["revision"][:4]])
+    assert r.exit_code == 1 and "too short" in r.output and "12" in r.output
+    assert service.read(d["id"]).id == d["id"]  # nothing deleted
+
 def test_forget_idempotency_key_replays_instead_of_not_found(service):
     d = _js("-m", "x")
     r1 = runner.invoke(app, ["--json", "forget", d["id"], "--if-revision", d["revision"],

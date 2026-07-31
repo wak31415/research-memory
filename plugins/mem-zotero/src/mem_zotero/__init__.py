@@ -17,13 +17,17 @@ import time
 
 import httpx
 
-from mem.errors import MemError
+from mem.errors import MemError, PermanentJobError
 
 from mem_zotero.web import ZoteroWebClient
 from mem_zotero.webdav import ZoteroWebDAV
 
 plugin_transport: httpx.BaseTransport | None = None  # tests inject a MockTransport
 webdav_transport: httpx.BaseTransport | None = None
+
+# 408/429 are the client errors Zotero DOES want replayed; every other 4xx is a
+# bad key, a wrong library, or a malformed request -- the same answer every time.
+TRANSIENT_STATUSES = frozenset({408, 429})
 
 
 def _secrets(ctx) -> tuple[str, str]:
@@ -36,7 +40,30 @@ def _secrets(ctx) -> tuple[str, str]:
         raise MemError(
             "zotero plugin misconfigured: set [plugin.zotero].api_key_env to the name "
             "of a populated env var and library_id to your Zotero library id")
+    # Zotero user/group library ids are numeric; the username sits right next to the
+    # API key on the settings page, and filing with it only fails as an opaque 400.
+    if not str(library_id).isdigit():
+        raise MemError(
+            f"zotero plugin misconfigured: [plugin.zotero].library_id is "
+            f"'{library_id}', which is not a Zotero library id -- those are numeric. "
+            "Your numeric user id is shown at zotero.org/settings/keys as 'Your "
+            "userID for use in API calls' (a group library id is the number in its "
+            "group URL), not your Zotero username")
     return api_key, library_id
+
+
+def _permanent(exc: httpx.HTTPStatusError) -> PermanentJobError | None:
+    """Classify a Zotero HTTP error: a permanent client error becomes a
+    PermanentJobError (the jobs layer fails it at once), anything else -- 5xx,
+    408/429, and every network error, which never reaches here -- stays retryable."""
+    status = exc.response.status_code
+    if not 400 <= status < 500 or status in TRANSIENT_STATUSES:
+        return None
+    return PermanentJobError(
+        f"Zotero rejected this request with HTTP {status} ({exc.request.method} "
+        f"{exc.request.url}); retrying cannot change that. Check "
+        "[plugin.zotero].api_key_env names a valid key with library read/write "
+        "access, and that library_id is the numeric id from zotero.org/settings/keys")
 
 
 def _client(api_key: str, library_id: str) -> ZoteroWebClient:
@@ -156,6 +183,17 @@ def _resolve_item(payload: dict, ctx, client) -> str:
 
 
 def file_job(payload: dict, ctx) -> None:
+    """Run the filing, translating a permanent Zotero client error into the jobs
+    layer's non-retryable failure so the misconfiguration surfaces on attempt 1."""
+    try:
+        _file(payload, ctx)
+    except httpx.HTTPStatusError as exc:
+        if (permanent := _permanent(exc)) is None:
+            raise
+        raise permanent from exc
+
+
+def _file(payload: dict, ctx) -> None:
     """Off the write path (jobs may write freely): create-or-find the Zotero item
     and write its key back, attach the PDF, file it into a collection, emit
     ``zotero.item.added``, and append a cursor line to the blobs log."""

@@ -135,6 +135,19 @@ def test_link_then_forget_lifecycle(mcp):
     assert call(mcp, "forget", id_or_slug=b["id"], if_revision=b["revision"])["deleted"] is True
 
 
+def test_if_revision_prefix_is_accepted_and_a_short_one_is_not(mcp):
+    """Prefix acceptance lives in the service, so MCP gets it like HTTP does."""
+    d = call(mcp, "save", category="paper", title="P", body="alpha\n")
+    edited = call(mcp, "edit", id_or_slug=d["id"], old_string="alpha", new_string="beta",
+                  if_revision=d["revision"][:12])
+    assert len(edited["revision"]) == 64
+    with pytest.raises(ToolError) as exc:
+        call(mcp, "forget", id_or_slug=d["id"], if_revision=edited["revision"][:4])
+    assert "too short" in str(exc.value)
+    assert call(mcp, "forget", id_or_slug=d["id"],
+                if_revision=edited["revision"][:12])["deleted"] is True
+
+
 def test_save_fields_lands_namespaced_block(mcp):
     d = call(mcp, "save", category="paper", title="Z", fields={"zotero": {"key": "ABCD1234"}})
     got = call(mcp, "read", id_or_slug=d["id"])

@@ -27,18 +27,22 @@ def _error_detail(stderr: str) -> str:
     return lines[-1]
 
 
-def convert_pdf(pdf: bytes, *, mode: str = "fast", ocr: bool | None = None,
-                vlm: bool = False, timeout: int = 1800) -> ConversionResult:
-    """Convert PDF bytes without importing Marker into the mem server process."""
+def convert_pdf(pdf: bytes, *, mode: str | None = None, ocr: bool | None = None,
+                timeout: int = 1800) -> ConversionResult:
+    """Convert PDF bytes without importing Marker into the mem server process.
+
+    `mode=None` leaves the choice to Marker, which defaults by device
+    ("balanced" on CUDA, "fast" on CPU/MPS).
+    """
     with tempfile.TemporaryDirectory(prefix="mem-paper-") as directory:
         root = Path(directory)
         source, output = root / "source.pdf", root / "result.json"
         source.write_bytes(pdf)
         command = [
-            sys.executable, "-m", "mem_paper.marker_worker",
-            str(source), str(output), "--mode", mode,
-            "--vlm", "true" if vlm else "false",
+            sys.executable, "-m", "mem_paper.marker_worker", str(source), str(output),
         ]
+        if mode is not None:
+            command.extend(["--mode", mode])
         if ocr is not None:
             command.extend(["--ocr", "true" if ocr else "false"])
         completed = subprocess.run(

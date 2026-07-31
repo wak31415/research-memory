@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from mem.cli.main import app
 from mem.entity import format_ts
-from mem.errors import IdempotencyConflictError, NotFoundError
+from mem.errors import IdempotencyConflictError, NotFoundError, PermanentJobError
 from mem.jobs import MAX_ATTEMPTS, JobQueue
 from mem.ops_db import open_ops
 from mem.service import MemService
@@ -92,6 +92,25 @@ def test_failure_backs_off_is_not_yet_due_then_fails_on_third_attempt(q):
     q.retry(jid)  # failed -> queued, attempts and backoff reset from the top
     reset = _st(q, jid)
     assert reset["status"] == "queued" and reset["attempts"] == 0 and reset["run_after"] is None
+
+
+def test_permanent_error_fails_immediately_keeping_the_diagnostic(q):
+    """A handler that knows retrying cannot help (a 4xx from an upstream API,
+    a misconfiguration) raises PermanentJobError -> failed on attempt 1, no backoff."""
+    def boom(payload):
+        raise PermanentJobError("bad api key: retrying cannot fix this") from ValueError("403")
+
+    q.register("perm", boom)
+    jid = q.enqueue("perm", {})
+    assert q.run_once() is True
+    failed = _st(q, jid)
+    assert failed["status"] == "failed" and failed["attempts"] == 1  # no retries burned
+    assert failed["run_after"] is None
+    assert "retrying cannot fix this" in failed["last_error"]
+    assert "ValueError" in failed["last_error"]  # the cause is preserved for jobs show
+    assert q.run_once() is False  # nothing requeued
+    q.retry(jid)  # an operator who fixed the config can still requeue it by hand
+    assert _st(q, jid)["status"] == "queued"
 
 
 def test_unknown_type_fails_immediately_with_message(q, caplog):
@@ -191,6 +210,44 @@ def test_jobs_list_human_is_one_line_per_job_and_show_carries_the_traceback(tmp_
     assert "Traceback" not in listed
     shown = runner.invoke(app, ["jobs", "show", str(jid)]).output
     assert "Traceback (most recent call last)" in shown and "RuntimeError: nope" in shown
+
+def _fail_all(jobs):
+    jobs.ops.execute("UPDATE jobs SET status='failed', attempts=3")
+    jobs.ops.commit()
+
+
+def test_failed_ids_lists_failed_jobs_oldest_first_optionally_by_type(q):
+    q.register("a", lambda p: None)
+    ids = [q.enqueue("a", {"n": 1}), q.enqueue("b", {"n": 2}), q.enqueue("a", {"n": 3})]
+    assert q.failed_ids() == []  # queued jobs are not failed
+    _fail_all(q)
+    assert q.failed_ids() == ids
+    assert q.failed_ids(job_type="b") == [ids[1]]
+
+
+def test_jobs_retry_failed_requeues_every_failed_job_and_honors_type(tmp_path, cli_transport):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    svc.jobs.register("t", lambda p: None)
+    ids = [svc.jobs.enqueue("t", {"n": 1}), svc.jobs.enqueue("u", {"n": 2})]
+    _fail_all(svc.jobs)
+    typed = json.loads(runner.invoke(app, ["--json", "jobs", "retry", "--failed",
+                                           "--type", "u"]).output)
+    assert typed == {"count": 1, "ids": [ids[1]]}
+    assert {j["id"]: j["status"] for j in svc.jobs.list()} == {ids[0]: "failed", ids[1]: "queued"}
+    res = runner.invoke(app, ["jobs", "retry", "--failed"])
+    assert res.exit_code == 0 and f"requeued 1 failed job: {ids[0]}" in res.output
+    assert all(j["status"] == "queued" and j["attempts"] == 0 for j in svc.jobs.list())
+    assert "requeued 0 failed jobs" in runner.invoke(app, ["jobs", "retry", "--failed"]).output
+    svc.close()
+
+
+@pytest.mark.parametrize("args", [[], ["1", "--failed"], ["1", "--type", "t"]])
+def test_jobs_retry_rejects_missing_or_conflicting_selection(tmp_path, cli_transport, args):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    res = runner.invoke(app, ["jobs", "retry", *args])
+    assert res.exit_code == 1 and "--failed" in res.output and "Traceback" not in res.output
     svc.close()
 
 

@@ -3,7 +3,26 @@ import pytest
 from mem_notion.property_codecs import (
     decode_managed_fields,
     encode_managed_fields,
+    property_text,
 )
+
+
+@pytest.mark.parametrize(
+    "prop,expected",
+    [
+        ({"type": "rich_text", "rich_text": [{"plain_text": "a"}, {"plain_text": "b"}]}, "ab"),
+        ({"type": "title", "title": [{"text": {"content": "Paper"}}]}, "Paper"),
+        # Query responses drop `type`, so the shape alone has to identify the kind.
+        ({"title": [{"plain_text": "Untyped"}]}, "Untyped"),
+        ({"rich_text": [{"plain_text": "Untyped"}]}, "Untyped"),
+        # An absent or emptied property reads as "" rather than raising.
+        ({}, ""),
+        ({"type": "rich_text", "rich_text": None}, ""),
+        ({"type": "title", "title": []}, ""),
+    ],
+)
+def test_property_text_reads_every_shape_a_page_property_can_take(prop, expected):
+    assert property_text(prop) == expected
 
 
 def test_multi_project_codec_preserves_unresolved_keys():

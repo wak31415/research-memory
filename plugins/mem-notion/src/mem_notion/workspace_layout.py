@@ -378,7 +378,7 @@ def project_layout(
     )
 
 
-def tables_layout(data_page_id: str, categories: Sequence[str]) -> list[ManagedResource]:
+def tables_layout(data_page_id: str) -> list[ManagedResource]:
     """Just an intro. Each table carries its own description, so no legend."""
     return [
         block_resource(

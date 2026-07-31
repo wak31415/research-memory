@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pydantic import BaseModel
 
 from mem.entity import format_ts
-from mem.errors import NotFoundError
+from mem.errors import NotFoundError, PermanentJobError
 from mem.idempotency import run_idempotent
 
 logger = logging.getLogger(__name__)
@@ -86,9 +86,11 @@ class JobQueue:
         return True
 
     def _retry_or_fail(self, row, exc: Exception) -> None:
+        # A PermanentJobError is the handler saying "this answer will not change":
+        # fail now, keeping the traceback, rather than replaying it MAX_ATTEMPTS times.
         attempts = row["attempts"] + 1
         error = _tail("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
-        if attempts >= MAX_ATTEMPTS:
+        if isinstance(exc, PermanentJobError) or attempts >= MAX_ATTEMPTS:
             logger.warning("job %s (%s) failed after %s attempts: %s",
                            row["id"], row["type"], attempts, exc)
             self._set(row["id"], "failed", attempts, error=error)
@@ -106,6 +108,13 @@ class JobQueue:
         self.ops.execute("UPDATE jobs SET status='queued', attempts=0, run_after=NULL "
                          "WHERE id=? AND status='failed'", (job_id,))
         self.ops.commit()
+
+    def failed_ids(self, job_type: str | None = None) -> list[int]:
+        """Read-only: ids of every failed job, oldest first, optionally one type."""
+        where = "status='failed'" + (" AND type=?" if job_type is not None else "")
+        params = () if job_type is None else (job_type,)
+        rows = self.ops.execute(f"SELECT id FROM jobs WHERE {where} ORDER BY id", params).fetchall()
+        return [row["id"] for row in rows]
 
     def list(self, limit: int = 50, status: str | None = None) -> list[dict]:
         # filter in SQL: with hundreds of jobs the newest `limit` rows must already be

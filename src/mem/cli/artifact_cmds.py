@@ -6,7 +6,7 @@ from pathlib import Path
 import typer
 
 from mem.cli.client import cli_guard
-from mem.cli.verbs import _call
+from mem.cli.verbs import _call, _rev
 
 
 def _headers(revision: str) -> dict[str, str]:
@@ -24,7 +24,7 @@ def link(ctx: typer.Context, entity: str = typer.Argument(...),
     payload = {"id": id, "role": role, "path": path, "uri": uri, "kind": kind,
                "media_type": media_type, "revision": revision}
     _call(ctx, "POST", f"/entities/{entity}/artifacts",
-          lambda d: f"{d['id']} rev {d['revision'][:12]}",
+          lambda d: f"{d['id']} rev {_rev(d['revision'])}",
           json_body={k: v for k, v in payload.items() if v is not None},
           headers=_headers(if_revision))
 
@@ -40,5 +40,5 @@ def include_image(ctx: typer.Context, entity: str = typer.Argument(...),
         "content_base64": base64.b64encode(file.read_bytes()).decode(),
     }
     _call(ctx, "POST", f"/entities/{entity}/images",
-          lambda d: f"{d['id']} rev {d['revision'][:12]}",
+          lambda d: f"{d['id']} rev {_rev(d['revision'])}",
           json_body=payload, headers=_headers(if_revision))

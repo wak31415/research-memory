@@ -5,13 +5,29 @@ from pathlib import Path
 from typing import Any
 
 from mem_paper.blocks import markdown_blocks
-from mem_paper.models import MarkerBlock
+from mem_paper.models import MARKER_MODES, MarkerBlock
 
 
-def marker_config(mode: str, ocr: bool | None, vlm: bool = False) -> dict:
-    config = {"output_format": "markdown", "mode": mode, "use_llm": vlm}
+def marker_config(mode: str | None, ocr: bool | None) -> dict:
+    """Build a Marker 2.0 config.
+
+    `mode=None` omits the key so Marker resolves its own device-appropriate
+    default ("balanced" on CUDA, "fast" on CPU/MPS). `use_llm` is deliberately
+    never set: it would route Marker to its default cloud `GoogleGeminiService`.
+    mem-paper only ever runs Marker's local models, and "balanced" *is* the
+    local VLM layout/OCR path.
+
+    Fast mode pins `pdftext_workers=1` to keep text extraction single-process
+    inside the job worker. Marker's `--disable_multiprocessing` CLI flag is only
+    sugar for exactly this (`marker/config/parser.py` maps it to
+    `pdftext_workers = 1`); as a raw converter config key it is inert, since
+    `PdfProvider` reads `pdftext_workers` and nothing reads the flag.
+    """
+    config: dict = {"output_format": "markdown"}
+    if mode is not None:
+        config["mode"] = mode
     if mode == "fast":
-        config["disable_multiprocessing"] = True
+        config["pdftext_workers"] = 1
     if ocr is True:
         config["force_ocr"] = True
     elif ocr is False:
@@ -40,7 +56,7 @@ def _walk(node: Any, sections: tuple[str, ...] = ()):
             yield from _walk(child, sections)
 
 
-def run(source: Path, output: Path, *, mode: str, ocr: bool | None, vlm: bool = False) -> None:
+def run(source: Path, output: Path, *, mode: str | None, ocr: bool | None) -> None:
     try:
         from marker.converters.pdf import PdfConverter
         from marker.models import create_model_dict
@@ -48,7 +64,7 @@ def run(source: Path, output: Path, *, mode: str, ocr: bool | None, vlm: bool = 
     except ImportError as exc:
         raise RuntimeError("install mem-paper[marker] to run conversion") from exc
 
-    config = marker_config(mode, ocr, vlm)
+    config = marker_config(mode, ocr)
     rendered = PdfConverter(artifact_dict=create_model_dict(), config=config)(str(source))
     markdown, _, images = text_from_rendered(rendered)
     figure_dir = output.parent / "figures"
@@ -62,16 +78,19 @@ def run(source: Path, output: Path, *, mode: str, ocr: bool | None, vlm: bool = 
     output.write_text(json.dumps({"markdown": markdown, "blocks": blocks}), encoding="utf-8")
 
 
-def main() -> None:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--mode", choices=["fast", "accurate"], default="fast")
+    parser.add_argument("--mode", choices=MARKER_MODES, default=None)
     parser.add_argument("--ocr", choices=["true", "false"])
-    parser.add_argument("--vlm", choices=["true", "false"], default="false")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = _parser().parse_args()
     run(args.source, args.output, mode=args.mode,
-        ocr=None if args.ocr is None else args.ocr == "true", vlm=args.vlm == "true")
+        ocr=None if args.ocr is None else args.ocr == "true")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 from mem.cli import admin
 from mem.cli.client import CliError
 from mem.cli.main import app
+from mem.embed.fake import FakeEmbedder
 from mem.service import MemService
 from mem.vault import Vault
 
@@ -70,6 +71,18 @@ def test_unhandled_server_error_renders_class_message_and_request_id(tmp_path, c
     assert "Traceback" not in result.output
     svc.close()
 
+
+
+def test_status_after_reindex_with_embeddings(tmp_path, cli_transport):
+    """Regression (#85): reindex builds the vec0 table on the sync runner's own service,
+    so the long-lived request service must already carry the extension to count vectors."""
+    svc = MemService(tmp_path / "vault", embedder=FakeEmbedder())  # offline stub embedder
+    cli_transport(svc)
+    we(svc.vault, "papers/added.md")
+    assert runner.invoke(app, ["--json", "reindex", "--embeddings"]).exit_code == 0
+    result = runner.invoke(app, ["--json", "status"])
+    assert result.exit_code == 0 and json.loads(result.output)["vectors"] > 0
+    svc.close()
 
 def test_http_commands_map_clierror_to_matching_exit_code_without_traceback(monkeypatch):
     result = runner.invoke(app, ["--url", "http://127.0.0.1:1", "status"])  # nothing listens there

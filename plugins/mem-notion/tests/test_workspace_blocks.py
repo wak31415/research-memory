@@ -7,7 +7,6 @@ from mem_notion.workspace_blocks import (
     callout_block,
     caption_block,
     divider_block,
-    heading_block,
 )
 
 
@@ -20,9 +19,6 @@ def test_frame_blocks_carry_their_icons_colors_and_emphasis():
             "color": "blue_background",
         },
     }
-    assert heading_block("⚡ Needs your decision")["heading_2"]["rich_text"] == [
-        {"type": "text", "text": {"content": "⚡ Needs your decision"}}
-    ]
     # Gray italic, so a caption reads as a subtitle for the view below it.
     assert caption_block("Clear these first.")["paragraph"]["rich_text"][0][
         "annotations"

@@ -57,7 +57,7 @@ def test_save_replace_keeps_omitted_body_then_append(service):
 def test_save_stale_revision_exits_1_with_mismatch(service):
     d = _js("-m", "x")
     r = runner.invoke(app, ["save", "--category", "paper", "--title", "T",
-                            "--id", d["id"], "--if-revision", "deadbeef", "-m", "y"])
+                            "--id", d["id"], "--if-revision", "deadbeef" * 8, "-m", "y"])
     assert r.exit_code == 1 and "revision mismatch" in r.output
 
 def test_save_uses_context_project(service, tmp_path):
@@ -91,6 +91,20 @@ def test_project_add_and_experiment_planning_flags(service):
     assert (got.outcome, got.estimated_gpu_hours, got.estimated_impact) == (
         "negative", 0, "medium",
     )
+
+def test_project_list_reports_key_title_status_across_projects(service, tmp_path):
+    for key, title in (("alpha", "Alpha"), ("beta", "Beta")):
+        assert runner.invoke(app, ["project", "add", key, "--title", title]).exit_code == 0
+    (tmp_path / ".mem.yaml").write_text("project: alpha\n")  # context must not narrow the list
+    data = json.loads((res := runner.invoke(app, ["--json", "project", "list"])).output)
+    assert res.exit_code == 0, res.output
+    assert {(p["key"], p["title"], p["status"]) for p in data} == {
+        ("alpha", "Alpha", "active"), ("beta", "Beta", "active")}
+    human = runner.invoke(app, ["project", "list"]).output
+    assert "alpha active Alpha" in human and "beta active Beta" in human
+
+def test_project_list_without_projects_says_so(service):
+    assert runner.invoke(app, ["project", "list"]).output.strip() == "(no projects)"
 
 def test_save_clear_removes_optional_experiment_field(service):
     made = runner.invoke(app, [

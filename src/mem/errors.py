@@ -6,6 +6,13 @@ class NotFoundError(MemError):
     """Entity, artifact, or block does not exist."""
 
 
+class PermanentJobError(MemError):
+    """A job failure that no retry can turn into a success -- a 4xx from an
+    upstream API, a misconfiguration. A handler raises it (``from`` the original
+    error, so the diagnostic survives) and the JobQueue fails the job at once
+    instead of spending its remaining attempts on the same answer."""
+
+
 class FrontmatterError(MemError):
     """A document's YAML frontmatter is missing, malformed, or not a mapping."""
 
@@ -13,11 +20,11 @@ class FrontmatterError(MemError):
 class RevisionMismatchError(MemError):
     """A conditional write named a revision that is no longer current."""
 
-    def __init__(self, expected: str, actual: str):
+    def __init__(self, expected: str, actual: str, message: str | None = None):
         self.expected = expected
         self.actual = actual
         super().__init__(
-            f"revision mismatch: expected {expected}, current is {actual}"
+            message or f"revision mismatch: expected {expected}, current is {actual}"
         )
 
 class StorageConflictError(RevisionMismatchError):
