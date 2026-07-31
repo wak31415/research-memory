@@ -98,6 +98,32 @@ def test_declared_relation_shapes_parse(tmp_path):
     shape = load_config(root).relations.declared[0]
     assert (shape.type, shape.source, shape.target) == ("tests", "experiment", "hypothesis")
 
+def test_suggested_vocabulary_is_enforceable_between_any_two_categories(tmp_path):
+    """Issue #118: the suggested vocabulary is the vault's relation contract, so
+    every suggested type is a usable shape between any two declared categories."""
+    root = _write(tmp_path, DEFAULT_CONFIG_TOML)
+    cfg = load_config(root)
+    shapes = {(s.type, s.source, s.target) for s in cfg.relations.shapes(cfg.categories)}
+    for shape in (("addresses", "hypothesis", "problem"), ("tests", "experiment", "hypothesis"),
+                  ("resolves", "bug", "problem"), ("based-on", "paper", "experiment"),
+                  ("references", "paper", "dataset"), ("relates-to", "project", "paper")):
+        assert shape in shapes
+    assert len(shapes) == len(cfg.relations.suggested) * len(cfg.categories) ** 2
+
+def test_declared_shapes_add_custom_typing_and_an_empty_vocabulary_restricts(tmp_path):
+    root = _write(tmp_path, '[relations]\nsuggested = []\n\n[categories.paper]\nexternal = true\n'
+                  '\n[[relations.declared]]\ntype="cites"\nsource="paper"\ntarget="paper"\n')
+    cfg = load_config(root)
+    assert [(s.type, s.source, s.target) for s in cfg.relations.shapes(cfg.categories)] == [
+        ("cites", "paper", "paper")]
+
+def test_declared_shapes_are_not_duplicated_by_the_vocabulary(tmp_path):
+    root = _write(tmp_path, DEFAULT_CONFIG_TOML + '\n[[relations.declared]]\ntype="tests"\n'
+                  'source="experiment"\ntarget="hypothesis"\n')
+    cfg = load_config(root)
+    shapes = [(s.type, s.source, s.target) for s in cfg.relations.shapes(cfg.categories)]
+    assert shapes.count(("tests", "experiment", "hypothesis")) == 1
+
 def test_unknown_keys_ignored(tmp_path):
     _write(tmp_path, '[vault]\nlink_style = "wikilink"\nbogus = "nope"\n')
     cfg = load_config(tmp_path)
