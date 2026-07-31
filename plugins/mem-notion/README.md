@@ -42,6 +42,24 @@ can be expanded or omitted with `[plugin.paper.page] full_text`. Figures are
 real image blocks in a collapsed Figures section, while the source PDF, Marker
 Markdown, block sidecar, and figure artifacts remain attached and indexed.
 
+## Text artifacts are uploaded packed
+
+Cloudflare's WAF sits in front of `file_uploads/{id}/send` and scores the raw
+multipart body, and real scientific text trips its injection signatures routinely:
+uploading the literal `x = Concat(a, b)` as a `.txt` returns a Cloudflare 403 block
+page, and a Marker conversion of a real paper hits it reliably. Text-class
+artifacts (Markdown, plain text, JSON/JSONL/NDJSON) are therefore uploaded as a
+deflate-compressed single-entry `.zip` and unpacked transparently on read.
+Compression is what does it — a *stored*, uncompressed zip of the same text is
+still blocked. PDFs and images pass as they are, so Notion keeps previewing them,
+and the JSON page-content APIs were never affected.
+
+The visible consequence is that Artifact Files lists `full-text.zip` and
+`mem.blocks.v1.zip` rather than `.txt`/`.json`; each archive holds one entry under
+the artifact's own name. Reads through `ctx.artifacts.read`/`open` return the
+original bytes either way, and text attachments written before this change are
+still found and served exactly as they were stored.
+
 ## Cloudflare rejections are permanent, and named
 
 `api.notion.com` sits behind Cloudflare, whose WAF can reject a request before
