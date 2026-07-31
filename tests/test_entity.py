@@ -1,3 +1,4 @@
+import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -165,3 +166,32 @@ Body.
     assert entity.estimated_gpu_hours == 12.5
     assert entity.estimated_impact == "high"
     assert render_document(apply_entity_to_document(entity, doc)) == text
+
+# issue #112: _node() re-parses timestamps through a YAML loader; a shared one races.
+def test_concurrent_entity_render_never_corrupts_or_raises():
+    """8 threads x 100 entity renders must all produce the golden document."""
+    expected = ("---\nid: 01ABC\ncategory: problem\ntitle: Loss diverges\n"
+                "created: 2026-07-21T16:40:00Z\nupdated: 2026-07-21T16:40:00Z\n---\nBody.\n")
+    failures: list[str] = []
+    barrier = threading.Barrier(8)
+
+    def worker() -> None:
+        barrier.wait()
+        for _ in range(100):
+            e = Entity(id="01ABC", category="problem", title="Loss diverges",
+                       created=TS, updated=TS, body="Body.\n")
+            try:
+                out = render_document(apply_entity_to_document(e, None))
+            except Exception as exc:  # noqa: BLE001 - any failure is the bug
+                failures.append(f"{type(exc).__name__}: {exc}")
+                return
+            if out != expected:
+                failures.append(repr(out))
+                return
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert failures == [], f"{len(failures)} failures, first: {failures[0]}"
