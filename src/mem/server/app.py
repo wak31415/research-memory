@@ -4,6 +4,7 @@ dependency on every route but ``/health``. Entity/search/artifact routers
 are mounted under the auth-gated router built here.
 """
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
@@ -12,6 +13,7 @@ from fastapi.responses import JSONResponse
 from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
                         NotFoundError, RevisionMismatchError, StorageConflictError,
                         UnknownCategoryError)
+from mem.ids import new_id
 from mem.server.admin_routes import router as admin_router
 from mem.server.artifacts_routes import router as artifacts_router
 from mem.server.auth import require_auth
@@ -20,6 +22,8 @@ from mem.server.mcp import build_mcp
 from mem.server.periodic_sync import PeriodicSyncRunner
 from mem.server.search_routes import router as search_router
 from mem.service import MemService
+
+logger = logging.getLogger(__name__)
 
 # Every MemError subclass the API translates explicitly; MemError itself is
 # the catch-all for any other member of the hierarchy (400 -- bad request).
@@ -38,6 +42,18 @@ def _handler(status_code: int):
     async def handle(request: Request, exc: MemError) -> JSONResponse:
         return JSONResponse(status_code=status_code, content={"detail": str(exc)})
     return handle
+
+
+async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+    """Anything the MemError handlers above didn't claim: answer with the exception
+    class + message and a request id, and log the traceback under that id. The client
+    gets enough to report the failure; the stack stays server-side."""
+    request_id = new_id()
+    logger.error("unhandled error on %s %s (request %s)",
+                 request.method, request.url.path, request_id, exc_info=exc)
+    return JSONResponse(status_code=500,
+                        content={"error": f"{type(exc).__name__}: {exc}",
+                                 "request_id": request_id})
 
 
 class _McpAuth:
@@ -97,6 +113,7 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
     app.state.sync_runner = sync_runner
     for error_cls, status_code in _ERROR_STATUS.items():
         app.add_exception_handler(error_cls, _handler(status_code))
+    app.add_exception_handler(Exception, _unhandled)  # last resort, never a bare 500 body
 
     @app.get("/health")
     async def health() -> dict:

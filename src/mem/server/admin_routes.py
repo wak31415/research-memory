@@ -1,9 +1,13 @@
 """Admin routes (spec Task 40): full resync/rebuild, mounted under the auth-gated
 router. ``/admin/reindex`` = ``sync(rebuild=True)``; ``embeddings`` is spec parity only."""
+from typing import Literal
+
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
 router = APIRouter()
+
+JobStatus = Literal["queued", "running", "failed", "done"]  # 422 on anything else
 
 class SyncBody(BaseModel):
     rebuild: bool = False
@@ -50,8 +54,9 @@ async def admin_events(request: Request, limit: int = 50) -> list[dict]:
     return request.app.state.service.events.recent(limit=limit)
 
 @router.get("/admin/jobs")
-async def admin_jobs(request: Request, limit: int = 50) -> list[dict]:
-    return request.app.state.service.jobs.list(limit=limit)
+async def admin_jobs(request: Request, limit: int = 50,
+                     status: JobStatus | None = None) -> list[dict]:
+    return request.app.state.service.jobs.list(limit=limit, status=status)
 
 @router.get("/admin/jobs/{job_id}")
 async def admin_job(job_id: int, request: Request) -> dict:

@@ -1,5 +1,7 @@
 """Tests for the app factory: /health, /status, error->status mapping, and auth."""
 import asyncio
+import json
+import logging
 import threading
 import time
 import types
@@ -64,6 +66,32 @@ def test_error_classes_map_to_exact_status_with_detail(app, exc, expected_status
     resp = TestClient(app).get(path)
     assert resp.status_code == expected_status
     assert resp.json()["detail"] == str(exc)
+
+
+def test_unhandled_exception_returns_class_message_and_request_id(app, caplog):
+    @app.get("/__unhandled")
+    async def boom():
+        raise RuntimeError("kaboom")
+
+    with caplog.at_level(logging.ERROR):
+        resp = TestClient(app, raise_server_exceptions=False).get("/__unhandled")
+    assert resp.status_code == 500
+    body = resp.json()
+    assert body["error"] == "RuntimeError: kaboom"
+    assert len(body["request_id"]) == 26  # ULID
+    # the traceback is logged under the request id, never sent to the client
+    assert "Traceback" not in json.dumps(body) and "__unhandled" not in json.dumps(body)
+    assert body["request_id"] in caplog.text
+    assert "Traceback (most recent call last)" in caplog.text and "kaboom" in caplog.text
+
+
+def test_memerror_family_keeps_detail_shape_not_the_500_shape(app):
+    @app.get("/__notfound")
+    async def missing():
+        raise NotFoundError("nope")
+
+    resp = TestClient(app, raise_server_exceptions=False).get("/__notfound")
+    assert resp.status_code == 404 and resp.json() == {"detail": "nope"}
 
 
 def test_validate_bind():
