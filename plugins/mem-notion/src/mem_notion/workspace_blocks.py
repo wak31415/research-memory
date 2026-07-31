@@ -24,13 +24,6 @@ def callout_block(text: str, *, icon: str, color: str = "gray_background") -> di
     }
 
 
-def heading_block(text: str) -> dict:
-    return {
-        "type": "heading_2",
-        "heading_2": {"rich_text": _rich_text(text), "is_toggleable": False},
-    }
-
-
 def caption_block(text: str) -> dict:
     """A gray italic paragraph, so it reads as a subtitle for the view below it."""
     return {
@@ -44,20 +37,6 @@ def caption_block(text: str) -> dict:
 
 def divider_block() -> dict:
     return {"type": "divider", "divider": {}}
-
-
-def bullet_block(label: str, explanation: str) -> dict:
-    """A bold label and a gray explanation — the legend for a category table."""
-    return {
-        "type": "bulleted_list_item",
-        "bulleted_list_item": {
-            "rich_text": [
-                *_rich_text(label, {"bold": True}),
-                *_rich_text(f" — {explanation}", {"color": "gray"}),
-            ],
-            "color": "default",
-        },
-    }
 
 
 def block_resource(

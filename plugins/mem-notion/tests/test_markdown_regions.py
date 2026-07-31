@@ -2,14 +2,10 @@ import pytest
 from mem.errors import MemError
 
 from mem_notion.markdown_regions import (
-    HOME_NAVIGATION_END,
-    HOME_NAVIGATION_START,
     PROJECT_NARRATIVE_END,
     PROJECT_NARRATIVE_START,
     plan_home_navigation_removal,
-    plan_home_navigation_update,
     plan_project_narrative_update,
-    render_home_navigation,
     render_project_narrative,
 )
 
@@ -59,22 +55,8 @@ def test_rejects_truncated_page_before_planning():
         )
 
 
-def test_home_navigation_appends_then_uses_targeted_updates():
-    links = [("Projects", "https://notion.test/projects")]
-    insertion = plan_home_navigation_update("Human content", links)
-
-    assert insertion is not None
-    assert insertion.payload()["insert_content"]["position"] == {"type": "end"}
-    rendered = render_home_navigation(links)
-    assert HOME_NAVIGATION_START in rendered
-    assert HOME_NAVIGATION_END in rendered
-
-    update = plan_home_navigation_update(
-        f"Human content\n{rendered}",
-        [("Projects", "https://notion.test/new-projects")],
-    )
-    assert update is not None
-    assert update.payload()["type"] == "update_content"
+def test_home_navigation_removal_is_a_noop_without_the_legacy_region():
+    assert plan_home_navigation_removal("Human content") is None
 
 
 def test_targets_notion_escaped_markers_without_normalizing_old_string():

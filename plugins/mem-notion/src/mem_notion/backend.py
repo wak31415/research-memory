@@ -26,7 +26,6 @@ from .markdown_regions import (
     PROJECT_NARRATIVE_END,
     PROJECT_NARRATIVE_START,
     plan_home_navigation_removal,
-    plan_home_navigation_update,
     plan_project_narrative_update,
     render_project_narrative,
 )
@@ -229,12 +228,6 @@ def _unwrap_paragraphs(markdown: str) -> str:
             flush()
     flush()
     return "\n".join(out) + ("\n" if markdown.endswith("\n") else "")
-
-
-def _toggle(title: str, content: str) -> str:
-    children = "\n".join(f"\t{line}" if line else "\t<empty-block/>"
-                         for line in content.splitlines())
-    return f"<details>\n<summary>{title}</summary>\n{children}\n</details>"
 
 
 def _toggle_heading(title: str, content: str) -> str:
@@ -619,51 +612,6 @@ class NotionStorageBackend:
         self._save_state()
         return property_id
 
-    @staticmethod
-    def _notion_url(resource_id: str) -> str:
-        return f"https://www.notion.so/{resource_id.replace('-', '')}"
-
-    def _reconcile_home_navigation(self) -> None:
-        labels = (
-            ("project", "Projects"),
-            ("experiment", "All experiments"),
-            ("paper", "Paper library"),
-        )
-        links = [
-            (label, self._notion_url(self.state["databases"][category]))
-            for category, label in labels
-            if category in self.state.get("databases", {})
-        ]
-        links.append(("Inbox", self._notion_url(self.parent_page_id)))
-        explore = (
-            self.state.get("workspace", {})
-            .get("resources", {})
-            .get("page.explore", {})
-            .get("id")
-        )
-        if isinstance(explore, str):
-            links.append(("Explore all research data", self._notion_url(explore)))
-        fingerprint = revision(json.dumps(links, separators=(",", ":")))
-        workspace = self.state.setdefault("workspace", {})
-        if workspace.get("home_navigation") == fingerprint:
-            return
-        current = self.client.request(
-            "GET", f"pages/{self.parent_page_id}/markdown"
-        ).json()
-        update = plan_home_navigation_update(
-            current["markdown"],
-            links,
-            truncated=bool(current.get("truncated")),
-        )
-        if update:
-            self.client.request(
-                "PATCH",
-                f"pages/{self.parent_page_id}/markdown",
-                json=update.payload(),
-            )
-        workspace["home_navigation"] = fingerprint
-        self._save_state()
-
     def _remove_home_navigation(self) -> None:
         current = self.client.request(
             "GET", f"pages/{self.parent_page_id}/markdown"
@@ -873,7 +821,7 @@ class NotionStorageBackend:
             (self.parent_page_id, home_layout(self.parent_page_id, sources), True)
         ]
         if data_page:
-            layouts.append((data_page, tables_layout(data_page, sorted(sources)), True))
+            layouts.append((data_page, tables_layout(data_page), True))
         for key, page_id in sorted(project_pages.items()):
             layouts.append((
                 page_id,
