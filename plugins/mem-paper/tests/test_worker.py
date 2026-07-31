@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from mem.errors import MemError
 
-from mem_paper.marker_worker import _walk, marker_config
+from mem_paper.marker_worker import _parser, _walk, marker_config
 from mem_paper.worker import convert_pdf
 
 
@@ -63,13 +63,45 @@ def test_marker_config_honors_mode_without_llm_in_fast_path():
         "output_format": "markdown",
         "mode": "fast",
         "disable_multiprocessing": True,
-        "use_llm": False,
     }
-    assert marker_config("accurate", True) == {
-        "output_format": "markdown", "mode": "accurate", "force_ocr": True,
-        "use_llm": False,
+    assert marker_config("balanced", True) == {
+        "output_format": "markdown", "mode": "balanced", "force_ocr": True,
     }
-    assert marker_config("accurate", None, vlm=True)["use_llm"] is True
+
+
+def test_marker_config_never_requests_a_cloud_llm_service():
+    """`use_llm` routes Marker to GoogleGeminiService; mem-paper stays local-only."""
+    for mode in (None, "fast", "balanced"):
+        assert "use_llm" not in marker_config(mode, None)
+        assert "llm_service" not in marker_config(mode, None)
+
+
+def test_marker_config_defers_unset_mode_to_markers_device_default():
+    assert marker_config(None, None) == {"output_format": "markdown"}
+    assert marker_config(None, False) == {"output_format": "markdown", "disable_ocr": True}
+
+
+def test_worker_omits_mode_flag_when_mode_is_unset(monkeypatch):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        Path(command[4]).write_text(json.dumps({"markdown": "# R", "blocks": []}))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr("mem_paper.worker.subprocess.run", run)
+    convert_pdf(b"%PDF")
+    assert "--mode" not in commands[0] and "--vlm" not in commands[0]
+    convert_pdf(b"%PDF", mode="balanced")
+    assert commands[1][commands[1].index("--mode") + 1] == "balanced"
+
+
+def test_marker_worker_cli_rejects_stale_accurate_mode():
+    parser, argv = _parser(), ["in.pdf", "out.json"]
+    assert parser.parse_args(argv).mode is None
+    assert parser.parse_args([*argv, "--mode", "balanced"]).mode == "balanced"
+    with pytest.raises(SystemExit):
+        parser.parse_args([*argv, "--mode", "accurate"])
 
 
 def test_marker_tree_preserves_available_page_bbox_and_section():
@@ -86,6 +118,5 @@ def test_marker_tree_preserves_available_page_bbox_and_section():
         "output_format": "markdown",
         "mode": "fast",
         "disable_multiprocessing": True,
-        "use_llm": False,
         "disable_ocr": True,
     }

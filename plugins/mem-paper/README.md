@@ -18,7 +18,8 @@ Real Marker tests are gated behind `MEM_PAPER_REAL_MARKER=1`.
 
 ```toml
 [plugin.paper.marker]
-vlm = false
+# mode = "balanced"     # fast | balanced; unset = Marker's device default
+# vlm  = true           # shorthand for mode: true -> balanced, false -> fast
 ocr = false
 
 [plugin.paper.page]
@@ -32,12 +33,38 @@ model = "gpt-5"
 # api_key_env defaults to OPENAI_API_KEY or ANTHROPIC_API_KEY
 ```
 
-Marker VLM is off in both fast and accurate modes unless configuration or the
-per-ingest `vlm` input explicitly enables it. Digest mode `none` keeps ingestion
-fully non-AI. `subscription` returns `research-digest-paper <paper-id>` after
-artifacts are readable. `api` validates its provider, model, and key before conversion,
-then queues `paper.digest.generate` after artifacts are attached. API digest
-failure does not remove the ingested paper.
+### Marker conversion mode
+
+Marker 2.0 has two layout/OCR modes, both fully local:
+
+- `balanced` — Marker's **local VLM** layout model plus full-page OCR. Highest
+  quality; wants a CUDA GPU. This is what "VLM" means here.
+- `fast` — lightweight CPU detectors for layout and tables, block-OCR only for
+  garbled or empty content.
+
+`mem-paper` never sets Marker's `use_llm`, so no ingestion path calls a cloud
+LLM and no API key is ever required. (Before this contract, `vlm = true` mapped
+to `use_llm` and pulled in Marker's default `GoogleGeminiService`; the stale
+`accurate` mode is gone — use `balanced`.)
+
+The mode is resolved from the first of these that is set:
+
+1. per-ingest `marker_mode` (`"fast" | "balanced"`)
+2. per-ingest `vlm` (`true` → `balanced`, `false` → `fast`)
+3. `[plugin.paper.marker] mode`
+4. `[plugin.paper.marker] vlm`
+
+If none is set, `mem-paper` passes no mode and Marker picks by device:
+`balanced` on CUDA, `fast` on CPU/MPS. Any other value is rejected with a
+`MemError` before conversion starts.
+
+### Digest
+
+Digest mode `none` keeps ingestion fully non-AI. `subscription` returns
+`research-digest-paper <paper-id>` after artifacts are readable. `api`
+validates its provider, model, and key before conversion, then queues
+`paper.digest.generate` after artifacts are attached. API digest failure does
+not remove the ingested paper.
 
 Marker OCR is off by default: `disable_ocr` is set unless configuration or the
 per-ingest `ocr` input explicitly enables it. This keeps `paper.ingest` from

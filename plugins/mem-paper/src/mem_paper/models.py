@@ -1,7 +1,13 @@
 """Public action models and internal conversion records."""
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel, Field
+
+# Marker 2.0's layout/OCR modes. "balanced" is Marker's LOCAL VLM path (VLM
+# layout model + full-page OCR); "fast" uses lightweight CPU detectors. Marker
+# picks by device when unset, so None means "let Marker decide".
+MarkerMode = Literal["fast", "balanced"]
+MARKER_MODES: tuple[str, ...] = get_args(MarkerMode)
 
 
 class PaperIngestInput(BaseModel):
@@ -14,9 +20,9 @@ class PaperIngestInput(BaseModel):
     authors: list[str] | None = None
     collection: str | None = None
     force: bool = False
-    marker_mode: Literal["fast", "accurate"] = "fast"
+    marker_mode: MarkerMode | None = None
     ocr: bool | None = None
-    vlm: bool | None = None
+    vlm: bool | None = None  # shorthand: True -> "balanced", False -> "fast"
     summary_agent: str | None = None
 
 
