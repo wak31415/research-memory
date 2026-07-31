@@ -1,6 +1,7 @@
 """init/serve/status/sync/reindex CLI commands: init/serve are local vault
 ops; status/sync/reindex go through the in-process ASGI transport."""
 import json
+import re
 
 import pytest
 from typer.testing import CliRunner
@@ -58,6 +59,17 @@ def test_serve_resolves_host_port_then_refuses_non_localhost_without_token(tmp_p
     monkeypatch.setattr(admin.uvicorn, "run", lambda a, **kw: pytest.fail("must not bind"))
     result = runner.invoke(app, ["serve", "--host", "0.0.0.0", "--vault", str(tmp_path / "vault")])
     assert result.exit_code == 1 and "token" in result.output.lower()
+
+def test_unhandled_server_error_renders_class_message_and_request_id(tmp_path, cli_transport):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    svc.status = lambda: (_ for _ in ()).throw(RuntimeError("kaboom"))
+    cli_transport(svc, raise_server_exceptions=False)
+    result = runner.invoke(app, ["status"])
+    assert result.exit_code == 1
+    assert re.search(r"error: RuntimeError: kaboom \(request [0-9A-Z]{26}\)", result.output)
+    assert "Traceback" not in result.output
+    svc.close()
+
 
 def test_http_commands_map_clierror_to_matching_exit_code_without_traceback(monkeypatch):
     result = runner.invoke(app, ["--url", "http://127.0.0.1:1", "status"])  # nothing listens there

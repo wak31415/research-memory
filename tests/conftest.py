@@ -20,6 +20,8 @@ def index_conn():
 @pytest.fixture
 def cli_transport(monkeypatch):
     """Route ``mem.cli.client`` requests to an in-process ASGI app over ``svc``."""
-    def _install(svc) -> None:
-        monkeypatch.setattr(client_mod, "TRANSPORT_OVERRIDE", TestClient(create_app(svc))._transport)
+    def _install(svc, *, raise_server_exceptions: bool = True) -> None:
+        # raise_server_exceptions=False keeps a 500 a *response*, as a real server would
+        client = TestClient(create_app(svc), raise_server_exceptions=raise_server_exceptions)
+        monkeypatch.setattr(client_mod, "TRANSPORT_OVERRIDE", client._transport)
     return _install

@@ -1,6 +1,7 @@
 """init/serve/status/sync/reindex commands. init/serve act directly on a
 local vault path; status/sync/reindex are HTTP calls via the CLI client, guarded
 by cli_guard. ``out`` is imported lazily so admin.py stays import-order-safe."""
+from enum import Enum
 from pathlib import Path
 
 import typer
@@ -14,6 +15,13 @@ from mem.service import MemService
 from mem.vault import Vault
 
 _SYNC_FIELDS = ("added", "updated", "removed", "unmanaged", "errors")
+_ERROR_WIDTH = 120  # `jobs list` error summaries are elided past this
+
+class JobStatus(str, Enum):  # renders as --status [queued|running|failed|done]
+    queued = "queued"
+    running = "running"
+    failed = "failed"
+    done = "done"
 
 def init(ctx: typer.Context, path: Path = typer.Argument(Path("."))) -> None:
     from mem.cli.main import out
@@ -72,27 +80,47 @@ def _events_human(data: list[dict]) -> str:
                      for e in data)
 
 @cli_guard
-def jobs_list(ctx: typer.Context, limit: int = typer.Option(50, "--limit")) -> None:
+def jobs_list(ctx: typer.Context,
+              limit: int = typer.Option(
+                  50, "--limit", help="Newest jobs to return; default 50."),
+              status: JobStatus | None = typer.Option(
+                  None, "--status", help="Only jobs in this state (filtered server-side).")
+              ) -> None:
     from mem.cli.main import out
-    resp = request(api_client(ctx.obj.settings), "GET", "/admin/jobs", params={"limit": limit})
+    params: dict[str, object] = {"limit": limit}
+    if status is not None:
+        params["status"] = status.value
+    resp = request(api_client(ctx.obj.settings), "GET", "/admin/jobs", params=params)
     out(ctx, resp.json(), _jobs_human)
 
 def _jobs_human(data: list[dict]) -> str:
     if not data:
         return "(no jobs)"
-    lines = [f"{j['id']} {j['type']} {j['status']} attempts={j['attempts']}" for j in data]
-    return "\n".join(
-        f"{line}\n  error: {j['last_error']}" if j.get("last_error") else line
-        for line, j in zip(lines, data, strict=True))
+    return "\n".join(  # one line per job: scannable when hundreds are in flight
+        f"{j['id']} {j['type']} {j['status']} attempts={j['attempts']}"
+        + (f" error={summary}" if (summary := _error_summary(j.get('last_error'))) else "")
+        for j in data)
+
+def _error_summary(error: str | None) -> str:
+    """One line for the list: the raise site (a stored traceback's last line), elided.
+    ``mem jobs show`` carries the full trace."""
+    lines = [ln.strip() for ln in (error or "").strip().splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    return lines[-1][:_ERROR_WIDTH - 1] + "…" if len(lines[-1]) > _ERROR_WIDTH else lines[-1]
 
 @cli_guard
 def jobs_show(ctx: typer.Context, job_id: int = typer.Argument(...)) -> None:
     from mem.cli.main import out
     resp = request(api_client(ctx.obj.settings), "GET", f"/admin/jobs/{job_id}")
-    out(ctx, resp.json(), lambda d: (
-        f"{d['id']} {d['type']} {d['status']} attempts={d['attempts']}\n"
-        f"result: {d['result']}"
-    ))
+    out(ctx, resp.json(), _job_human)
+
+def _job_human(d: dict) -> str:
+    lines = [f"{d['id']} {d['type']} {d['status']} attempts={d['attempts']}",
+             f"result: {d['result']}"]
+    if d.get("last_error"):  # the full traceback lives here, not in `jobs list`
+        lines.append(f"error: {d['last_error'].rstrip()}")
+    return "\n".join(lines)
 
 @cli_guard
 def jobs_retry(ctx: typer.Context, job_id: int = typer.Argument(...)) -> None:

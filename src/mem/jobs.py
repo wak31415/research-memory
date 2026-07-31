@@ -107,12 +107,16 @@ class JobQueue:
                          "WHERE id=? AND status='failed'", (job_id,))
         self.ops.commit()
 
-    def list(self, limit: int = 50) -> list[dict]:
+    def list(self, limit: int = 50, status: str | None = None) -> list[dict]:
+        # filter in SQL: with hundreds of jobs the newest `limit` rows must already be
+        # the ones the caller asked for, not a page that gets thinned client-side
+        where = "WHERE jobs.status=? " if status else ""
+        args = ((status, limit) if status else (limit,))
         rows = self.ops.execute(
             "SELECT jobs.id, ts, type, payload, status, attempts, run_after, "
             "last_error, result "
             "FROM jobs LEFT JOIN job_results ON job_results.job_id=jobs.id "
-            "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            f"{where}ORDER BY id DESC LIMIT ?", args).fetchall()
         return [{**dict(r), "payload": json.loads(r["payload"]),
                  "result": json.loads(r["result"]) if r["result"] is not None else None}
                 for r in rows]

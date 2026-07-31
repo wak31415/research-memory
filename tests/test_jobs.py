@@ -151,6 +151,49 @@ def test_jobs_list_route_and_retry_via_cli(tmp_path, cli_transport):
     svc.close()
 
 
+def test_list_filters_by_status_and_honors_limit_in_sql(q):
+    q.register("t", lambda p: None)
+    ids = [q.enqueue("t", {"n": n}) for n in range(4)]
+    q.ops.execute("UPDATE jobs SET status='failed' WHERE id IN (?, ?)", (ids[0], ids[1]))
+    q.ops.commit()
+    assert [j["id"] for j in q.list(status="failed")] == [ids[1], ids[0]]
+    assert [j["id"] for j in q.list(status="queued")] == [ids[3], ids[2]]
+    assert [j["id"] for j in q.list(limit=1)] == [ids[3]]
+    assert [j["id"] for j in q.list(limit=1, status="failed")] == [ids[1]]
+
+
+def test_jobs_list_cli_passes_limit_and_status_through_to_the_server(tmp_path, cli_transport):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    svc.jobs.register("t", lambda p: None)
+    ids = [svc.jobs.enqueue("t", {"n": n}) for n in range(3)]
+    svc.jobs.ops.execute("UPDATE jobs SET status='failed' WHERE id=?", (ids[0],))
+    svc.jobs.ops.commit()
+    data = json.loads(runner.invoke(app, ["--json", "jobs", "list", "--limit", "2"]).output)
+    assert [j["id"] for j in data] == [ids[2], ids[1]]
+    failed = json.loads(runner.invoke(app, ["--json", "jobs", "list", "--status", "failed"]).output)
+    assert [j["id"] for j in failed] == [ids[0]]
+    assert runner.invoke(app, ["jobs", "list", "--status", "bogus"]).exit_code != 0
+    help_text = runner.invoke(app, ["jobs", "list", "--help"]).output
+    assert "--limit" in help_text and "--status" in help_text and "50" in help_text
+    svc.close()
+
+
+def test_jobs_list_human_is_one_line_per_job_and_show_carries_the_traceback(tmp_path, cli_transport):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    svc.jobs.register("boom", lambda p: (_ for _ in ()).throw(RuntimeError("nope")))
+    jid = svc.jobs.enqueue("boom", {})
+    svc.jobs.run_once()
+    listed = runner.invoke(app, ["jobs", "list"]).output.strip()
+    assert len(listed.splitlines()) == 1  # multi-line tracebacks stay out of the list
+    assert f"{jid} boom" in listed and "RuntimeError: nope" in listed
+    assert "Traceback" not in listed
+    shown = runner.invoke(app, ["jobs", "show", str(jid)]).output
+    assert "Traceback (most recent call last)" in shown and "RuntimeError: nope" in shown
+    svc.close()
+
+
 def test_worker_runs_a_job_then_stops_cleanly(q):
     ran = threading.Event()
     q.register("t", lambda p: ran.set())

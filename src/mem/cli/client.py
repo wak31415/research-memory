@@ -86,9 +86,18 @@ def api_client(settings: Settings) -> httpx.Client:
     )
 
 def _detail(resp: httpx.Response) -> str:
+    """``{"detail": ...}`` for handled errors; ``{"error": ..., "request_id": ...}`` for
+    an unhandled 500 -- render the id so it can be matched to the server-side traceback."""
     try:
-        return str(resp.json()["detail"])
-    except (ValueError, KeyError, TypeError):
+        body = resp.json()
+    except ValueError:
+        return resp.text or f"HTTP {resp.status_code}"
+    if isinstance(body, dict) and "error" in body:
+        request_id = body.get("request_id")
+        return f"{body['error']} (request {request_id})" if request_id else str(body["error"])
+    try:
+        return str(body["detail"])
+    except (KeyError, TypeError):
         return resp.text or f"HTTP {resp.status_code}"
 
 def request(client: httpx.Client, method: str, path: str, *, json_body=None,
