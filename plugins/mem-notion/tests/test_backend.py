@@ -165,9 +165,15 @@ class NotionMock:
         self.properties = {}
         self.created_databases = 0
         self.view_properties = []
+        self.calls = []
+
+    def page(self, page_id):
+        """Every page write is answered with the page Notion stored."""
+        return {"id": page_id, "properties": self.properties[page_id]}
 
     def __call__(self, request):
         path = request.url.path
+        self.calls.append((request.method, path))
         body = json.loads(request.content) if request.content else {}
         if path == "/v1/databases":
             self.created_databases += 1
@@ -193,7 +199,7 @@ class NotionMock:
             assert body["parent"]["data_source_id"] == "source-paper"
             self.pages["page-1"] = body["markdown"]
             self.properties["page-1"] = body["properties"]
-            return httpx.Response(200, json={"id": "page-1"})
+            return httpx.Response(200, json=self.page("page-1"))
         if path == "/v1/pages/page-1/markdown" and request.method == "GET":
             return httpx.Response(200, json={"markdown": self.pages["page-1"]})
         if path == "/v1/pages/page-1/markdown":
@@ -206,14 +212,12 @@ class NotionMock:
                 self.pages["page-1"] = body["replace_content"]["new_str"]
             return httpx.Response(200, json={"markdown": self.pages["page-1"]})
         if path == "/v1/pages/page-1" and request.method == "GET":
-            return httpx.Response(
-                200, json={"id": "page-1", "properties": self.properties["page-1"]}
-            )
+            return httpx.Response(200, json=self.page("page-1"))
         if path == "/v1/pages/page-1":
             if body.get("in_trash"):
                 del self.pages["page-1"]
             self.properties["page-1"] = body.get("properties", self.properties["page-1"])
-            return httpx.Response(200, json={"id": "page-1"})
+            return httpx.Response(200, json=self.page("page-1"))
         raise AssertionError(f"unexpected request {request.method} {path}")
 
 
@@ -253,6 +257,70 @@ def test_crud_contract_and_direct_edits_are_authoritative(vault, notion_env):
     store.delete(created.ref, direct.revision)
     with pytest.raises(NotFoundError):
         store.read(created.ref)
+
+
+def test_write_costs_one_page_read_and_settles_from_the_write_responses(
+    vault, notion_env
+):
+    """Every Notion call a save makes, and why. Call volume sets the throughput
+    ceiling at 3 requests per second, so each one has to earn its place."""
+    mock = NotionMock()
+    store = backend(vault, mock)
+
+    mock.calls.clear()
+    created = store.create("papers/test.md", CONTENT)
+    assert [call for call in mock.calls if "/pages" in call[1]] == [
+        ("POST", "/v1/pages"),                    # the create, echoing properties
+        ("GET", "/v1/pages/page-1/markdown"),     # Notion canonicalizes Markdown
+    ]
+
+    mock.calls.clear()
+    updated = store.replace(created.ref, CONTENT + "more\n", created.revision)
+    assert mock.calls == [
+        ("GET", "/v1/pages/page-1/markdown"),     # _check: live body ...
+        ("GET", "/v1/pages/page-1"),              # ... and live properties
+        ("PATCH", "/v1/pages/page-1/markdown"),   # the write
+        ("GET", "/v1/pages/page-1/markdown"),     # post-write interference check
+        ("PATCH", "/v1/pages/page-1"),            # properties, echoing the page
+    ]
+    # The settled revision is the one the next read reports, without a read.
+    assert store.read(created.ref).revision == updated.revision
+    assert store.read(created.ref).content == updated.content
+
+
+def test_update_does_not_re_read_what_its_own_check_just_read(vault, notion_env):
+    """``update`` checks the revision, then hands the same lock hold to the
+    write. Nothing goes out to Notion in between, so re-checking would only
+    re-read the revision that check produced."""
+    mock = NotionMock()
+    store = backend(vault, mock)
+    created = store.create("papers/test.md", CONTENT)
+
+    mock.calls.clear()
+    updated = store.update(created.ref, {"title": "Changed"}, created.revision)
+
+    assert mock.calls.count(("GET", "/v1/pages/page-1/markdown")) == 2
+    assert mock.calls.count(("GET", "/v1/pages/page-1")) == 1
+    assert "title: Changed" in updated.content
+    assert store.read(created.ref).revision == updated.revision
+
+
+def test_inline_image_append_reports_whether_it_changed_the_page(vault, notion_env):
+    """The settle read after appending images is only worth paying for when
+    something was appended -- uploads are the one thing the PATCH echo misses."""
+    store = backend(vault, lambda request: httpx.Response(200, json={}))
+    store.state["pages"]["papers/p.md"] = {"page_id": "page-1", "inline_images": []}
+
+    assert store._append_inline_images("papers/p.md", "body") is False
+
+    store.state["pages"]["papers/p.md"]["inline_images"] = [
+        {"name": "f.png", "caption": "F", "upload_id": "upload-1"}
+    ]
+    store.client = SimpleNamespace(
+        paginate=lambda *args, **kwargs: iter([]),
+        request=lambda *args, **kwargs: None,
+    )
+    assert store._append_inline_images("papers/p.md", "body") is True
 
 
 def test_project_updates_only_managed_narrative_and_defers_dashboard_retry(
