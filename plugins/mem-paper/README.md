@@ -66,6 +66,34 @@ validates its provider, model, and key before conversion, then queues
 `paper.digest.generate` after artifacts are attached. API digest failure does
 not remove the ingested paper.
 
+### Retries, duplicates, and what counts as ingested
+
+A paper counts as **fully ingested** when its entity declares the whole core
+artifact set — `source-pdf`, `full-text`, and `blocks`. Those three attach last,
+after every figure, so their presence means nothing from the conversion was lost.
+
+`paper.ingest` writes `paper.digest_status = "pending"` in the save that opens an
+ingest and replaces it with the decided status (`disabled`, `action_required`,
+`queued`, or `complete`) once the artifacts are attached. A `pending` paper is an
+attempt that died mid-flight, never a finished one.
+
+Re-running an ingest for a paper mem already holds (same DOI, arXiv id, or PDF
+hash, without `force`):
+
+- **Fully ingested** — no Marker run and no re-upload. The digest state is
+  re-resolved against the digest config in force *now*, so a paper ingested under
+  `mode = "none"` reports `action_required` (and its `next_action`) once the vault
+  switches to `subscription`. An already-queued API digest is never queued twice.
+- **Partial prior attempt** — the ingest resumes: it re-runs the conversion,
+  re-uploads the artifacts (artifact-store writes are idempotent per ref), and
+  finalizes the digest state exactly as a first-time ingest would. A digest already
+  written into the body and any other `paper.*` keys (`bibtex`, `citation_key`,
+  `venue`) survive the rewrite.
+
+Every path emits `paper.ingested`, so consumers of that event must be idempotent
+(mem-zotero's filing is: it checkpoints the Zotero item key on the paper entity
+and skips attachments it already uploaded).
+
 Marker OCR is off by default: `disable_ocr` is set unless configuration or the
 per-ingest `ocr` input explicitly enables it. This keeps `paper.ingest` from
 routing pages to Marker's `surya`-based OCR backend, which requires a local
