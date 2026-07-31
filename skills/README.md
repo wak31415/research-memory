@@ -18,7 +18,7 @@ Add `-g` to install for every project at once — that also avoids having to kno
 each agent's global skills directory, which differs per agent and is not
 consistently documented. `npx skills update` pulls in later changes.
 
-See the [repository README](../README.md#agent-skills) for linking a clone
+See [docs/agent-skills.md](../docs/agent-skills.md) for linking a clone
 directly, which keeps every project current with a single `git pull`.
 
 ## Invoking
