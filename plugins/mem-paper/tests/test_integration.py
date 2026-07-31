@@ -1,5 +1,6 @@
 import importlib
 
+from mem.storage import LocalArtifactStore
 from mem.testing import PluginHarness
 
 from mem_paper import plugin, register_summary_agent, unregister_summary_agent
@@ -65,6 +66,45 @@ def test_subscription_returns_action_after_artifacts_are_readable(tmp_path, monk
         result = harness.service.jobs.get(job_id)["result"]
         assert result["digest_status"] == "action_required"
         assert result["next_action"] == f"research-digest-paper {result['paper_id']}"
+        assert harness.service.read_artifact(result["paper_id"], "full-text").text
+
+
+def test_retry_finishes_a_paper_whose_first_attempt_died_mid_upload(tmp_path, monkeypatch):
+    """Issue #96: a transient artifact-store failure after the entity save must not
+    turn into a "successful" dedupe hit that silently drops every artifact."""
+    _mock_conversion(monkeypatch)
+    monkeypatch.setattr(ingest_module, "convert_pdf", lambda *a, **k: ConversionResult(
+        markdown="# Integrated\n\n![Plot](plot.png)", figures={"plot.png": b"png"},
+        blocks=[MarkerBlock(text="Searchable content.", page=0)]))
+    puts, original = [], LocalArtifactStore.put
+
+    def put(self, ref, content, media_type="application/octet-stream"):
+        puts.append(ref)
+        if len(puts) == 2:  # dies mid-upload, exactly as the live Notion failure did
+            raise RuntimeError("transient artifact store failure")
+        return original(self, ref, content, media_type)
+
+    # Patch before the harness builds the plugin ctx: it binds artifact_store.put once.
+    monkeypatch.setattr(LocalArtifactStore, "put", put)
+    config = "[plugin.paper.digest]\nmode = \"subscription\"\n"
+    with PluginHarness(plugin, tmp_path / "vault", config_toml=config, embedder=None) as harness:
+        crashed = harness.invoke("paper.ingest", {"source": "ignored"})["job_id"]
+        assert harness.service.jobs.run_once()
+        assert harness.service.jobs.get(crashed)["status"] == "queued"  # crashed -> backoff
+        [row] = harness.service.list(category="paper")
+        partial = harness.service.read(row.id)
+        assert partial.frontmatter.get("artifacts", []) == []
+        assert partial.frontmatter["paper"]["digest_status"] == "pending"
+        retried = harness.invoke("paper.ingest", {"source": "ignored"})["job_id"]
+        assert harness.service.jobs.run_once()  # the crashed job is still backing off
+        result = harness.service.jobs.get(retried)["result"]
+        assert result["digest_status"] == "action_required"
+        assert result["next_action"] == f"research-digest-paper {result['paper_id']}"
+        assert len(harness.service.list(category="paper")) == 1  # resumed, not duplicated
+        paper = harness.service.read(result["paper_id"])
+        declared = {item["id"] for item in paper.frontmatter["artifacts"]}
+        assert declared >= {"source-pdf", "full-text", "blocks"}
+        assert any(id.startswith("figure-") for id in declared)  # the figure came back too
         assert harness.service.read_artifact(result["paper_id"], "full-text").text
 
 
