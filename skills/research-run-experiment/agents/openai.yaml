@@ -1,0 +1,4 @@
+interface:
+  display_name: "Run Experiment"
+  short_description: "Own an experiment's status lifecycle in mem"
+  default_prompt: "Use $research-run-experiment to plan, submit, monitor, and resolve one experiment end to end, keeping its status and outcome in mem current at every step."

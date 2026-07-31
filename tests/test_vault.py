@@ -33,7 +33,7 @@ def test_constructor_exposes_root_config_registry(tmp_path):
     assert vault.root == tmp_path
     assert vault.config.vault.link_style == "wikilink"
     assert {s.name for s in vault.registry.all()} == {
-        "problem", "bug", "hypothesis", "experiment", "paper", "dataset"}
+        "problem", "bug", "hypothesis", "experiment", "paper", "dataset", "project"}
 
 
 def test_mem_and_blobs_dirs(tmp_path):

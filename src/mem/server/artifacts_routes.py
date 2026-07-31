@@ -5,9 +5,47 @@ auth-gated router in ``app.py``, so every route here inherits
 wire contract: a ``block`` sub-object (id/text/position), the full
 ``Locator``, and ordinal-neighbor ``context`` siblings.
 """
+import base64
+
 from fastapi import APIRouter, Request
+from pydantic import BaseModel
+
+from mem.entity import ArtifactDecl
+from mem.server.entities import _require_if_match
 
 router = APIRouter()
+
+
+class ArtifactLink(BaseModel):
+    id: str
+    role: str
+    path: str | None = None
+    uri: str | None = None
+    kind: str = "file"
+    media_type: str = "application/octet-stream"
+    revision: str | None = None
+
+
+class InlineImage(BaseModel):
+    name: str
+    content_base64: str
+    alt: str = ""
+    media_type: str = "image/png"
+
+
+@router.post("/entities/{id_or_slug}/artifacts")
+async def link_artifact(id_or_slug: str, payload: ArtifactLink, request: Request):
+    return request.app.state.service.link_artifact(
+        id_or_slug, artifact=ArtifactDecl(**payload.model_dump()),
+        if_revision=_require_if_match(request))
+
+
+@router.post("/entities/{id_or_slug}/images")
+async def include_image(id_or_slug: str, payload: InlineImage, request: Request):
+    return request.app.state.service.include_image(
+        id_or_slug, name=payload.name, content=base64.b64decode(payload.content_base64),
+        alt=payload.alt, media_type=payload.media_type,
+        if_revision=_require_if_match(request))
 
 
 @router.get("/entities/{id_or_slug}/artifacts/{artifact_id}")

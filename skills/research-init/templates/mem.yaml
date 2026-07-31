@@ -1,0 +1,3 @@
+project: {{project_name}}
+url: {{mem_url}}
+token_env: {{mem_token_env}}

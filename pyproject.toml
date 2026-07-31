@@ -28,3 +28,6 @@ src = ["src", "tests"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["ignore::starlette.exceptions.StarletteDeprecationWarning"]
+
+[tool.uv.workspace]
+members = ["plugins/mem-notion", "plugins/mem-paper", "plugins/mem-zotero"]

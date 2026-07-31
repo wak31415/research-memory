@@ -14,8 +14,10 @@ def _config(categories=None):
     )
 
 
-def test_presets_are_the_six_with_exact_traits_and_folders():
-    assert set(PRESETS) == {"problem", "bug", "hypothesis", "experiment", "paper", "dataset"}
+def test_presets_include_workspace_lifecycles_and_defaults():
+    assert set(PRESETS) == {
+        "problem", "bug", "hypothesis", "experiment", "paper", "dataset", "project",
+    }
     assert PRESETS["problem"] == CategorySpec(
         name="problem", folder="problems", status=["open", "resolved"])
     assert PRESETS["bug"] == CategorySpec(
@@ -24,7 +26,12 @@ def test_presets_are_the_six_with_exact_traits_and_folders():
         name="hypothesis", folder="hypotheses",
         status=["untested", "testing", "supported", "refuted"])
     assert PRESETS["experiment"] == CategorySpec(
-        name="experiment", folder="experiments", dated=True)
+        name="experiment", folder="experiments", dated=True,
+        status=["open", "thinking", "running", "need-input", "done"],
+        default_status="open")
+    assert PRESETS["project"] == CategorySpec(
+        name="project", folder="projects",
+        status=["active", "paused", "archived"], default_status="active")
     assert PRESETS["paper"] == CategorySpec(
         name="paper", folder="papers", external=True)
     assert PRESETS["dataset"] == CategorySpec(
@@ -52,7 +59,7 @@ def test_get_unknown_category_suggests_close_match():
         registry.get("papr")
     assert str(exc_info.value) == (
         "Unknown category 'papr'. Did you mean 'paper'? "
-        "Declared categories: bug, dataset, experiment, hypothesis, paper, problem"
+        "Declared categories: bug, dataset, experiment, hypothesis, paper, problem, project"
     )
 
 
@@ -62,7 +69,7 @@ def test_get_unknown_category_no_close_match_omits_suggestion():
         registry.get("zzz")
     assert str(exc_info.value) == (
         "Unknown category 'zzz'. "
-        "Declared categories: bug, dataset, experiment, hypothesis, paper, problem"
+        "Declared categories: bug, dataset, experiment, hypothesis, paper, problem, project"
     )
 
 
@@ -89,6 +96,29 @@ def test_from_config_empty_categories_falls_back_to_presets():
     config = _config({})
     registry = CategoryRegistry.from_config(config)
     assert registry.all() == CategoryRegistry(PRESETS.values()).all()
+
+
+def test_exact_legacy_builtins_are_upgraded_in_memory_but_customized_tables_are_not():
+    legacy = {
+        "problem": {"status": ["open", "resolved"]},
+        "bug": {"status": ["open", "fixed"]},
+        "hypothesis": {
+            "status": ["untested", "testing", "supported", "refuted"],
+            "folder": "hypotheses",
+        },
+        "experiment": {"dated": True},
+        "paper": {"external": True},
+        "dataset": {"external": True},
+    }
+    upgraded = CategoryRegistry.from_config(_config(legacy))
+    assert upgraded.get("experiment").default_status == "open"
+    assert upgraded.get("project").default_status == "active"
+
+    customized = CategoryRegistry.from_config(_config({**legacy, "paper": {"external": False}}))
+    assert customized.get("experiment").status is None
+    with pytest.raises(UnknownCategoryError):
+        customized.get("project")
+    assert set(customized.manual_additions) == {"experiment", "project"}
 
 
 def test_all_sorted_by_name():

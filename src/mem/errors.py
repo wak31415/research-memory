@@ -20,6 +20,9 @@ class RevisionMismatchError(MemError):
             f"revision mismatch: expected {expected}, current is {actual}"
         )
 
+class StorageConflictError(RevisionMismatchError):
+    """A canonical backend detected a stale or externally-interfered write."""
+
 
 class EditMatchError(MemError):
     """A str_replace patch matched zero or multiple times; nothing was applied.

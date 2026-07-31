@@ -3,7 +3,9 @@ import hashlib
 import pytest
 
 from mem.artifacts import validate_artifact_path
+from mem.entity import ArtifactDecl
 from mem.errors import MemError, NotFoundError
+from mem.fts import search_keyword
 from mem.index_db import get_entity
 from mem.service import MemService
 from mem.sync import sync_vault
@@ -80,6 +82,28 @@ def test_changed_bytes_get_new_revision_on_resync(vault, index_conn):
     assert rev2 == hashlib.sha256(b"v2 CHANGED\n").hexdigest() and rev2 != rev1
 
 
+def test_changed_artifact_and_sidecar_reindex_without_manifest_edit(vault, index_conn):
+    _write(vault, "_fulltext/attention.txt", b"v1\n")
+    _write(
+        vault, "_fulltext/attention.blocks.jsonl",
+        b'{"id":"b0","text":"old searchable phrase"}\n')
+    we(vault, "papers/attention.md", id="01A", artifacts=ARTS)
+    sync_vault(vault, index_conn)
+
+    _write(vault, "_fulltext/attention.txt", b"v2 changed\n")
+    _write(
+        vault, "_fulltext/attention.blocks.jsonl",
+        b'{"id":"b0","text":"new searchable phrase"}\n')
+    report = sync_vault(vault, index_conn)
+
+    assert report.updated == ["papers/attention.md"]
+    artifact = index_conn.execute(
+        "SELECT revision FROM artifacts WHERE entity_id='01A'").fetchone()
+    assert artifact["revision"] == hashlib.sha256(b"v2 changed\n").hexdigest()
+    assert search_keyword(index_conn, "new searchable")[0].entity_id == "01A"
+    assert search_keyword(index_conn, "old searchable") == []
+
+
 def test_missing_artifact_file_is_visible_row_not_fatal(vault, index_conn):
     we(vault, "papers/attention.md", id="01A", artifacts=ARTS)  # no artifact bytes on disk
     report = sync_vault(vault, index_conn)
@@ -114,3 +138,21 @@ def test_read_undeclared_artifact_raises_notfound(svc):
     svc.sync()
     with pytest.raises(NotFoundError):
         svc.read_artifact("01A", "nope")
+
+
+def test_read_artifact_uri_uses_configured_store(svc):
+    saved = svc.save(category="paper", title="Stored", body="body")
+    info = svc.artifact_store.put(
+        "papers/stored/full-text.md", b"canonical stored text\n", "text/markdown")
+    decl = ArtifactDecl(
+        id="fulltext", role="full-text",
+        uri="artifact:papers/stored/full-text.md", revision=info.revision,
+        media_type="text/markdown",
+    )
+    svc.link_artifact(saved.id, artifact=decl, if_revision=saved.revision)
+
+    got = svc.read_artifact(saved.id, "fulltext")
+
+    assert got.path == "artifact:papers/stored/full-text.md"
+    assert got.text == "canonical stored text\n"
+    assert got.revision == svc.artifact_store.stat("papers/stored/full-text.md").revision

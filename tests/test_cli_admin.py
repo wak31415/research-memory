@@ -34,6 +34,11 @@ def test_status_human_and_json(service):
     assert "vault_root:" in runner.invoke(app, ["status"]).output
     assert json.loads(runner.invoke(app, ["--json", "status"]).output) == service.status()
 
+def test_notion_init_is_a_schema_and_presentation_alias(service):
+    result = runner.invoke(app, ["--json", "notion", "init"])
+    assert result.exit_code == 0
+    assert json.loads(result.output)["destructive"] is False
+
 @pytest.mark.parametrize("args", [["sync"], ["sync", "--rebuild"], ["reindex"]])
 def test_sync_and_reindex_report_externally_added_file(service, args):
     we(service.vault, "papers/added.md")

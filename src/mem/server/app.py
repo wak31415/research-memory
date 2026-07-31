@@ -10,12 +10,14 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from mem.errors import (EditMatchError, IdempotencyConflictError, MemError,
-                        NotFoundError, RevisionMismatchError, UnknownCategoryError)
+                        NotFoundError, RevisionMismatchError, StorageConflictError,
+                        UnknownCategoryError)
 from mem.server.admin_routes import router as admin_router
 from mem.server.artifacts_routes import router as artifacts_router
 from mem.server.auth import require_auth
 from mem.server.entities import router as entities_router
 from mem.server.mcp import build_mcp
+from mem.server.periodic_sync import PeriodicSyncRunner
 from mem.server.search_routes import router as search_router
 from mem.service import MemService
 
@@ -24,6 +26,7 @@ from mem.service import MemService
 _ERROR_STATUS: dict[type[MemError], int] = {
     NotFoundError: 404,
     RevisionMismatchError: 412,   # stale If-Match / --if-revision
+    StorageConflictError: 412,
     EditMatchError: 422,          # patch didn't match the current body
     IdempotencyConflictError: 409,
     UnknownCategoryError: 400,
@@ -59,11 +62,17 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
     # only on the single event-loop thread (see db.connect); a sync/threadpool route
     # must add a read lock or per-thread connections first.
     mcp_app = build_mcp(service).http_app(path="/")  # ASGI app; its lifespan drives MCP
+    sync_runner = PeriodicSyncRunner(service.vault.root, embedder=service.embedder)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         async with mcp_app.lifespan(app):  # nest so the /mcp mount still serves
             worker_svc, task, stop = None, None, asyncio.Event()
+            sync_task = None
+            interval = service.vault.config.storage.sync_interval_seconds
+            if interval > 0:
+                sync_task = asyncio.create_task(
+                    sync_runner.run_periodically(stop, interval))
             if start_worker:
                 # A WORKER-LOCAL MemService over the same vault: its OWN index+ops conns,
                 # so a job handler's ctx.entities.*/events/jobs run entirely off-loop on the
@@ -76,13 +85,16 @@ def create_app(service: MemService, start_worker: bool = False) -> FastAPI:
             try:
                 yield
             finally:
+                stop.set()
+                if sync_task is not None:
+                    await sync_task
                 if task is not None:
-                    stop.set()
                     await task
                     worker_svc.close()
 
     app = FastAPI(lifespan=lifespan)                  # combine so the /mcp mount serves
     app.state.service = service
+    app.state.sync_runner = sync_runner
     for error_cls, status_code in _ERROR_STATUS.items():
         app.add_exception_handler(error_cls, _handler(status_code))
 

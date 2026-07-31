@@ -75,8 +75,24 @@ def _events_human(data: list[dict]) -> str:
 def jobs_list(ctx: typer.Context, limit: int = typer.Option(50, "--limit")) -> None:
     from mem.cli.main import out
     resp = request(api_client(ctx.obj.settings), "GET", "/admin/jobs", params={"limit": limit})
-    out(ctx, resp.json(), lambda d: "\n".join(
-        f"{j['id']} {j['type']} {j['status']} attempts={j['attempts']}" for j in d) or "(no jobs)")
+    out(ctx, resp.json(), _jobs_human)
+
+def _jobs_human(data: list[dict]) -> str:
+    if not data:
+        return "(no jobs)"
+    lines = [f"{j['id']} {j['type']} {j['status']} attempts={j['attempts']}" for j in data]
+    return "\n".join(
+        f"{line}\n  error: {j['last_error']}" if j.get("last_error") else line
+        for line, j in zip(lines, data, strict=True))
+
+@cli_guard
+def jobs_show(ctx: typer.Context, job_id: int = typer.Argument(...)) -> None:
+    from mem.cli.main import out
+    resp = request(api_client(ctx.obj.settings), "GET", f"/admin/jobs/{job_id}")
+    out(ctx, resp.json(), lambda d: (
+        f"{d['id']} {d['type']} {d['status']} attempts={d['attempts']}\n"
+        f"result: {d['result']}"
+    ))
 
 @cli_guard
 def jobs_retry(ctx: typer.Context, job_id: int = typer.Argument(...)) -> None:

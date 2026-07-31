@@ -1,0 +1,4 @@
+# Training config — fill in for your project.
+epochs: 1
+batch_size: 32
+lr: 1e-3

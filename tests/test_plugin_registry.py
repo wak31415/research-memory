@@ -81,7 +81,20 @@ def test_context_blobs_created_lazily_and_secrets_read_plugin_config(tmp_path):
         assert not blobs.exists()  # not created until accessed
         assert ctx.blobs == blobs and blobs.is_dir()
         assert ctx.entities.save == svc.save  # facade binds service verbs
+        assert ctx.presentation.put == svc.put_inline_asset
         assert ctx.secrets.get("api_key") == "secret-123"
         assert ctx.secrets.get("missing", "d") == "d"
+        assert ctx.secrets.configured is True
+    finally:
+        svc.close()
+
+
+def test_context_secrets_not_configured_when_plugin_table_absent(tmp_path):
+    root = tmp_path / "vault"
+    Vault.init(root)  # default config.toml has no [plugin.zotero] table
+    svc = MemService(root, embedder=None)
+    try:
+        ctx = PluginContext("zotero", svc)
+        assert ctx.secrets.configured is False
     finally:
         svc.close()

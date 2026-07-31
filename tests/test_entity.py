@@ -133,3 +133,35 @@ def test_non_default_media_type_round_trips_and_edits():
     out = render_document(apply_entity_to_document(e2, doc2))
     assert "media_type: text/csv" in out
     assert "_fulltext/new.csv" in out and "_fulltext/t.csv" not in out
+
+
+def test_legacy_project_reads_as_projects_and_rewrites_canonically():
+    doc = parse_document(SPEC)
+    entity = entity_from_document(doc)
+    assert entity.projects == ["castle"] and entity.project == "castle"
+    out = render_document(apply_entity_to_document(entity, doc))
+    assert "projects: [castle]" in out and "\nproject:" not in out
+
+
+def test_workspace_fields_round_trip():
+    text = """---
+id: 01EXP
+category: experiment
+title: Sweep
+projects: [castle, scaling]
+created: 2026-07-21T16:40:00Z
+updated: 2026-07-21T16:40:00Z
+status: running
+outcome: promising
+estimated_gpu_hours: 12.5
+estimated_impact: high
+---
+Body.
+"""
+    doc = parse_document(text)
+    entity = entity_from_document(doc)
+    assert entity.projects == ["castle", "scaling"]
+    assert entity.outcome == "promising"
+    assert entity.estimated_gpu_hours == 12.5
+    assert entity.estimated_impact == "high"
+    assert render_document(apply_entity_to_document(entity, doc)) == text

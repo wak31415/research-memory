@@ -1,0 +1,4 @@
+interface:
+  display_name: "Research Auto"
+  short_description: "Drive the research loop end to end"
+  default_prompt: "Use $research-auto to reconcile research memory and drive the experiment loop end to end, from hypothesis selection through results and hand-off to writing."

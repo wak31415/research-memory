@@ -1,0 +1,1959 @@
+"""Canonical Notion storage backend using one managed data source per category."""
+from __future__ import annotations
+
+import fcntl
+import functools
+import hashlib
+import json
+import os
+import re
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from mem.errors import MemError, NotFoundError, RevisionMismatchError, StorageConflictError
+from mem.frontmatter import new_document, parse_document, render_document
+from mem.storage import InlineAsset, ScanBatch, StoredContent
+
+from .client import NotionClient
+from .legacy_migration import mark_completed, plan_legacy_project_migration
+from .markdown_regions import (
+    PROJECT_NARRATIVE_END,
+    PROJECT_NARRATIVE_START,
+    plan_home_navigation_removal,
+    plan_home_navigation_update,
+    plan_project_narrative_update,
+    render_project_narrative,
+)
+from .project_mapping import project_page_maps
+from .property_codecs import decode_managed_fields, encode_managed_fields
+from .schema import (
+    BASE_PROPERTIES,
+    HIDDEN_PROPERTIES,
+    category_icon,
+    desired_properties,
+    missing_or_incompatible,
+    select_option_additions,
+    select_option_updates,
+)
+from .workspace import ManagedResource, plan_reconciliation, record_reconciled
+from .workspace_layout import (
+    category_database_title,
+    home_layout,
+    layout_fingerprint,
+    project_layout,
+    tables_layout,
+)
+from .workspace_views import page_resources
+
+# Kept as a public compatibility alias for plugin consumers. New schema
+# operations always use category-aware ``desired_properties``.
+STANDARD_PROPERTIES = BASE_PROPERTIES
+DEFAULT_HIDDEN_PROPERTIES = HIDDEN_PROPERTIES
+
+DIGEST_START = "<!-- mem:digest:start -->"
+DIGEST_END = "<!-- mem:digest:end -->"
+FULL_TEXT_START = "<!-- mem:full-text:start -->"
+FULL_TEXT_END = "<!-- mem:full-text:end -->"
+FIGURES_START = "<!-- mem:figures:start -->"
+FIGURES_END = "<!-- mem:figures:end -->"
+
+
+def locked(method):
+    """Run a public entry point under the vault's provider-state lock."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._state_lock():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+def revision(content: str | bytes) -> str:
+    data = content.encode() if isinstance(content, str) else content
+    return hashlib.sha256(data).hexdigest()
+
+
+def normalize_markdown(content: str) -> str:
+    """Undo Notion Markdown transformations that make YAML frontmatter invalid."""
+    content = re.sub(
+        r"\\<!--(?P<body>[^\n]*?)--\\>",
+        lambda match: "<!--" + match.group("body").replace("\\:", ":") + "-->",
+        content,
+    )
+    if not content.startswith("---\n"):
+        return content
+    end = content.find("\n---", 4)
+    if end < 0:
+        return content
+    frontmatter = content[4:end]
+    lines = []
+    for line in frontmatter.splitlines():
+        line = line.replace("\t", "  ", 1) if line.startswith("\t") else line
+        flow_item = re.match(r"^(\s*-\s+)\\\{(.*)\\\}$", line)
+        if flow_item:
+            line = f"{flow_item.group(1)}{{{flow_item.group(2)}}}"
+        # Notion linkifies URL scalars even inside the YAML fence. An unquoted
+        # Markdown link starts with ``[`` and is parsed as a malformed YAML flow
+        # sequence. JSON string quoting is also valid YAML and preserves the value.
+        linked_scalar = re.match(
+            r"^(?P<prefix>\s*[^:#][^:]*:\s*)"
+            r"(?P<value>.*\[[^\]\n]+\]\([^)]+\).*)\s*$",
+            line,
+        )
+        if linked_scalar:
+            # Notion autolinks URL-like YAML scalars. It either repeats the
+            # scalar as both label and target, or prepends a web scheme to a
+            # hostname-looking logical ref such as ``seed-paper.md``.
+            # Non-equivalent links may be intentional metadata and are kept.
+            value = linked_scalar.group("value")
+            def restore(match: re.Match[str]) -> str:
+                label, target = match.group("label"), match.group("target")
+                if target == label or target in {f"http://{label}", f"https://{label}"}:
+                    return label
+                return match.group(0)
+
+            value = re.sub(
+                r"\[(?P<label>[^\]\n]+)\]\((?P<target>[^)\n]+)\)",
+                restore,
+                value,
+            )
+            line = (
+                f"{linked_scalar.group('prefix')}"
+                f"{json.dumps(value)}"
+            )
+        lines.append(line)
+    normalized = "\n".join(lines)
+    return f"---\n{normalized}{content[end:]}"
+
+
+def _region(body: str, start: str, end: str) -> str | None:
+    begin = body.find(start)
+    finish = body.find(end, begin + len(start))
+    if begin < 0 or finish < 0:
+        return None
+    return body[begin + len(start) : finish].strip()
+
+
+_UPLOAD_IMAGE = re.compile(r"!\[[^\]]*\]\(notion-upload://[^)\s]+\)")
+
+
+def _isolate_upload_images(markdown: str) -> str:
+    """Give every upload image reference a line of its own.
+
+    Notion only turns a Markdown image into an image block when the image is
+    the entire line; anything else on the line makes it a paragraph and the
+    image is dropped. Marker prefixes most figures with a ``<span id=...>``
+    anchor on the same line, so those uploads were silently discarded and left
+    fewer empty slots than ``_append_inline_images`` had uploads to place.
+    """
+    if not _UPLOAD_IMAGE.search(markdown):
+        return markdown
+    lines: list[str] = []
+    for line in markdown.splitlines():
+        cursor, parts = 0, []
+        for match in _UPLOAD_IMAGE.finditer(line):
+            parts.append(line[cursor : match.start()])
+            parts.append(match.group(0))
+            cursor = match.end()
+        if not parts:
+            lines.append(line)
+            continue
+        parts.append(line[cursor:])
+        lines.extend(part for part in (piece.strip() for piece in parts) if part)
+    return "\n".join(lines) + ("\n" if markdown.endswith("\n") else "")
+
+
+_STANDALONE_IMAGE = re.compile(r"^!\[[^\]]*\]\([^)\s]+\)$")
+# One-line constructs: heading, table row, thematic break, blockquote, and any
+# line opening with raw HTML -- which includes our own `<!-- mem:... -->` region
+# markers, so they keep their own lines.
+_ONE_LINE_BLOCK = re.compile(r"^(?:#{1,6}\s|\||>|<|-{3,}$|\*{3,}$|_{3,}$)")
+_LIST_ITEM = re.compile(r"^(?:[-*+]\s|\d+[.)]\s)")
+_HARD_BREAK = re.compile(r"(?:  +|\\)$")
+
+
+def _unwrap_paragraphs(markdown: str) -> str:
+    """Rejoin the wrapped lines of a paragraph onto a single line.
+
+    Notion's Markdown import creates one block per line: it has no concept of a
+    soft break, so a hard-wrapped paragraph -- the shape most writers and models
+    produce -- arrives as one paragraph block per source line and the prose
+    reads as disconnected fragments. Everything whose meaning depends on line
+    boundaries (fenced and indented code, tables, headings, thematic breaks,
+    standalone images, raw HTML) is emitted untouched; list items absorb their
+    own continuation lines.
+    """
+    out: list[str] = []
+    run: list[str] = []
+    fence: str | None = None
+
+    def flush() -> None:
+        if run:
+            out.append(" ".join(run))
+            run.clear()
+
+    for line in markdown.splitlines():
+        stripped = line.strip()
+        if fence is not None:  # inside a code fence nothing is reflowed
+            out.append(line)
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        if stripped.startswith(("```", "~~~")):
+            flush()
+            fence, _ = stripped[:3], out.append(line)
+            continue
+        if (
+            not stripped
+            or line.startswith(("    ", "\t"))  # indented code
+            or _STANDALONE_IMAGE.match(stripped)
+            or _ONE_LINE_BLOCK.match(stripped)
+        ):
+            flush()
+            out.append(line)
+            continue
+        if _LIST_ITEM.match(stripped):
+            flush()  # a new item ends the previous one, then absorbs its own wrap
+        hard = _HARD_BREAK.search(line)
+        # Two trailing spaces or a trailing backslash are the only ways Markdown
+        # spells a deliberate line break. Reflowing those would discard the one
+        # thing the author was explicit about, so honour them and end the run.
+        run.append(stripped + ("  " if hard and not stripped.endswith("\\") else ""))
+        if hard:
+            flush()
+    flush()
+    return "\n".join(out) + ("\n" if markdown.endswith("\n") else "")
+
+
+def _toggle(title: str, content: str) -> str:
+    children = "\n".join(f"\t{line}" if line else "\t<empty-block/>"
+                         for line in content.splitlines())
+    return f"<details>\n<summary>{title}</summary>\n{children}\n</details>"
+
+
+def _toggle_heading(title: str, content: str) -> str:
+    children = "\n".join(f"\t{line}" if line else "\t<empty-block/>"
+                         for line in content.splitlines())
+    return f"## {title} {{toggle=\"true\"}}" + (f"\n{children}" if children else "")
+
+
+def _unwrap_toggle(content: str, title: str) -> str:
+    prefix = f"<details>\n<summary>{title}</summary>\n"
+    if not content.startswith(prefix) or not content.endswith("\n</details>"):
+        return content
+    inner = content[len(prefix) : -len("\n</details>")]
+    return "\n".join(
+        "" if line == "\t<empty-block/>" else line.removeprefix("\t")
+        for line in inner.splitlines()
+    ).strip()
+
+
+def _split_paper_page(body: str) -> tuple[str, str | None, str | None] | None:
+    matches = list(re.finditer(
+        r'(?m)^## (?P<title>Full text|Figures)(?P<toggle> \{toggle="true"\})?\s*$',
+        body,
+    ))
+    if not matches:
+        return None
+    digest = body[:matches[0].start()].strip()
+    sections: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        content = body[match.end():end].strip()
+        if match.group("toggle"):
+            content = "\n".join(
+                "" if line == "\t<empty-block/>" else line.removeprefix("\t")
+                for line in content.splitlines()
+            ).strip()
+        sections[match.group("title")] = content
+    return digest, sections.get("Full text"), sections.get("Figures")
+
+
+def rich_text(value: object) -> dict[str, Any]:
+    text = "" if value is None else str(value)
+    return {
+        "rich_text": [
+            {"text": {"content": text[index : index + 2000]}}
+            for index in range(0, len(text), 2000)
+        ]
+    }
+
+
+def date_value(value: object) -> dict[str, Any]:
+    return {"date": {"start": str(value)} if value is not None else None}
+
+
+def _property_text(prop: Mapping[str, Any]) -> str:
+    kind = str(prop.get("type") or next(
+        (name for name in ("rich_text", "title", "select", "date") if name in prop), ""
+    ))
+    value = prop.get(kind)
+    if kind in {"rich_text", "title"}:
+        return "".join(
+            item.get("plain_text") or item.get("text", {}).get("content", "")
+            for item in value or []
+        )
+    if kind == "select":
+        return str((value or {}).get("name", ""))
+    if kind == "date":
+        return str((value or {}).get("start", ""))
+    return ""
+
+
+def convert_property(prop: Mapping[str, Any], desired: Mapping[str, Any]) -> dict | None:
+    """Convert representable values while repairing a managed property's type."""
+    target = next(iter(desired))
+    if prop.get("type") == target:
+        return {target: prop.get(target)}
+    text = _property_text(prop)
+    if target == "rich_text":
+        return rich_text(text)
+    if target == "title" and text:
+        return {"title": [{"text": {"content": text[:2000]}}]}
+    if target == "select":
+        return {"select": {"name": text[:100]} if text else None}
+    if target == "date":
+        return date_value(text or None)
+    if target == "multi_select" and prop.get("type") == "select":
+        return {"multi_select": [prop["select"]] if prop.get("select") else []}
+    if target == "files" and prop.get("type") == "files":
+        return {"files": prop.get("files", [])}
+    return None
+
+
+class NotionStorageBackend:
+    def __init__(
+        self,
+        vault,
+        *,
+        client: NotionClient | None = None,
+        event_source: bool | None = None,
+    ):
+        section = vault.config.storage.notion
+        token = os.environ.get(section.token_env)
+        parent = os.environ.get(section.parent_page_id_env)
+        if not token or not parent:
+            raise MemError("Notion storage requires configured token and parent page environment")
+        self.vault, self.parent_page_id = vault, parent
+        self.client = client or NotionClient(token)
+        self.resource_prefix = os.environ.get("MEM_NOTION_RESOURCE_PREFIX", "mem")
+        self.state_path = Path(vault.root) / ".mem" / "notion-provider.json"
+        self.lock_path = self.state_path.with_suffix(".lock")
+        self._nesting = threading.local()
+        self.state = self._load_state()
+        self._state_stamp = self._stamp()
+        self._scan_content: dict[str, str] = {}
+        configured = os.environ.get("MEM_NOTION_EVENT_MODE", "").lower() in {
+            "1", "true", "yes",
+        }
+        if event_source is not None or configured:
+            self.configure_event_source(configured if event_source is None else event_source)
+
+    def _load_state(self) -> dict[str, Any]:
+        try:
+            return json.loads(self.state_path.read_text())
+        except FileNotFoundError:
+            return {"categories": {}, "databases": {}, "pages": {}}
+
+    def _save_state(self) -> None:
+        """Replace the state file atomically; a torn write loses every mapping."""
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_name(f"{self.state_path.name}.tmp")
+        tmp.write_text(json.dumps(self.state, sort_keys=True))
+        tmp.replace(self.state_path)
+        self._state_stamp = self._stamp()
+
+    def _stamp(self) -> tuple[int, int] | None:
+        """Identity of the state file as last read or written by this instance."""
+        try:
+            info = self.state_path.stat()
+        except FileNotFoundError:
+            return None
+        return (info.st_mtime_ns, info.st_size)
+
+    @contextmanager
+    def _state_lock(self) -> Iterator[None]:
+        """Serialise state-mutating operations across instances and processes.
+
+        State is one JSON document rewritten wholesale, and a single
+        ``mem serve`` already runs two backends against one vault — one for
+        requests, one for the job worker — each holding its own snapshot. An
+        advisory lock plus a reload under it stops them discarding each other's
+        writes. ``flock`` is per open file description, so it serialises threads
+        in one process as well as separate processes.
+        """
+        if getattr(self._nesting, "depth", 0):
+            yield  # already held further up this call chain
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            if self._stamp() != self._state_stamp:
+                # Someone else committed since we last read or wrote; adopt it.
+                self.state = self._load_state()
+                self._state_stamp = self._stamp()
+            self._nesting.depth = 1
+            try:
+                yield
+            finally:
+                self._nesting.depth = 0
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    @locked
+    def configure_event_source(self, active: bool = True) -> None:
+        """Select webhook-backed scans; disabling restores full snapshot scans."""
+        events = self.state.setdefault("events", {})
+        events["active"] = active
+        events.setdefault("dirty_pages", {})
+        self._save_state()
+
+    @locked
+    def ingest_events(
+        self, events: list[Mapping[str, object]], *, cursor: str
+    ) -> None:
+        """Durably mark Notion pages dirty from an authenticated event receiver.
+
+        The caller owns webhook authentication and normalization. Only opaque
+        page IDs, cursor values, event hashes, and deletion flags are persisted.
+        Repeated page events coalesce to the newest state.
+        """
+        state = self.state.setdefault("events", {})
+        state["active"] = True
+        state["source_cursor"] = cursor
+        dirty = state.setdefault("dirty_pages", {})
+        for event in events:
+            page_id = event.get("page_id")
+            if not isinstance(page_id, str) or not page_id:
+                raise ValueError("Notion event requires a non-empty page_id")
+            deleted = bool(event.get("deleted", False))
+            token = revision(
+                json.dumps(
+                    {"cursor": cursor, "page_id": page_id, "deleted": deleted},
+                    sort_keys=True,
+                )
+            )
+            dirty[page_id] = {"hash": token, "deleted": deleted}
+        self._save_state()
+
+    def _ack_event_batch(self, cursor: str | None) -> None:
+        events = self.state["events"]
+        if cursor is None or cursor != events.get("emitted_cursor"):
+            return
+        dirty = events.get("dirty_pages", {})
+        for page_id, emitted in events.pop("emitted_pages", {}).items():
+            if dirty.get(page_id, {}).get("hash") != emitted["hash"]:
+                continue
+            dirty.pop(page_id, None)
+            if emitted["deleted"]:
+                ref = self._ref_for_page(page_id)
+                if ref is not None:
+                    self.state["pages"].pop(ref, None)
+        events.pop("emitted_cursor", None)
+        self._save_state()
+
+    def _ref_for_page(self, page_id: str) -> str | None:
+        return next(
+            (
+                ref for ref, page in self.state["pages"].items()
+                if page.get("page_id") == page_id
+            ),
+            None,
+        )
+
+    def _register_event_page(self, page_id: str) -> str | None:
+        page = self.client.request("GET", f"pages/{page_id}").json()
+        if page.get("in_trash") or page.get("archived"):
+            return None
+        props = page.get("properties", {})
+        try:
+            manifest = json.loads(self._plain_text(props.get("Mem Manifest", {})))
+            ref = manifest["_mem_ref"]
+        except (KeyError, json.JSONDecodeError):
+            return None
+        source_id = page.get("parent", {}).get("data_source_id")
+        category = next(
+            (name for name, value in self.state["categories"].items() if value == source_id),
+            None,
+        )
+        if category is None:
+            return None
+        self.state["pages"][ref] = {
+            "page_id": page_id,
+            "revision": self._plain_text(props.get("Revision", {})),
+            "category": category,
+            "entity_id": manifest.get("id"),
+            "properties": props,
+        }
+        return ref
+
+    def _category_config(self) -> Mapping[str, Mapping[str, Any]]:
+        configured = self.state.get("portable_categories")
+        if isinstance(configured, Mapping):
+            return configured
+        registry = getattr(self.vault, "registry", None)
+        if registry is None:
+            return {}
+        return {spec.name: spec.model_dump() for spec in registry.all()}
+
+    def _desired_properties(
+        self,
+        category: str,
+        categories: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        project_source = self.state["categories"].get("project")
+        return desired_properties(
+            category,
+            categories=categories or self._category_config(),
+            project_source_id=project_source,
+        )
+
+    def _project_enabled(self) -> bool:
+        configured = self.state.get("portable_categories")
+        return not isinstance(configured, Mapping) or "project" in configured
+
+    def _project_page_maps(self) -> tuple[dict[str, str], dict[str, str]]:
+        pages = [
+            {"id": page["page_id"], "properties": page.get("properties", {})}
+            for page in self.state["pages"].values()
+            if page.get("category") == "project"
+        ]
+        try:
+            return project_page_maps(pages)
+        except ValueError as exc:
+            raise MemError(str(exc)) from exc
+
+    def _execute_resources(
+        self, resources: list[ManagedResource]
+    ) -> dict[str, list[str]]:
+        created, updated = [], []
+        for action in plan_reconciliation(self.state, resources):
+            resource = action.resource
+            if action.operation == "create":
+                endpoint = {
+                    "page": "pages", "database": "databases", "view": "views"
+                }[resource.kind]
+                data = self.client.request(
+                    "POST", endpoint, json=action.payload
+                ).json()
+                resource_id = str(data["id"])
+                created.append(resource.key)
+            else:
+                resource_id = str(action.resource_id)
+                endpoint = {
+                    "page": f"pages/{resource_id}",
+                    "database": f"databases/{resource_id}",
+                    "view": f"views/{resource_id}",
+                }[resource.kind]
+                data = self.client.request(
+                    "PATCH", endpoint, json=action.payload
+                ).json()
+                updated.append(resource.key)
+            record_reconciled(self.state, resource, resource_id)
+            if resource.kind == "view":
+                self._format_linked_view_container(resource, data)
+            self._save_state()
+        for resource in resources:
+            if resource.kind == "view":
+                self._format_linked_view_container(resource, {})
+        self._save_state()
+        return {"created": created, "updated": updated}
+
+    def _format_linked_view_container(
+        self, resource: ManagedResource, view: Mapping[str, Any]
+    ) -> None:
+        """Visually hide the otherwise repeated ``Untitled`` database heading."""
+        container = ManagedResource(
+            key=f"{resource.key}.container",
+            kind="database",
+            version=2,
+            create_payload={},
+            update_payload={
+                "title": [{"type": "text", "text": {"content": "\u2800"}}]
+            },
+        )
+        tracked = (
+            self.state.get("workspace", {})
+            .get("resources", {})
+            .get(container.key, {})
+        )
+        if int(tracked.get("version", 0)) >= container.version:
+            return
+        parent = view.get("parent") or {}
+        database_id = parent.get("database_id") or tracked.get("id")
+        if not isinstance(database_id, str) or not database_id:
+            view_id = (
+                self.state.get("workspace", {})
+                .get("resources", {})
+                .get(resource.key, {})
+                .get("id")
+            )
+            if not isinstance(view_id, str) or not view_id:
+                return
+            current = self.client.request("GET", f"views/{view_id}").json()
+            database_id = (current.get("parent") or {}).get("database_id")
+        if not isinstance(database_id, str) or not database_id:
+            return
+        self.client.request(
+            "PATCH", f"databases/{database_id}", json=container.update_payload
+        )
+        record_reconciled(self.state, container, database_id)
+
+    def _property_id(self, category: str, name: str) -> str:
+        cache = self.state.setdefault("workspace", {}).setdefault("property_ids", {})
+        cache_key = f"{category}.{name}"
+        if isinstance(cache.get(cache_key), str):
+            return cache[cache_key]
+        source_id = self.state["categories"][category]
+        source = self.client.request("GET", f"data_sources/{source_id}").json()
+        prop = source.get("properties", {}).get(name, {})
+        property_id = prop.get("id")
+        if not isinstance(property_id, str) or not property_id:
+            raise MemError(f"Notion {category} data source has no '{name}' property")
+        cache[cache_key] = property_id
+        self._save_state()
+        return property_id
+
+    @staticmethod
+    def _notion_url(resource_id: str) -> str:
+        return f"https://www.notion.so/{resource_id.replace('-', '')}"
+
+    def _reconcile_home_navigation(self) -> None:
+        labels = (
+            ("project", "Projects"),
+            ("experiment", "All experiments"),
+            ("paper", "Paper library"),
+        )
+        links = [
+            (label, self._notion_url(self.state["databases"][category]))
+            for category, label in labels
+            if category in self.state.get("databases", {})
+        ]
+        links.append(("Inbox", self._notion_url(self.parent_page_id)))
+        explore = (
+            self.state.get("workspace", {})
+            .get("resources", {})
+            .get("page.explore", {})
+            .get("id")
+        )
+        if isinstance(explore, str):
+            links.append(("Explore all research data", self._notion_url(explore)))
+        fingerprint = revision(json.dumps(links, separators=(",", ":")))
+        workspace = self.state.setdefault("workspace", {})
+        if workspace.get("home_navigation") == fingerprint:
+            return
+        current = self.client.request(
+            "GET", f"pages/{self.parent_page_id}/markdown"
+        ).json()
+        update = plan_home_navigation_update(
+            current["markdown"],
+            links,
+            truncated=bool(current.get("truncated")),
+        )
+        if update:
+            self.client.request(
+                "PATCH",
+                f"pages/{self.parent_page_id}/markdown",
+                json=update.payload(),
+            )
+        workspace["home_navigation"] = fingerprint
+        self._save_state()
+
+    def _remove_home_navigation(self) -> None:
+        current = self.client.request(
+            "GET", f"pages/{self.parent_page_id}/markdown"
+        ).json()
+        update = plan_home_navigation_removal(
+            current["markdown"],
+            truncated=bool(current.get("truncated")),
+        )
+        if update:
+            self.client.request(
+                "PATCH",
+                f"pages/{self.parent_page_id}/markdown",
+                json=update.payload(),
+            )
+
+    def _retire_managed_dashboards(self) -> None:
+        workspace = self.state.get("workspace", {})
+        tracked = workspace.get("resources", {})
+        dashboards = [
+            key for key in tracked
+            if key == "homepage.dashboard"
+            or (key.startswith("project.") and key.endswith(".dashboard"))
+        ]
+        if not dashboards:
+            return
+        if "homepage.dashboard" in dashboards:
+            self._remove_home_navigation()
+            workspace.pop("home_navigation", None)
+        prefixes = []
+        for key in dashboards:
+            view_id = tracked[key]["id"]
+            view = self.client.request("GET", f"views/{view_id}").json()
+            database_id = (view.get("parent") or {}).get("database_id")
+            if not isinstance(database_id, str):
+                raise MemError(f"managed dashboard '{key}' has no parent database")
+            self.client.request(
+                "PATCH", f"databases/{database_id}", json={"in_trash": True}
+            )
+            prefixes.append(
+                "homepage."
+                if key == "homepage.dashboard"
+                else key.removesuffix("dashboard")
+            )
+        for key in list(tracked):
+            if any(key.startswith(prefix) for prefix in prefixes):
+                del tracked[key]
+        self._save_state()
+
+    def _delete_block(self, block_id: str) -> None:
+        """Trash a block, tolerating one already removed by a previous run."""
+        try:
+            self.client.request("DELETE", f"blocks/{block_id}")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {400, 404}:
+                raise
+
+    def _live_project_pages(self) -> dict[str, str]:
+        """Project pages read from Notion, so a lost state file still sweeps clean."""
+        source_id = self.state["categories"].get("project")
+        if not source_id:
+            return {}
+        pages = {}
+        for page in self.client.paginate("POST", f"data_sources/{source_id}/query"):
+            key = self._plain_text(dict(page.get("properties", {}).get("Project Key", {})))
+            if key:
+                pages[key] = str(page["id"])
+        return pages
+
+    def _sweep_presentation(self, page_ids: Sequence[str]) -> None:
+        """Remove managed presentation, by inspection rather than by trusting state.
+
+        Every ``child_database`` block on Home and on a project page is a
+        linked-view container this plugin created; the canonical category
+        tables live on the Raw tables page and are never touched.
+        """
+        workspace = self.state.setdefault("workspace", {})
+        presentation = workspace.setdefault("presentation", {})
+        for item in presentation.get("items", []):
+            self._delete_block(str(item["id"]))
+        presentation["items"] = []
+        presentation.pop("fingerprint", None)
+        self._save_state()
+        for page_id in page_ids:
+            containers = [
+                str(block["id"])
+                for block in self.client.paginate("GET", f"blocks/{page_id}/children")
+                if block.get("type") == "child_database"
+            ]
+            for container in containers:
+                self._delete_block(container)
+        self._remove_home_navigation()
+        workspace.pop("home_navigation", None)
+        self._retire_explore()
+        tracked = workspace.get("resources", {})
+        stale = [
+            key for key in tracked
+            if key.startswith(("homepage.", "home.", "project.", "tables."))
+        ]
+        for key in stale:
+            del tracked[key]
+        self._save_state()
+
+    def _retire_explore(self) -> None:
+        explore = (
+            self.state.get("workspace", {}).get("resources", {}).pop("page.explore", None)
+        )
+        if isinstance(explore, Mapping) and isinstance(explore.get("id"), str):
+            self._delete_block(explore["id"])
+            self._save_state()
+
+    def _build_layout(
+        self, resources: Sequence[ManagedResource], *, at_start: bool
+    ) -> list[str]:
+        """Create blocks and views in visual order, threading positioning anchors."""
+        workspace = self.state.setdefault("workspace", {})
+        items = workspace.setdefault("presentation", {}).setdefault("items", [])
+        created, anchor = [], None
+        containers: dict[str, str] = {}
+        for resource in resources:
+            if resource.kind == "block":
+                position = (
+                    {"type": "after_block", "after_block": {"id": anchor}}
+                    if anchor
+                    else {"type": "start" if at_start else "end"}
+                )
+                data = self.client.request(
+                    "PATCH",
+                    f"blocks/{resource.parent_id}/children",
+                    json={"children": [dict(resource.create_payload)], "position": position},
+                ).json()
+                anchor = str(data["results"][0]["id"])
+                items.append({"key": resource.key, "id": anchor})
+            elif resource.container_key:
+                # An extra tab on a container an earlier view already created.
+                self._create_view_tab(resource, containers[resource.container_key])
+            else:
+                anchor = self._create_positioned_view(resource, anchor)
+                containers[resource.key] = anchor
+                items.append({"key": resource.key, "id": anchor})
+            created.append(resource.key)
+            self._save_state()
+        return created
+
+    def _create_view_tab(self, resource: ManagedResource, container_id: str) -> None:
+        """Add a tab, skipping one already present.
+
+        ``POST /views`` is not idempotent and the client retries rate-limited and
+        server-error responses, so a retry whose original call actually succeeded
+        would otherwise leave a duplicate tab on the container.
+        """
+        payload = {**dict(resource.create_payload), "database_id": container_id}
+        wanted = payload.get("name")
+        existing = self.client.request(
+            "GET", "views", params={"database_id": container_id, "page_size": 100}
+        ).json()
+        for view in existing.get("results", []):
+            current = self.client.request("GET", f"views/{view['id']}").json()
+            if current.get("name") == wanted:
+                return
+        self.client.request("POST", "views", json=payload)
+
+    def _create_positioned_view(
+        self, resource: ManagedResource, anchor: str | None
+    ) -> str:
+        """Create a linked view, then title, describe, and iconify its container."""
+        payload = dict(resource.create_payload)
+        create_database = dict(payload["create_database"])
+        if anchor:
+            create_database["position"] = {"type": "after_block", "block_id": anchor}
+        payload["create_database"] = create_database
+        data = self.client.request("POST", "views", json=payload).json()
+        database_id = (data.get("parent") or {}).get("database_id")
+        if not isinstance(database_id, str) or not database_id:
+            raise MemError(f"managed view '{resource.key}' has no container database")
+        if resource.container:
+            self.client.request(
+                "PATCH", f"databases/{database_id}", json=dict(resource.container)
+            )
+        # The inline container's block ID is its database ID, so it anchors the
+        # next item in the layout.
+        return database_id
+
+    @locked
+    def reconcile_presentation(self) -> dict[str, list[str]]:
+        """Sweep managed presentation and rebuild it in the designed order.
+
+        Views cannot change type in place and provider state can be lost, so the
+        layout is rebuilt wholesale whenever its fingerprint changes and skipped
+        entirely when it has not.
+        """
+        self._retire_managed_dashboards()
+        report = self._execute_resources(page_resources(self.parent_page_id))
+        sources = self.state["categories"]
+        data_page = (
+            self.state.get("workspace", {})
+            .get("resources", {})
+            .get("page.data", {})
+            .get("id")
+        )
+        project_pages = self._live_project_pages()
+        status_id = (
+            self._property_id("experiment", "Status")
+            if project_pages and "experiment" in sources
+            else ""
+        )
+        layouts = [
+            (self.parent_page_id, home_layout(self.parent_page_id, sources), True)
+        ]
+        if data_page:
+            layouts.append((data_page, tables_layout(data_page, sorted(sources)), True))
+        for key, page_id in sorted(project_pages.items()):
+            layouts.append((
+                page_id,
+                project_layout(key, page_id, sources, status_property_id=status_id),
+                False,
+            ))
+        desired = [resource for _, resources, _ in layouts for resource in resources]
+        fingerprint = layout_fingerprint(desired)
+        presentation = self.state.setdefault("workspace", {}).setdefault(
+            "presentation", {}
+        )
+        if presentation.get("fingerprint") == fingerprint:
+            return {**report, "unchanged": True}
+        self._reconcile_category_databases()
+        self._sweep_presentation([self.parent_page_id, *project_pages.values()])
+        for _, resources, at_start in layouts:
+            report["created"].extend(self._build_layout(resources, at_start=at_start))
+        self.state["workspace"]["presentation"]["fingerprint"] = fingerprint
+        self.state.pop("pending_presentation", None)
+        self._save_state()
+        return report
+
+    def _reconcile_category_databases(self) -> None:
+        """Give each canonical table a human title and an icon, once."""
+        workspace = self.state.setdefault("workspace", {})
+        titled = workspace.setdefault("category_titles", {})
+        for category, database_id in sorted(self.state.get("databases", {}).items()):
+            payload = category_database_title(category)
+            if titled.get(category) == database_id:
+                continue
+            self.client.request("PATCH", f"databases/{database_id}", json=payload)
+            titled[category] = database_id
+            self._save_state()
+
+    def _reconcile_project_or_defer(self, ref: str, project_key: str) -> None:
+        source_id = self.state["categories"].get("experiment")
+        page_id = self.state["pages"][ref]["page_id"]
+        if source_id is None:
+            self.state.setdefault("pending_presentation", {})[ref] = {
+                "project_key": project_key,
+                "reason": "experiment source is not provisioned",
+            }
+            self._save_state()
+            return
+        try:
+            self._build_layout(
+                project_layout(
+                    project_key,
+                    page_id,
+                    self.state["categories"],
+                    status_property_id=self._property_id("experiment", "Status"),
+                ),
+                at_start=False,
+            )
+            self.state["workspace"]["presentation"].pop("fingerprint", None)
+            self._save_state()
+        except Exception as exc:
+            self.state.setdefault("pending_presentation", {})[ref] = {
+                "project_key": project_key,
+                "reason": str(exc),
+            }
+            self._save_state()
+
+    def _scan_events(self, cursor: str | None) -> ScanBatch:
+        self._ack_event_batch(cursor)
+        events = self.state["events"]
+        emitted = {}
+        items = []
+        for page_id, event in sorted(events.get("dirty_pages", {}).items()):
+            ref = self._ref_for_page(page_id)
+            deleted = bool(event["deleted"])
+            if ref is None and not deleted:
+                ref = self._register_event_page(page_id)
+            emitted[page_id] = {"hash": event["hash"], "deleted": deleted}
+            if ref is None:
+                continue
+            if deleted:
+                items.append(
+                    StoredContent(ref, self.state["pages"][ref].get("revision", ""), deleted=True)
+                )
+                continue
+            markdown = normalize_markdown(
+                self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
+            )
+            properties = self.state["pages"][ref].get("properties", {})
+            canonical = self._canonical_content(markdown, properties, ref=ref)
+            self._scan_content[ref] = canonical
+            items.append(StoredContent(ref, revision(canonical)))
+        digest = revision(
+            json.dumps(
+                {"source": events.get("source_cursor"), "pages": emitted},
+                sort_keys=True,
+            )
+        )
+        next_cursor = f"notion-events:{digest}"
+        events["emitted_cursor"] = next_cursor
+        events["emitted_pages"] = emitted
+        self._save_state()
+        return ScanBatch(items=items, cursor=next_cursor, complete_snapshot=False)
+
+    @locked
+    def provision(self, category: str) -> str:
+        if (
+            category != "project"
+            and self._project_enabled()
+            and "project" not in self.state["categories"]
+        ):
+            self.provision("project")
+        if category in self.state["categories"]:
+            database_id = self.state.get("databases", {}).get(category)
+            if (
+                database_id is not None
+                and category not in self.state.get("configured_views", {})
+            ):
+                self._configure_default_view(category, database_id)
+            return self.state["categories"][category]
+        data_page = (
+            self.state.get("workspace", {})
+            .get("resources", {})
+            .get("page.data", {})
+            .get("id")
+        )
+        payload = {
+            "parent": {"type": "page_id", "page_id": data_page or self.parent_page_id},
+            "title": [{"text": {"content": f"{self.resource_prefix} · {category}"}}],
+            "is_inline": True,
+            "initial_data_source": {"properties": self._desired_properties(category)},
+        }
+        data = self.client.request("POST", "databases", json=payload).json()
+        source_id = data["data_sources"][0]["id"]
+        self.state["categories"][category] = source_id
+        self.state.setdefault("databases", {})[category] = data["id"]
+        if data_page:
+            self.state.setdefault("workspace", {}).setdefault(
+                "database_parents", {}
+            )[category] = data_page
+        self._save_state()
+        self._configure_default_view(category, data["id"])
+        return source_id
+
+    def _configure_default_view(self, category: str, database_id: str) -> str:
+        """Hide synchronization-only properties in the database's initial view."""
+        response = self.client.request(
+            "GET", "views", params={"database_id": database_id, "page_size": 100}
+        ).json()
+        views = response.get("results", [])
+        if not views:
+            raise MemError(f"Notion database {database_id} has no configurable view")
+        view_id = views[0]["id"]
+        properties = [
+            {
+                "property_id": name,
+                "visible": name not in DEFAULT_HIDDEN_PROPERTIES,
+            }
+            for name in self._desired_properties(category)
+        ]
+        self.client.request(
+            "PATCH",
+            f"views/{view_id}",
+            json={
+                "configuration": {
+                    "type": "table",
+                    "properties": properties,
+                }
+            },
+        )
+        self.state.setdefault("configured_views", {})[category] = view_id
+        self._save_state()
+        return view_id
+
+    def schema(self) -> Mapping[str, object]:
+        actual = {}
+        for category, source_id in self.state["categories"].items():
+            actual[category] = self.client.request("GET", f"data_sources/{source_id}").json()
+        return {"categories": actual}
+
+    def schema_diff(self, portable_schema: Mapping[str, object] | None = None) -> dict[str, Any]:
+        configured = (
+            portable_schema.get("categories", {})
+            if portable_schema is not None else self._category_config()
+        )
+        configured = configured if isinstance(configured, Mapping) else {}
+        missing, incompatible, option_additions = {}, {}, {}
+        for category, source in self.schema()["categories"].items():
+            desired = self._desired_properties(category, configured)
+            actual = source.get("properties", {})
+            absent, wrong = missing_or_incompatible(actual, desired)
+            if absent:
+                missing[category] = absent
+            if wrong:
+                incompatible[category] = wrong
+            additions = {
+                name: [item["name"] for item in select_option_additions(actual[name], shape)]
+                for name, shape in desired.items()
+                if name in actual and select_option_additions(actual[name], shape)
+            }
+            if additions:
+                option_additions[category] = additions
+        return {
+            "missing_properties": missing,
+            "incompatible_properties": incompatible,
+            "select_option_additions": option_additions,
+        }
+
+    @locked
+    def apply_schema(self) -> dict[str, list[str]]:
+        """Create missing managed properties; never remove or rename user properties."""
+        applied = {}
+        for category, source_id in self.state["categories"].items():
+            source = self.client.request("GET", f"data_sources/{source_id}").json()
+            actual = source.get("properties", {})
+            desired_schema = self._desired_properties(category)
+            missing, _ = missing_or_incompatible(actual, desired_schema)
+            relation_props = {
+                f"{kind} · {target}": {
+                    "relation": {
+                        "data_source_id": self.state["categories"][target],
+                        "single_property": {},
+                    }
+                }
+                for kind, origin, target in self.state.get("relations", [])
+                if origin == category
+            }
+            desired = {name: desired_schema[name] for name in missing}
+            for name, shape in desired_schema.items():
+                if name not in actual:
+                    continue
+                options = select_option_updates(actual[name], shape)
+                if options:
+                    desired[name] = {"select": {"options": options}}
+            desired.update(relation_props)
+            if desired:
+                self.client.request(
+                    "PATCH", f"data_sources/{source_id}", json={"properties": desired}
+                )
+                applied[category] = sorted(desired)
+        return applied
+
+    @locked
+    def schema_apply(self, portable_schema: Mapping[str, object]) -> dict[str, list[str]]:
+        categories = portable_schema.get("categories", {})
+        self.state["portable_categories"] = categories
+        self._save_state()
+        self._execute_resources(page_resources(self.parent_page_id))
+        names = categories if isinstance(categories, list) else categories.keys()
+        ordered = sorted((str(category) for category in names), key=lambda item: item != "project")
+        for category in ordered:
+            self.provision(str(category))
+        for relation in portable_schema.get("relations", []):
+            if isinstance(relation, Mapping):
+                shape = [
+                    str(relation["type"]),
+                    str(relation.get("source", relation.get("from"))),
+                    str(relation.get("target", relation.get("to"))),
+                ]
+                if shape not in self.state.setdefault("relations", []):
+                    self.state["relations"].append(shape)
+        self._save_state()
+        return self.apply_schema()
+
+    @locked
+    def schema_import(
+        self, portable_schema: Mapping[str, object]
+    ) -> dict[str, object]:
+        """Adopt only structures representable by mem's portable schema."""
+        result = dict(portable_schema)
+        categories = dict(result.get("categories", {}))
+        for category in self.state["categories"]:
+            categories.setdefault(category, {})
+        result["categories"] = categories
+        result["relations"] = [
+            {"type": kind, "source": origin, "target": target}
+            for kind, origin, target in self.state.get("relations", [])
+        ]
+        return result
+
+    def _legacy_project_inputs(
+        self, sources: Mapping[str, Mapping[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        legacy_categories = {
+            category
+            for category, source in sources.items()
+            if source.get("properties", {}).get("Project")
+        }
+        pages = []
+        for category in sorted(legacy_categories):
+            source_id = self.state["categories"][category]
+            for page in self.client.paginate(
+                "POST", f"data_sources/{source_id}/query"
+            ):
+                pages.append({**page, "category": category})
+        project_pages = []
+        source_id = self.state["categories"].get("project")
+        if source_id:
+            project_pages = list(
+                self.client.paginate("POST", f"data_sources/{source_id}/query")
+            )
+        return pages, project_pages
+
+    def _create_migrated_project(self, key: str) -> None:
+        source_id = self.provision("project")
+        timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ref = f"projects/{key}.md"
+        fields = {
+            "id": f"legacy-project-{key}",
+            "category": "project",
+            "title": key,
+            "project_key": key,
+            "status": "active",
+            "created": timestamp,
+            "updated": timestamp,
+        }
+        content = render_document(new_document(fields, "Migrated from legacy Project metadata."))
+        rev = revision(content)
+        _, properties = self._properties(content, rev, ref=ref)
+        page = self.client.request(
+            "POST",
+            "pages",
+            json={
+                "parent": {"type": "data_source_id", "data_source_id": source_id},
+                "properties": properties,
+                "markdown": self._page_markdown(content, ref=ref),
+            },
+        ).json()
+        self.state["pages"][ref] = {
+            "page_id": page["id"],
+            "revision": rev,
+            "category": "project",
+            "entity_id": fields["id"],
+            "properties": properties,
+        }
+        self._save_state()
+
+    def _apply_legacy_project_migration(
+        self,
+        sources: Mapping[str, Mapping[str, Any]],
+        pages: list[dict[str, Any]],
+        project_pages: list[dict[str, Any]],
+    ) -> list[str]:
+        checkpoint = self.state.get("legacy_project_migration", {})
+        plan = plan_legacy_project_migration(
+            sources=sources,
+            pages=pages,
+            project_pages=project_pages,
+            state=checkpoint,
+        )
+        for key in plan.missing_project_keys:
+            self._create_migrated_project(key)
+        if plan.missing_project_keys:
+            project_pages = [
+                {"id": page["page_id"], "properties": page.get("properties", {})}
+                for page in self.state["pages"].values()
+                if page.get("category") == "project"
+            ]
+            plan = plan_legacy_project_migration(
+                sources=sources,
+                pages=pages,
+                project_pages=project_pages,
+                state=checkpoint,
+            )
+        projects_by_key, _ = project_page_maps(project_pages)
+        migrated = []
+        for item in plan.backfills:
+            managed = encode_managed_fields(
+                item.category,
+                {"projects": [item.project_key]},
+                project_page_ids=projects_by_key,
+            )
+            self.client.request(
+                "PATCH", f"pages/{item.page_id}", json={"properties": managed}
+            )
+            checkpoint = mark_completed(checkpoint, item.page_id)
+            self.state["legacy_project_migration"] = checkpoint
+            self._save_state()
+            migrated.append(item.page_id)
+        final = plan_legacy_project_migration(
+            sources=sources,
+            pages=pages,
+            project_pages=project_pages,
+            state=checkpoint,
+        )
+        for rename in final.renames:
+            self.client.request(
+                "PATCH",
+                f"data_sources/{self.state['categories'][rename.category]}",
+                json={
+                    "properties": {
+                        rename.property_id: {"name": rename.new_name}
+                    }
+                },
+            )
+        return migrated
+
+    def _relocate_managed_databases(self) -> list[str]:
+        if not self.state.get("databases"):
+            return []
+        self._execute_resources(page_resources(self.parent_page_id))
+        data_page = self.state["workspace"]["resources"]["page.data"]["id"]
+        parents = self.state["workspace"].setdefault("database_parents", {})
+        moved = []
+        for category, database_id in sorted(self.state.get("databases", {}).items()):
+            if parents.get(category) == data_page:
+                continue
+            self.client.request(
+                "PATCH",
+                f"databases/{database_id}",
+                json={"parent": {"type": "page_id", "page_id": data_page}},
+            )
+            parents[category] = data_page
+            self._save_state()
+            moved.append(category)
+        return moved
+
+    @locked
+    def schema_repair(
+        self, portable_schema: Mapping[str, object], confirmed: bool = False
+    ) -> dict[str, list[str]]:
+        if not confirmed:
+            raise MemError("schema repair requires explicit confirmation")
+        self.state["portable_categories"] = portable_schema.get("categories", {})
+        sources = self.schema()["categories"]
+        legacy_pages, project_pages = self._legacy_project_inputs(sources)
+        # Full migration preflight occurs before any repair write.
+        plan_legacy_project_migration(
+            sources=sources,
+            pages=legacy_pages,
+            project_pages=project_pages,
+            state=self.state.get("legacy_project_migration", {}),
+        )
+        repaired = {}
+        for category, source in sources.items():
+            desired_schema = self._desired_properties(category)
+            wrong = {
+                name: prop
+                for name, prop in source.get("properties", {}).items()
+                if name in desired_schema
+                and prop.get("type")
+                and prop.get("type") not in desired_schema[name]
+            }
+            if not wrong:
+                continue
+            source_id = self.state["categories"][category]
+            pages = list(self.client.paginate("POST", f"data_sources/{source_id}/query"))
+            migrated = {
+                page["id"]: {
+                    name: converted
+                    for name, prop in wrong.items()
+                    if (
+                        converted := convert_property(
+                            page.get("properties", {}).get(name, {}), desired_schema[name]
+                        )
+                    )
+                    is not None
+                }
+                for page in pages
+            }
+            properties = {}
+            for name, prop in wrong.items():
+                properties[prop["id"]] = {"name": f"Legacy {name}"}
+                properties[name] = desired_schema[name]
+            self.client.request(
+                "PATCH", f"data_sources/{source_id}", json={"properties": properties}
+            )
+            for page_id, values in migrated.items():
+                if values:
+                    self.client.request(
+                        "PATCH", f"pages/{page_id}", json={"properties": values}
+                    )
+            repaired[category] = sorted(wrong)
+        migrated = self._apply_legacy_project_migration(
+            sources, legacy_pages, project_pages
+        )
+        if migrated:
+            repaired["legacy_project_pages"] = migrated
+        moved = self._relocate_managed_databases()
+        if moved:
+            repaired["relocated_databases"] = moved
+        self.apply_schema()
+        return repaired
+
+    @locked
+    def declare_relation(self, kind: str, origin: str, target: str) -> None:
+        self.provision(origin)
+        self.provision(target)
+        shape = [kind, origin, target]
+        relations = self.state.setdefault("relations", [])
+        if shape not in relations:
+            relations.append(shape)
+            self._save_state()
+        self.apply_schema()
+
+    def _properties(
+        self, content: str, rev: str, *, ref: str | None = None
+    ) -> tuple[str, dict[str, Any]]:
+        document = parse_document(content)
+        fields = document.frontmatter
+        category = str(fields["category"])
+        promoted = {
+            "title", "project", "projects", "project_key", "tags", "outcome",
+            "estimated_gpu_hours", "estimated_impact",
+        }
+        manifest = {k: v for k, v in fields.items() if k not in promoted}
+        if ref is not None:
+            manifest["_mem_ref"] = ref
+        props = {
+            "Title": {"title": [{"text": {"content": str(fields["title"])[:2000]}}]},
+            "Authors": rich_text("\n".join(str(author) for author in fields.get("authors", []))),
+            "Mem ID": rich_text(fields["id"]),
+            "Tags": {"multi_select": [{"name": str(tag)[:100]} for tag in fields.get("tags", [])]},
+            "Status": {
+                "select": {"name": str(fields["status"])} if fields.get("status") else None
+            },
+            "Created": date_value(fields.get("created")),
+            "Updated": date_value(fields.get("updated")),
+            "Writer": rich_text((fields.get("provenance") or {}).get("writer")),
+            "Source": rich_text((fields.get("provenance") or {}).get("source")),
+            "Revision": rich_text(rev),
+            "Mem Manifest": rich_text(
+                json.dumps(manifest, default=str, separators=(",", ":"), ensure_ascii=False)
+            ),
+        }
+        projects_by_key, _ = self._project_page_maps()
+        try:
+            managed = encode_managed_fields(
+                category, fields, project_page_ids=projects_by_key
+            )
+        except ValueError as exc:
+            raise MemError(str(exc)) from exc
+        if category != "project" and "project" not in self.state["categories"]:
+            managed.pop("Projects", None)
+        props.update(managed)
+        for relation in fields.get("relations", []):
+            target_id = str(relation["target"])
+            target = next(
+                (
+                    page
+                    for page in self.state["pages"].values()
+                    if page.get("entity_id") == target_id
+                ),
+                None,
+            )
+            if target is None:
+                raise NotFoundError(target_id)
+            kind = str(relation["type"])
+            shape = [kind, category, target["category"]]
+            if shape not in self.state.get("relations", []):
+                raise MemError(
+                    f"undeclared relation {kind}: {category} -> {target['category']}"
+                )
+            prop = f"{kind} · {target['category']}"
+            props.setdefault(prop, {"relation": []})["relation"].append(
+                {"id": target["page_id"]}
+            )
+        return category, props
+
+    def _full_text_mode(self) -> str:
+        paper = self.vault.config.plugin.get("paper", {})
+        page = paper.get("page", {}) if isinstance(paper, dict) else {}
+        mode = page.get("full_text", "collapsed") if isinstance(page, dict) else "collapsed"
+        if mode not in {"collapsed", "expanded", "omit"}:
+            raise MemError("paper page full_text must be collapsed, expanded, or omit")
+        return mode
+
+    def _page_markdown(self, content: str, *, ref: str | None = None) -> str:
+        document = parse_document(content)
+        category = document.frontmatter.get("category")
+        if category == "project":
+            return render_project_narrative(document.body)
+        if category != "paper":
+            body = _unwrap_paragraphs(document.body)
+            if ref is not None and self.state.get("pages", {}).get(ref, {}).get("inline_images"):
+                body = re.sub(
+                    r"(?m)^!\[[^\]]*\]\(notion-upload://[^)]+\)\s*$", "", body
+                )
+            return body
+        body = _unwrap_paragraphs(_isolate_upload_images(document.body))
+        digest = _region(body, DIGEST_START, DIGEST_END)
+        full_text = _region(body, FULL_TEXT_START, FULL_TEXT_END)
+        figures = _region(body, FIGURES_START, FIGURES_END)
+        if digest is None and full_text is None and figures is None:
+            return body
+        sections = []
+        if digest:
+            sections.append(digest)
+        mode = self._full_text_mode()
+        if full_text is not None and mode != "omit":
+            rendered = (
+                _toggle_heading("Full text", full_text)
+                if mode == "collapsed"
+                else f"## Full text\n\n{full_text}"
+            )
+            sections.append(rendered)
+        native_figures = (
+            self.state.get("pages", {}).get(ref, {}).get("inline_images", [])
+            if ref is not None else []
+        )
+        if figures or native_figures:
+            sections.append(_toggle_heading("Figures", "" if native_figures else figures or ""))
+        return "\n\n".join(sections) + ("\n" if sections else "")
+
+    @staticmethod
+    def _image_payload(image: Mapping[str, str]) -> dict[str, Any]:
+        return {
+            "caption": [{
+                "type": "text",
+                "text": {"content": image["caption"][:2000]},
+            }] if image.get("caption") else [],
+            "type": "file_upload",
+            "file_upload": {"id": image["upload_id"]},
+        }
+
+    @staticmethod
+    def _upload_ids(markdown: str) -> list[str]:
+        pattern = re.compile(
+            r"!\[[^\]]*\]\(notion-upload://(?P<markdown>[^)\s]+)\)"
+            r"|<img\b[^>]*?\bsrc=[\"']notion-upload://(?P<html>[^\"']+)[\"'][^>]*>",
+            re.IGNORECASE,
+        )
+        return [
+            match.group("markdown") or match.group("html")
+            for match in pattern.finditer(markdown)
+        ]
+
+    def _empty_image_slots(
+        self,
+        parent_id: str,
+        blocks: list[Mapping[str, Any]],
+    ) -> list[tuple[str, Mapping[str, Any]]]:
+        found = []
+        for block in blocks:
+            image = block.get("image", {}) if block.get("type") == "image" else {}
+            subtype = image.get("type")
+            if subtype == "external" and not (image.get("external") or {}).get("url"):
+                found.append((parent_id, block))
+            if block.get("has_children"):
+                children = list(
+                    self.client.paginate("GET", f"blocks/{block['id']}/children")
+                )
+                found.extend(self._empty_image_slots(str(block["id"]), children))
+        return found
+
+    def _restore_upload_refs(self, markdown: str, ref: str) -> str:
+        """Replace expiring Notion file URLs with stable backend upload references."""
+        images = self.state.get("pages", {}).get(ref, {}).get("inline_images", [])
+        uploads = {
+            image.get("caption") or image["name"]: image["upload_id"]
+            for image in images
+        }
+
+        def restore(match: re.Match[str]) -> str:
+            upload_id = uploads.get(match.group("alt"))
+            if upload_id is None:
+                return match.group(0)
+            return f"![{match.group('alt')}](notion-upload://{upload_id})"
+
+        return re.sub(
+            r"!\[(?P<alt>[^\]]*)\]\((?P<url>[^)\s]+)\)",
+            restore,
+            markdown,
+        )
+
+    def _append_inline_images(self, ref: str, rendered_markdown: str) -> None:
+        page = self.state["pages"][ref]
+        images = page.get("inline_images", [])
+        if not images:
+            return
+        blocks = list(self.client.paginate("GET", f"blocks/{page['page_id']}/children"))
+        full_text_index = next(
+            (
+                index for index, block in enumerate(blocks)
+                if block.get("type") == "heading_2"
+                and "".join(
+                    item.get("plain_text", "")
+                    for item in block.get("heading_2", {}).get("rich_text", [])
+                ) == "Full text"
+            ),
+            None,
+        )
+        figures = next(
+            (
+                block for block in blocks
+                if block.get("type") == "heading_2"
+                and "".join(
+                    item.get("plain_text", "")
+                    for item in block.get("heading_2", {}).get("rich_text", [])
+                ) == "Figures"
+            ),
+            None,
+        )
+        upload_ids = self._upload_ids(rendered_markdown)
+        if upload_ids and full_text_index is not None:
+            full_text = blocks[full_text_index]
+            if full_text.get("has_children"):
+                inline_parent_id = str(full_text["id"])
+                inline_scope = list(
+                    self.client.paginate(
+                        "GET", f"blocks/{full_text['id']}/children"
+                    )
+                )
+            else:
+                inline_parent_id = str(page["page_id"])
+                figures_index = blocks.index(figures) if figures is not None else len(blocks)
+                inline_scope = blocks[full_text_index + 1 : figures_index]
+            empty_slots = self._empty_image_slots(inline_parent_id, inline_scope)
+            if len(empty_slots) != len(upload_ids):
+                raise MemError(
+                    "Notion rendered an unexpected number of inline figure blocks "
+                    f"({len(empty_slots)} for {len(upload_ids)} uploads)"
+                )
+            images_by_upload = {image["upload_id"]: image for image in images}
+            for (parent_id, block), upload_id in zip(
+                empty_slots, upload_ids, strict=True
+            ):
+                try:
+                    image = images_by_upload[upload_id]
+                except KeyError as exc:
+                    raise MemError(
+                        f"Notion inline figure references unknown upload {upload_id}"
+                    ) from exc
+                self.client.request(
+                    "PATCH",
+                    f"blocks/{parent_id}/children",
+                    json={
+                        "children": [{
+                            "type": "image",
+                            "image": self._image_payload(image),
+                        }],
+                        "position": {
+                            "type": "after_block",
+                            "after_block": {"id": block["id"]},
+                        },
+                    },
+                )
+                self.client.request("DELETE", f"blocks/{block['id']}")
+        target_id = figures["id"] if figures is not None else page["page_id"]
+        children = [
+            {
+                "type": "image",
+                "image": self._image_payload(image),
+            }
+            for image in images
+        ]
+        for index in range(0, len(children), 100):
+            self.client.request(
+                "PATCH", f"blocks/{target_id}/children",
+                json={"children": children[index:index + 100]},
+            )
+
+    def _canonical_content(
+        self,
+        markdown: str,
+        properties: Mapping[str, Any],
+        *,
+        ref: str | None = None,
+    ) -> str:
+        if ref is not None:
+            markdown = self._restore_upload_refs(markdown, ref)
+        manifest_text = self._plain_text(dict(properties.get("Mem Manifest", {})))
+        legacy = parse_document(markdown) if markdown.startswith(("---\n", "---\r\n")) else None
+        if not manifest_text:
+            if legacy is not None:
+                return markdown
+            raise MemError("Notion page is missing its Mem Manifest")
+        try:
+            fields = json.loads(manifest_text)
+        except json.JSONDecodeError as exc:
+            raise MemError("Notion page has an invalid Mem Manifest") from exc
+        if legacy is not None:
+            fields = {**dict(legacy.frontmatter), **fields}
+        fields.pop("_mem_ref", None)
+        fields["id"] = self._plain_text(dict(properties.get("Mem ID", {}))) or fields.get("id")
+        fields["title"] = self._plain_text(dict(properties.get("Title", {}))) or fields.get("title")
+        category = str(fields.get("category", ""))
+        _, project_keys_by_page = self._project_page_maps()
+        try:
+            managed = decode_managed_fields(
+                category,
+                properties,
+                project_keys_by_page=project_keys_by_page,
+            )
+        except ValueError as exc:
+            raise MemError(str(exc)) from exc
+        for field in (
+            "project", "projects", "project_key", "outcome",
+            "estimated_gpu_hours", "estimated_impact",
+        ):
+            fields.pop(field, None)
+        fields.update(managed)
+        tags_prop = properties.get("Tags", {})
+        tags = [
+            item.get("name", "") for item in tags_prop.get("multi_select", [])
+            if item.get("name")
+        ]
+        if tags:
+            fields["tags"] = tags
+        else:
+            fields.pop("tags", None)
+        authors = self._plain_text(dict(properties.get("Authors", {})))
+        if authors:
+            fields["authors"] = [item.strip() for item in authors.splitlines() if item.strip()]
+        else:
+            fields.pop("authors", None)
+        for field, prop_name in (("status", "Status"), ("created", "Created"),
+                                 ("updated", "Updated")):
+            value = _property_text(properties.get(prop_name, {}))
+            if value:
+                fields[field] = value
+        writer = self._plain_text(dict(properties.get("Writer", {})))
+        source = self._plain_text(dict(properties.get("Source", {})))
+        if writer or source:
+            fields["provenance"] = {
+                key: value for key, value in (("writer", writer), ("source", source)) if value
+            }
+
+        body = legacy.body if legacy is not None else markdown
+        if category == "project":
+            narrative = _region(
+                body, PROJECT_NARRATIVE_START, PROJECT_NARRATIVE_END
+            )
+            if narrative is None:
+                raise MemError("project page is missing its managed narrative region")
+            body = narrative
+        full_text = _region(body, FULL_TEXT_START, FULL_TEXT_END)
+        figures = _region(body, FIGURES_START, FIGURES_END)
+        digest = _region(body, DIGEST_START, DIGEST_END)
+        if any(value is not None for value in (digest, full_text, figures)):
+            if full_text is not None:
+                full_text = _unwrap_toggle(full_text, "Full text")
+                full_text = full_text.removeprefix("## Full text").strip()
+            if figures is not None:
+                figures = _unwrap_toggle(figures, "Figures")
+        elif (presentation := _split_paper_page(body)) is not None:
+            digest, full_text, figures = presentation
+        if any(value is not None for value in (digest, full_text, figures)):
+            body = "\n\n".join(
+                (
+                    f"{DIGEST_START}\n{digest or ''}\n{DIGEST_END}",
+                    f"{FULL_TEXT_START}\n{full_text or ''}\n{FULL_TEXT_END}",
+                    f"{FIGURES_START}\n{figures or ''}\n{FIGURES_END}",
+                )
+            ) + "\n"
+        return render_document(new_document(fields, body))
+
+    @staticmethod
+    def _plain_text(prop: dict[str, Any]) -> str:
+        kind = prop.get("type") or ("title" if "title" in prop else "rich_text")
+        items = prop.get(kind, [])
+        return "".join(
+            item.get("plain_text") or item.get("text", {}).get("content", "")
+            for item in items
+        )
+
+    def _page_id(self, ref: str) -> str:
+        try:
+            return self.state["pages"][ref]["page_id"]
+        except KeyError as exc:
+            raise NotFoundError(ref) from exc
+
+    @locked
+    def scan(self, cursor: str | None = None) -> ScanBatch:
+        """Return a complete hash snapshot.
+
+        Notion currently provides no cursor that reliably includes direct
+        enhanced-Markdown edits: page timestamps can remain unchanged. We
+        therefore ignore the prior cursor, hash remote Markdown, and return a
+        complete snapshot. Content is retained only in this process until
+        ``read`` consumes it.
+        """
+        if self.state.get("events", {}).get("active"):
+            return self._scan_events(cursor)
+        del cursor
+        seen = set()
+        items = []
+        for category, source_id in self.state["categories"].items():
+            for page in self.client.paginate("POST", f"data_sources/{source_id}/query"):
+                props = page.get("properties", {})
+                manifest_text = self._plain_text(props.get("Mem Manifest", {}))
+                try:
+                    manifest = json.loads(manifest_text)
+                    ref = manifest["_mem_ref"]
+                except (KeyError, json.JSONDecodeError):
+                    continue
+                rev = self._plain_text(props.get("Revision", {}))
+                known = self.state["pages"].get(ref, {})
+                edited = page.get("last_edited_time", "")
+                known.update(
+                    page_id=page["id"],
+                    revision=known.get("revision", rev),
+                    category=category,
+                    entity_id=manifest.get("id"),
+                    pending_last_edited_time=edited,
+                    properties=props,
+                )
+                self.state["pages"][ref] = known
+                seen.add(ref)
+                # Neither query nor retrieve-page last_edited_time reliably changes
+                # after enhanced-Markdown edits. Hash remote Markdown for correctness;
+                # cache it only in memory so sync does not fetch a changed page twice.
+                markdown = normalize_markdown(
+                    self.client.request(
+                        "GET", f"pages/{page['id']}/markdown"
+                    ).json()["markdown"]
+                )
+                canonical = self._canonical_content(markdown, props, ref=ref)
+                self._scan_content[ref] = canonical
+                scan_revision = revision(canonical)
+                items.append(StoredContent(ref, scan_revision))
+        for ref in set(self.state["pages"]) - seen:
+            del self.state["pages"][ref]
+        self._save_state()
+        fingerprint = revision(
+            "\n".join(f"{item.ref}\0{item.revision}" for item in items)
+        )
+        return ScanBatch(items=items, cursor=f"snapshot:{fingerprint}", complete_snapshot=True)
+
+    def _live_properties(self, ref: str, page_id: str) -> Mapping[str, Any]:
+        """Re-read properties from Notion rather than trusting the local cache.
+
+        Canonical frontmatter lives in properties, not in the page body, so a
+        writer that changed only properties — every artifact attach and every
+        namespaced ``set_fields`` save — leaves the Markdown untouched. Reading
+        cached properties made the revision check blind to those changes, and
+        the next writer silently overwrote them.
+        """
+        page = self.client.request("GET", f"pages/{page_id}").json()
+        properties = page.get("properties")
+        if not isinstance(properties, Mapping):
+            return self.state["pages"][ref].get("properties", {})
+        self.state["pages"][ref]["properties"] = dict(properties)
+        return properties
+
+    @locked
+    def read(self, ref: str) -> StoredContent:
+        page_id = self._page_id(ref)
+        content = self._scan_content.pop(ref, None)
+        if content is None:
+            data = self.client.request("GET", f"pages/{page_id}/markdown").json()
+            markdown = normalize_markdown(data["markdown"])
+            content = self._canonical_content(
+                markdown,
+                self._live_properties(ref, page_id),
+                ref=ref,
+            )
+        current = revision(content)
+        self.state["pages"][ref]["revision"] = current
+        pending = self.state["pages"][ref].pop("pending_last_edited_time", None)
+        if pending is not None:
+            self.state["pages"][ref]["last_edited_time"] = pending
+        self._save_state()
+        return StoredContent(ref, current, content)
+
+    @locked
+    def create(self, ref: str, content: str) -> StoredContent:
+        if ref in self.state["pages"]:
+            raise MemError(f"content already exists: {ref}")
+        rev = revision(content)
+        document = parse_document(content)
+        category = str(document.frontmatter["category"])
+        source_id = self.provision(category)
+        _, properties = self._properties(content, rev, ref=ref)
+        payload = {
+            "parent": {"type": "data_source_id", "data_source_id": source_id},
+            "icon": category_icon(category),
+            "properties": properties,
+            "markdown": self._page_markdown(content, ref=ref),
+        }
+        page = self.client.request("POST", "pages", json=payload).json()
+        self.state["pages"][ref] = {
+            "page_id": page["id"],
+            "revision": rev,
+            "category": category,
+            "entity_id": str(document.frontmatter["id"]),
+            "last_edited_time": page.get("last_edited_time", ""),
+            "properties": properties,
+        }
+        self._save_state()
+        if category == "project":
+            project_key = document.frontmatter.get("project_key")
+            if project_key:
+                self._reconcile_project_or_defer(ref, str(project_key))
+        canonical = self.read(ref)
+        if canonical.revision != rev:
+            _, canonical_props = self._properties(
+                canonical.content or "", canonical.revision, ref=ref
+            )
+            self.client.request(
+                "PATCH", f"pages/{page['id']}", json={"properties": canonical_props}
+            )
+        return canonical
+
+    def _check(self, ref: str, expected: str) -> StoredContent:
+        current = self.read(ref)
+        if current.revision != expected:
+            raise RevisionMismatchError(expected, current.revision)
+        return current
+
+    @locked
+    def replace(self, ref: str, content: str, if_revision: str) -> StoredContent:
+        self._check(ref, if_revision)
+        page_id = self._page_id(ref)
+        page_markdown = self._page_markdown(content, ref=ref)
+        category = str(parse_document(content).frontmatter["category"])
+        if category == "project":
+            current = self.client.request("GET", f"pages/{page_id}/markdown").json()
+            update = plan_project_narrative_update(
+                current["markdown"], parse_document(content).body,
+                truncated=bool(current.get("truncated")),
+            )
+            result = (
+                current
+                if update is None
+                else self.client.request(
+                    "PATCH", f"pages/{page_id}/markdown", json=update.payload()
+                ).json()
+            )
+        else:
+            result = self.client.request(
+                "PATCH",
+                f"pages/{page_id}/markdown",
+                json={
+                    "type": "replace_content",
+                    "replace_content": {"new_str": page_markdown},
+                },
+            ).json()
+        actual = normalize_markdown(result.get("markdown", page_markdown))
+        # Notion canonicalizes Markdown. Verify replacement before appending
+        # native uploaded image children, whose Markdown appears only afterward.
+        immediate = normalize_markdown(
+            self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
+        )
+        if revision(immediate) != revision(actual):
+            raise StorageConflictError(revision(actual), revision(immediate))
+        self._append_inline_images(ref, page_markdown)
+        actual = normalize_markdown(
+            self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
+        )
+        _, provisional = self._properties(content, revision(content), ref=ref)
+        canonical = self._canonical_content(actual, provisional, ref=ref)
+        rev = revision(canonical)
+        _, properties = self._properties(canonical, rev, ref=ref)
+        self.client.request("PATCH", f"pages/{page_id}", json={"properties": properties})
+        self.state["pages"][ref]["revision"] = rev
+        self.state["pages"][ref]["properties"] = properties
+        self._save_state()
+        # ``canonical`` was built from the provisional properties, but the page
+        # now stores the ones derived from ``canonical`` itself. Settle by
+        # reading back -- as ``create`` already does -- so the revision handed
+        # to a caller is the one its next read will report. Callers chain
+        # writes on this value; returning an unreproducible one breaks them.
+        # Any content a scan primed for this ref predates this write, and
+        # ``read`` would serve it instead of going back to Notion.
+        self._scan_content.pop(ref, None)
+        return self.read(ref)
+
+    @locked
+    def update(
+        self, ref: str, fields: Mapping[str, object], if_revision: str
+    ) -> StoredContent:
+        current = self._check(ref, if_revision)
+        document = parse_document(current.content or "")
+        document.frontmatter.update(fields)
+        return self.replace(ref, render_document(document), current.revision)
+
+    @locked
+    def delete(self, ref: str, if_revision: str) -> None:
+        self._check(ref, if_revision)
+        self.client.request("PATCH", f"pages/{self._page_id(ref)}", json={"in_trash": True})
+        del self.state["pages"][ref]
+        self._save_state()
+
+    @locked
+    def put_inline_asset(
+        self, ref: str, name: str, content: bytes, media_type: str
+    ) -> InlineAsset:
+        from .artifacts import notion_filename, upload_file
+
+        self._page_id(ref)
+        upload_id = upload_file(self.client, notion_filename(name), content, media_type)
+        images = self.state["pages"][ref].setdefault("inline_images", [])
+        images[:] = [image for image in images if image["name"] != name]
+        images.append({"name": name, "caption": name, "upload_id": upload_id})
+        self._save_state()
+        return InlineAsset(f"notion-upload://{upload_id}", revision(content))

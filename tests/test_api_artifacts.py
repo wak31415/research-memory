@@ -2,6 +2,7 @@
 reads resolve id-then-slug via MemService, block reads report a complete
 locator plus ordinal-neighbor context, and /categories reflects the vault's
 category registry (presets, since this vault has no seeded config)."""
+import base64
 import hashlib
 
 import pytest
@@ -58,6 +59,25 @@ def test_read_artifact_happy_and_undeclared_404(client, service):
     assert client.get("/entities/01A/artifacts/nope").status_code == 404
 
 
+def test_link_remote_artifact_and_include_canonical_image(client, service):
+    created = service.save(category="paper", title="Report", body="results")
+    linked = client.post(f"/entities/{created.id}/artifacts",
+                         headers={"If-Match": f'"{created.revision}"'}, json={
+                             "id": "evals", "role": "evaluation-gallery", "kind": "directory",
+                             "uri": "ssh://gpu/runs/1/evals",
+                         })
+    assert linked.status_code == 200
+    image = client.post(f"/entities/{created.id}/images",
+                        headers={"If-Match": f'"{linked.json()["revision"]}"'}, json={
+                            "name": "plot.png", "alt": "loss",
+                            "content_base64": base64.b64encode(b"PNG").decode(),
+                        })
+    assert image.status_code == 200
+    read = service.read(created.id)
+    assert read.frontmatter["artifacts"][0]["uri"] == "ssh://gpu/runs/1/evals"
+    assert "![loss](_assets/" in read.body
+
+
 def test_read_block_context_neighbors_and_complete_locator(client, service):
     _seed(service)
     r = client.get("/entities/01A/artifacts/fulltext/blocks/p1", params={"context": 1})
@@ -72,13 +92,17 @@ def test_read_block_context_neighbors_and_complete_locator(client, service):
     assert client.get("/entities/01A/artifacts/fulltext/blocks/nope").status_code == 404
 
 
-def test_categories_lists_six_presets_with_trait_values(client):
+def test_categories_lists_seven_presets_with_trait_values(client):
     r = client.get("/categories")
     assert r.status_code == 200
     by_name = {c["name"]: c for c in r.json()}
-    assert set(by_name) == {"problem", "bug", "hypothesis", "experiment", "paper", "dataset"}
+    assert set(by_name) == {
+        "problem", "bug", "hypothesis", "experiment", "paper", "dataset", "project",
+    }
     assert by_name["hypothesis"]["status"] == ["untested", "testing", "supported", "refuted"]
     assert by_name["experiment"]["dated"] is True
+    assert by_name["experiment"]["default_status"] == "open"
+    assert by_name["project"]["default_status"] == "active"
     assert by_name["paper"]["external"] is True
     assert by_name["problem"]["folder"] == "problems"
 

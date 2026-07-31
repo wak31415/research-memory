@@ -12,12 +12,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from mem.actions import ActionRegistry
 from mem.artifacts import validate_artifact_path
+from mem.backend_migration import cleanup as cleanup_backend
+from mem.backend_migration import migrate as migrate_backend
 from mem.blocks_v1 import verify_locator
 from mem.categories import CategorySpec
+from mem.config import DEFAULT_CONFIG_TOML, load_config
 from mem.editing import apply_patch
 from mem.embed import Embedder, get_embedder
 from mem.entity import (KNOWN_FIELDS, ArtifactDecl, Entity, Provenance, Relation,
@@ -28,14 +31,20 @@ from mem.frontmatter import parse_document, render_document
 from mem.idempotency import run_idempotent
 from mem.ids import new_id
 from mem.jobs import JobQueue
-from mem.index_db import EntityRow, _from_row, all_entities, delete_entity, get_entity, open_index
-from mem.ops_db import delete_head, log_search, mark_op, open_ops, pending_ops, record_op, set_head
+from mem.index_db import (
+    EntityRow, _from_row, all_entities, delete_entity, get_entity,
+    mark_full_sync_complete, open_index, requires_full_sync,
+)
+from mem.ops_db import (delete_head, log_search, mark_op, open_ops, pending_ops,
+                        record_op, set_head, set_op_after_revision)
 from mem.plugins.registry import PluginContext, PluginRegistry, load_plugins
 from mem.reconcile import absorb_external, heal_pending
 from mem.revision import compute_revision
 from mem.search import Locator, SearchFilters, SearchResult, _filter_clause, search as run_search
 from mem.slugs import unique_slug
-from mem.sync import SyncReport, _json_safe, index_entity, sync_vault
+from mem.storage import (FileStorageBackend, InlineAsset, open_artifact_store,
+                         open_storage_backend, open_storage_backend_named)
+from mem.sync import SyncReport, _json_safe, index_entity, sync_backend
 from mem.traversal import Edge, traverse
 from mem.vault import Vault
 
@@ -50,6 +59,21 @@ def _kept(value: Any, empty: Any) -> Any:  # omitted (_UNSET) arg -> its create 
 
 def _jsonable(value: Any) -> Any:  # _UNSET arg -> a stable sentinel in the request hash
     return "\x00unset" if value is _UNSET else value
+
+
+def _project_values(project: Any, projects: Any) -> Any:
+    """Normalize the deprecated singular alias without losing omitted-vs-clear."""
+    if project is not _UNSET and projects is not _UNSET:
+        raise MemError("pass either project or projects, not both")
+    if project is not _UNSET:
+        return [] if project is None else [project]
+    if projects is _UNSET:
+        return _UNSET
+    if projects is None:
+        return []
+    if isinstance(projects, str):
+        raise MemError("projects must be a sequence of project keys")
+    return list(projects)
 
 
 _FIELD_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")  # namespaced key: the category-add token rule
@@ -124,8 +148,13 @@ class ReadResult(BaseModel):
     title: str
     revision: str
     project: str | None
+    projects: list[str]
+    project_key: str | None
     tags: list[str]
     status: str | None
+    outcome: str | None
+    estimated_gpu_hours: float | None
+    estimated_impact: str | None
     created: str
     updated: str
     body: str
@@ -138,6 +167,8 @@ class MemService:
                  plugins: bool = True):
         self.vault = Vault(vault_root)
         self.vault.mem_dir().mkdir(parents=True, exist_ok=True)
+        self.storage = open_storage_backend(self.vault)
+        self.artifact_store = open_artifact_store(self.vault)
         self.index = open_index(self.vault.mem_dir() / "index.db")
         self.ops = open_ops(self.vault.mem_dir() / "ops.db")
         self.events = EventBus(self.ops)
@@ -155,11 +186,15 @@ class MemService:
         if embedder == "auto":
             try:
                 embedder = get_embedder(self.vault.config.search.embedder)
-            except MemError as exc:
+            except Exception as exc:
+                # Any load failure (missing package, unknown prefix, unreachable
+                # or misnamed model repo) degrades to keyword-only search rather
+                # than taking down every MemService, and with it ``mem serve``.
                 logger.warning("embedder unavailable; search will be keyword-only: %s", exc)
                 embedder = None
         self.embedder = embedder
-        heal_pending(self.vault, self.index, self.ops)  # finish any crash-interrupted write
+        heal_pending(
+            self.vault, self.index, self.ops, self.storage)  # finish crash-interrupted writes
 
     def _apply_contributions(self) -> None:
         """Wire buffered plugin contributions with their owning PluginContext. Event
@@ -200,29 +235,60 @@ class MemService:
     def sync(self, rebuild: bool = False) -> tuple[SyncReport, list[str]]:
         """Rescan the vault, then record human edits as external-change ops."""
         with self._write_lock():
-            report = sync_vault(self.vault, self.index, rebuild=rebuild, embedder=self.embedder)
+            cursor_path = self.vault.mem_dir() / "cursors" / (
+                f"{self.vault.config.storage.backend}.cursor")
+            cursor = None
+            full_sync = rebuild or requires_full_sync(self.index)
+            if full_sync:
+                cursor_path.unlink(missing_ok=True)
+            else:
+                try:
+                    cursor = cursor_path.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    pass
+            report = sync_backend(
+                self.vault, self.storage, self.index, rebuild=rebuild,
+                embedder=self.embedder, cursor=cursor,
+                artifact_store=self.artifact_store)
+            if report.next_cursor is not None and not report.errors:
+                self.vault.atomic_write(cursor_path, report.next_cursor)
+            if not report.errors:
+                mark_full_sync_complete(self.index)
             return report, absorb_external(self.vault, self.index, self.ops, report)
 
     def save(self, *, category: str | None = None, title: str | None = _UNSET,
              body: str = _UNSET, project: str | None = _UNSET, tags: Sequence[str] = _UNSET,
+             projects: Sequence[str] | None = _UNSET, project_key: str | None = _UNSET,
              links: Sequence[tuple[str, str]] = (), status: str | None = _UNSET,
+             outcome: str | None = _UNSET, estimated_gpu_hours: float | None = _UNSET,
+             estimated_impact: str | None = _UNSET,
              actor: str = "user", id: str | None = None,
              if_revision: str | None = None, append: bool = False,
              set_fields: Mapping[str, Any] | None = None,
              idempotency_key: str | None = None, scope: str = "local") -> SaveResult:
         if set_fields is not None:  # slug/collision/serializable checks BEFORE any write
             _validate_set_fields(set_fields)
+        project_values = _project_values(project, projects)
         def _run() -> SaveResult:
             if append or id is not None:
                 if links:  # links are frontmatter relations set at create time only
                     raise MemError("links are only accepted on create; use the link verb")
-                return self._write_existing(id, category, title, body, project, tags,
-                                            status, if_revision, append, set_fields, actor)
-            return self._create(category, _kept(title, None), _kept(body, ""), _kept(project, None),
-                                _kept(tags, ()), links, _kept(status, None), set_fields, actor)
+                return self._write_existing(
+                    id, category, title, body, project_values, project_key, tags, status,
+                    outcome, estimated_gpu_hours, estimated_impact, if_revision, append,
+                    set_fields, actor)
+            return self._create(
+                category, _kept(title, None), _kept(body, ""),
+                _kept(project_values, ()), _kept(project_key, None), _kept(tags, ()), links,
+                status, _kept(outcome, None), _kept(estimated_gpu_hours, None),
+                _kept(estimated_impact, None), set_fields, actor)
         request = {"category": category, "title": _jsonable(title), "body": _jsonable(body),
-                   "project": _jsonable(project), "tags": _jsonable(tags),
+                   "project": _jsonable(project), "projects": _jsonable(projects),
+                   "project_key": _jsonable(project_key), "tags": _jsonable(tags),
                    "links": [list(x) for x in links], "status": _jsonable(status),
+                   "outcome": _jsonable(outcome),
+                   "estimated_gpu_hours": _jsonable(estimated_gpu_hours),
+                   "estimated_impact": _jsonable(estimated_impact),
                    "actor": actor, "id": id, "if_revision": if_revision, "append": append,
                    "set_fields": set_fields}
         with self._write_lock():
@@ -230,7 +296,8 @@ class MemService:
                                        request, _run, SaveResult)
             return result
 
-    def _write_existing(self, id, category, title, body, project, tags, status,
+    def _write_existing(self, id, category, title, body, projects, project_key, tags,
+                        status, outcome, estimated_gpu_hours, estimated_impact,
                         if_revision, append, set_fields, actor) -> SaveResult:
         """Upsert an existing entity: conditional replace or blind append. The file is
         truth -- mutate the entity parsed from disk in place (unknown frontmatter and
@@ -241,13 +308,15 @@ class MemService:
         if row is None:
             raise NotFoundError(f"entity '{id}' not found")
         path = self.vault.root / row.path
-        current = path.read_text(encoding="utf-8")
-        before = compute_revision(current)  # current file text is the revision authority
+        stored = self.storage.read(row.path)
+        current, before = stored.content or "", stored.revision
         doc = parse_document(current)
         entity = entity_from_document(doc)
         if append:
             if (if_revision is not None or category is not None or set_fields is not None
-                    or any(v is not _UNSET for v in (title, project, tags, status))):
+                    or any(v is not _UNSET for v in (
+                        title, projects, project_key, tags, status, outcome,
+                        estimated_gpu_hours, estimated_impact))):
                 raise MemError("append cannot change metadata or take --if-revision")
             if body is _UNSET:  # append has nothing to append without a body
                 raise MemError("append requires a body")
@@ -265,13 +334,24 @@ class MemService:
                 if not title:  # explicit clear of a required field -- refuse before any write
                     raise MemError("title is required")
                 entity.title = title
-            if project is not _UNSET:
-                entity.project = project
-            if tags is not _UNSET:
-                entity.tags = list(tags)
-            if status is not _UNSET:
-                self._check_status(self.vault.registry.get(entity.category), status)
-                entity.status = status
+            try:
+                if projects is not _UNSET:
+                    entity.projects = list(projects)
+                if project_key is not _UNSET and project_key != entity.project_key:
+                    raise MemError("project_key is immutable")
+                if tags is not _UNSET:
+                    entity.tags = list(tags)
+                if status is not _UNSET:
+                    self._check_status(self.vault.registry.get(entity.category), status)
+                    entity.status = status
+                if outcome is not _UNSET:
+                    entity.outcome = outcome
+                if estimated_gpu_hours is not _UNSET:
+                    entity.estimated_gpu_hours = estimated_gpu_hours
+                if estimated_impact is not _UNSET:
+                    entity.estimated_impact = estimated_impact
+            except ValidationError as exc:
+                raise MemError(str(exc)) from exc
             if body is not _UNSET:  # omitted -> keep current body; explicit "" clears it
                 entity.body = body
             op = "entity.replace"
@@ -284,8 +364,10 @@ class MemService:
         op_id = record_op(self.ops, actor=actor, op=op, entity_id=entity.id,
                           before_revision=before, after_revision=after,
                           detail={"path": row.path, "slug": row.slug})
-        self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
-        return SaveResult(id=entity.id, slug=row.slug, revision=after,
+        stored = self._commit(
+            op_id, path, text, doc, entity, row.path, after, row.slug, actor,
+            expected_revision=before)
+        return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                           path=row.path, created=False)
 
     def edit(self, id_or_slug: str, old_string: str, new_string: str, *,
@@ -301,8 +383,8 @@ class MemService:
             if if_revision is None:
                 raise MemError("--if-revision is required to edit")
             path = self.vault.root / row.path
-            current = path.read_text(encoding="utf-8")
-            before = compute_revision(current)  # file text is the revision authority
+            stored = self.storage.read(row.path)
+            current, before = stored.content or "", stored.revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # before any matching
             doc = parse_document(current)
@@ -315,8 +397,10 @@ class MemService:
             op_id = record_op(self.ops, actor=actor, op="entity.edit", entity_id=entity.id,
                               before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug})
-            self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
-            return SaveResult(id=entity.id, slug=row.slug, revision=after,
+            stored = self._commit(
+                op_id, path, text, doc, entity, row.path, after, row.slug, actor,
+                expected_revision=before)
+            return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "old_string": old_string,
                    "new_string": new_string, "if_revision": if_revision, "actor": actor}
@@ -339,8 +423,8 @@ class MemService:
             if target_row is None:
                 raise NotFoundError(f"link target '{target}' not found")
             path = self.vault.root / row.path
-            current = path.read_text(encoding="utf-8")
-            before = compute_revision(current)  # file text is the revision authority
+            stored = self.storage.read(row.path)
+            current, before = stored.content or "", stored.revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # nothing written
             doc = parse_document(current)
@@ -367,8 +451,10 @@ class MemService:
                               before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug,
                                       "target": target_row.id, "reltype": reltype})
-            self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
-            return SaveResult(id=entity.id, slug=row.slug, revision=after,
+            stored = self._commit(
+                op_id, path, text, doc, entity, row.path, after, row.slug, actor,
+                expected_revision=before)
+            return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"source": source, "target": target, "reltype": reltype, "remove": remove,
                    "if_revision": if_revision, "actor": actor}
@@ -386,14 +472,13 @@ class MemService:
             row = get_entity(self.index, id_or_slug)  # id then slug
             if row is None:
                 raise NotFoundError(f"entity '{id_or_slug}' not found")
-            path = self.vault.root / row.path
-            before = compute_revision(path.read_text(encoding="utf-8"))
+            before = self.storage.read(row.path).revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # nothing deleted
             op_id = record_op(self.ops, actor=actor, op="entity.forget", entity_id=row.id,
                               before_revision=before, detail={"path": row.path, "slug": row.slug})
             try:
-                self.vault.delete(path)
+                self.storage.delete(row.path, before)
             except Exception:
                 mark_op(self.ops, op_id, "failed")  # file never removed
                 raise
@@ -420,14 +505,19 @@ class MemService:
         row = get_entity(self.index, id_or_slug)  # id then slug
         if row is None:
             raise NotFoundError(f"entity '{id_or_slug}' not found")
-        text = (self.vault.root / row.path).read_text(encoding="utf-8")
+        stored = self.storage.read(row.path)
+        text = stored.content or ""
         doc = parse_document(text)
         entity = entity_from_document(doc)
         links = (traverse(self.index, entity.id, direction, [rel] if rel else None, depth)
                 if with_links else None)
         return ReadResult(id=entity.id, slug=row.slug, category=entity.category,
-                          title=entity.title, revision=compute_revision(text),
-                          project=entity.project, tags=entity.tags, status=entity.status,
+                          title=entity.title, revision=stored.revision,
+                          project=entity.project, projects=entity.projects,
+                          project_key=entity.project_key, tags=entity.tags,
+                          status=entity.status, outcome=entity.outcome,
+                          estimated_gpu_hours=entity.estimated_gpu_hours,
+                          estimated_impact=entity.estimated_impact,
                           created=format_ts(entity.created), updated=format_ts(entity.updated),
                           body=entity.body, frontmatter=_json_safe(doc.frontmatter), links=links)
 
@@ -450,10 +540,144 @@ class MemService:
                "vectors": vectors, "embedder": self.embedder.model_id if self.embedder else None,
                "pending_ops": len(pending_ops(self.ops))}
 
+    def portable_schema(self) -> dict:
+        return {"categories": {
+            spec.name: spec.model_dump() for spec in self.vault.registry.all()
+        }, "relations": [shape.model_dump() for shape in self.vault.config.relations.declared]}
+
+    def schema_diff(self) -> dict:
+        portable = self.portable_schema()
+        method = getattr(self.storage, "schema_diff", None)
+        return method(portable) if method else {"portable": portable, "backend": self.storage.schema()}
+
+    def schema_apply(self) -> dict:
+        method = getattr(self.storage, "schema_apply", None)
+        result = (
+            method(self.portable_schema())
+            if method else {"applied": [], "destructive": False}
+        )
+        reconcile = getattr(self.storage, "reconcile_presentation", None)
+        if reconcile is not None:
+            result["presentation"] = reconcile()
+        return result
+
+    def schema_import(self) -> dict:
+        method = getattr(self.storage, "schema_import", None)
+        if method is None:
+            return {"imported": []}
+        imported = method(self.portable_schema())
+        categories = imported.get("categories", {})
+        known = {spec.name for spec in self.vault.registry.all()}
+        additions = []
+        for name, values in categories.items():
+            if name in known:
+                continue
+            spec = CategorySpec(name=name, **(values or {}))
+            self.vault.registry.add(spec)
+            additions.append(spec)
+        relations = imported.get("relations", [])
+        existing = {tuple(shape.model_dump().values())
+                    for shape in self.vault.config.relations.declared}
+        new_relations = [shape for shape in relations
+                         if (shape["type"], shape.get("source", shape.get("from")),
+                             shape.get("target", shape.get("to"))) not in existing]
+        if additions or new_relations:
+            path = self.vault.mem_dir() / "config.toml"
+            text = path.read_text(encoding="utf-8")
+            for spec in additions:
+                text += f"\n[categories.{spec.name}]\nfolder = \"{spec.folder}\"\n"
+                if spec.dated:
+                    text += "dated = true\n"
+                if spec.external:
+                    text += "external = true\n"
+                if spec.status:
+                    text += "status = [" + ", ".join(f'"{s}"' for s in spec.status) + "]\n"
+            for shape in new_relations:
+                source, target = shape.get("source", shape.get("from")), shape.get(
+                    "target", shape.get("to"))
+                text += (f'\n[[relations.declared]]\ntype = "{shape["type"]}"\n'
+                         f'source = "{source}"\ntarget = "{target}"\n')
+            self.vault.atomic_write(path, text)
+            self.vault.config = load_config(self.vault.root)
+        return {"imported_categories": [spec.name for spec in additions],
+                "imported_relations": len(new_relations), "schema": imported}
+
+    def schema_repair(self, *, confirmed: bool) -> dict:
+        if not confirmed:
+            raise MemError("schema repair requires explicit confirmation")
+        method = getattr(self.storage, "schema_repair", None)
+        return (method(self.portable_schema(), confirmed=True) if method
+                else {"repaired": [], "legacy_retained": True})
+
+    def schema_category_add(self, name: str, *, folder: str | None = None,
+                            dated: bool = False, external: bool = False,
+                            status: Sequence[str] = ()) -> dict:
+        tokens = [name, folder, *status]
+        if any(value is not None and not _FIELD_SLUG.fullmatch(value) for value in tokens):
+            raise MemError("category names, folders, and statuses must be slug tokens")
+        spec = CategorySpec(
+            name=name, folder=folder, dated=dated, external=external,
+            status=list(status) or None)
+        self.vault.registry.add(spec)
+        path = self.vault.mem_dir() / "config.toml"
+        text = (path.read_text(encoding="utf-8")
+                if path.exists() else DEFAULT_CONFIG_TOML)
+        addition = f"\n[categories.{name}]\nfolder = \"{spec.folder}\"\n"
+        if dated:
+            addition += "dated = true\n"
+        if external:
+            addition += "external = true\n"
+        if status:
+            addition += "status = [" + ", ".join(f'"{item}"' for item in status) + "]\n"
+        self.vault.atomic_write(path, text + addition)
+        self.vault.config = load_config(self.vault.root)
+        self.dated_categories = {
+            item.name for item in self.vault.registry.all() if item.dated}
+        return spec.model_dump()
+
+    def schema_relation_add(self, type: str, *, source: str, target: str) -> dict:
+        if any(not _FIELD_SLUG.fullmatch(value) for value in (type, source, target)):
+            raise MemError("relation type and categories must be slug tokens")
+        self.vault.registry.get(source)
+        self.vault.registry.get(target)
+        item = {"type": type, "source": source, "target": target}
+        if item in [shape.model_dump() for shape in self.vault.config.relations.declared]:
+            raise MemError("relation shape is already declared")
+        path = self.vault.mem_dir() / "config.toml"
+        text = (path.read_text(encoding="utf-8")
+                if path.exists() else DEFAULT_CONFIG_TOML)
+        text += (f'\n[[relations.declared]]\ntype = "{type}"\n'
+                 f'source = "{source}"\ntarget = "{target}"\n')
+        self.vault.atomic_write(path, text)
+        self.vault.config = load_config(self.vault.root)
+        return item
+
+    def backend_migrate(self, *, to: str, copy: bool, verify: bool,
+                        cutover: bool) -> dict:
+        source_name = self.vault.config.storage.backend
+        return migrate_backend(
+            self.vault, self.storage, open_storage_backend_named(self.vault, to),
+            source_name=source_name, target_name=to, copy=copy,
+            verify=verify, cutover=cutover)
+
+    def backend_cleanup(self, *, migration: str, source: bool,
+                        confirm: str) -> dict:
+        record_path = self.vault.mem_dir() / "migrations" / f"{migration}.json"
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise MemError(f"unknown migration '{migration}'") from exc
+        backend = open_storage_backend_named(self.vault, record["source"])
+        return cleanup_backend(
+            self.vault, backend, migration_id=migration,
+            confirm=confirm, source_flag=source)
+
     def read_artifact(self, id_or_slug: str, artifact_id: str) -> ArtifactContent:
-        """Fetch a declared artifact's content + index-derived revision (entity resolved
-        id-then-slug). NotFoundError for an unknown entity, an undeclared artifact id, or
-        a declared file that is missing on disk."""
+        """Fetch a declared artifact through its owning store.
+
+        ``artifact:<ref>`` declarations resolve through the configured
+        :class:`ArtifactStore`; vault-relative paths retain the legacy file behavior.
+        """
         row = get_entity(self.index, id_or_slug)  # id then slug
         if row is None:
             raise NotFoundError(f"entity '{id_or_slug}' not found")
@@ -462,10 +686,25 @@ class MemService:
             "WHERE entity_id = ? AND artifact_id = ?", (row.id, artifact_id)).fetchone()
         if art is None:
             raise NotFoundError(f"artifact '{artifact_id}' not declared on '{id_or_slug}'")
-        full = validate_artifact_path(self.vault.root, art["path"])
+        location = art["path"]
+        if location.startswith("artifact:"):
+            ref = location.removeprefix("artifact:")
+            info = self.artifact_store.stat(ref)
+            with self.artifact_store.open(ref) as stream:
+                content = stream.read()
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise MemError(
+                    f"artifact '{artifact_id}' is binary; use ArtifactStore.open"
+                ) from exc
+            return ArtifactContent(
+                path=location, media_type=info.media_type,
+                revision=info.revision, text=text)
+        full = validate_artifact_path(self.vault.root, location)
         if not full.exists():
-            raise NotFoundError(f"artifact file missing: {art['path']}")
-        return ArtifactContent(path=art["path"], media_type=art["media_type"],
+            raise NotFoundError(f"artifact file missing: {location}")
+        return ArtifactContent(path=location, media_type=art["media_type"],
                                revision=art["revision"], text=full.read_text(encoding="utf-8"))
 
     def attach_artifact(self, id_or_slug: str, *, artifact: ArtifactDecl,
@@ -483,16 +722,19 @@ class MemService:
             row = get_entity(self.index, id_or_slug)  # id then slug -- NotFoundError
             if row is None:
                 raise NotFoundError(f"entity '{id_or_slug}' not found")
-            art_path = validate_artifact_path(self.vault.root, artifact.path)  # containment first
+            art_path = (validate_artifact_path(self.vault.root, artifact.path)
+                        if artifact.path is not None else None)
             blocks_path = (validate_artifact_path(self.vault.root, artifact.blocks)
                            if artifact.blocks is not None else None)
             if if_revision is None:
                 raise MemError("--if-revision is required to attach an artifact")
             path = self.vault.root / row.path
-            current = path.read_text(encoding="utf-8")
-            before = compute_revision(current)  # file text is the revision authority
+            stored = self.storage.read(row.path)
+            current, before = stored.content or "", stored.revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # nothing written
+            if content is not None and art_path is None:
+                raise MemError("artifact bytes require a vault-relative path")
             if content is not None:  # bytes land BEFORE the manifest (readers never see a partial)
                 self.vault.atomic_write_bytes(art_path, content)
             if blocks_content is not None:
@@ -510,8 +752,10 @@ class MemService:
             op_id = record_op(self.ops, actor=actor, op="entity.attach-artifact",
                               entity_id=entity.id, before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug, "artifact_id": artifact.id})
-            self._commit(op_id, path, text, doc, entity, row.path, after, row.slug, actor)
-            return SaveResult(id=entity.id, slug=row.slug, revision=after,
+            stored = self._commit(
+                op_id, path, text, doc, entity, row.path, after, row.slug, actor,
+                expected_revision=before)
+            return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "artifact": artifact.model_dump(),
                    "content_sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
@@ -522,6 +766,43 @@ class MemService:
             result, _ = run_idempotent(self.ops, scope, "attach-artifact", idempotency_key,
                                        request, _run, SaveResult)
             return result
+
+    def link_artifact(self, id_or_slug: str, *, artifact: ArtifactDecl,
+                      if_revision: str | None = None, actor: str = "user",
+                      idempotency_key: str | None = None,
+                      scope: str = "local") -> SaveResult:
+        """Link existing file/directory/URI metadata without copying its contents."""
+        return self.attach_artifact(
+            id_or_slug, artifact=artifact, if_revision=if_revision, actor=actor,
+            idempotency_key=idempotency_key, scope=scope)
+
+    def include_image(self, id_or_slug: str, *, name: str, content: bytes,
+                      alt: str = "", media_type: str = "image/png",
+                      if_revision: str | None = None, actor: str = "user") -> SaveResult:
+        """Store a report image in the canonical backend and append its Markdown."""
+        with self._write_lock():
+            row = get_entity(self.index, id_or_slug)
+            if row is None:
+                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            current = self.storage.read(row.path)
+            if if_revision is None:
+                raise MemError("--if-revision is required to include an image")
+            if current.revision != if_revision:
+                raise RevisionMismatchError(if_revision, current.revision)
+            asset = self.storage.put_inline_asset(row.path, name, content, media_type)
+            markdown = f"![{alt}]({asset.markdown_url})"
+            return self._write_existing(
+                row.id, None, _UNSET, markdown, _UNSET, _UNSET, _UNSET, _UNSET,
+                _UNSET, _UNSET, _UNSET, None, True, None, actor)
+
+    def put_inline_asset(self, id_or_slug: str, *, name: str, content: bytes,
+                         media_type: str = "image/png") -> InlineAsset:
+        """Store a presentation asset without changing the canonical document."""
+        with self._write_lock():
+            row = get_entity(self.index, id_or_slug)
+            if row is None:
+                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            return self.storage.put_inline_asset(row.path, name, content, media_type)
 
     def read_block(self, id_or_slug: str, artifact_id: str, block_id: str,
                    context: int = 0) -> BlockRead:
@@ -564,20 +845,30 @@ class MemService:
             raise NotFoundError(f"entity '{id_or_slug}' not found")
         return traverse(self.index, row.id, direction, [rel] if rel else None, depth)
 
-    def _create(self, category, title, body, project, tags, links, status, set_fields,
-                actor) -> SaveResult:
+    def _create(self, category, title, body, projects, project_key, tags, links, status,
+                outcome, estimated_gpu_hours, estimated_impact, set_fields, actor) -> SaveResult:
         spec = self.vault.registry.get(category)  # UnknownCategoryError (did-you-mean)
         if not title:
             raise MemError("title is required to create")
+        if project_key is not None and self.index.execute(
+                "SELECT 1 FROM entities WHERE project_key = ?", (project_key,)).fetchone():
+            raise MemError(f"project_key '{project_key}' already exists")
+        status = spec.default_status if status is _UNSET else status
         self._check_status(spec, status)
         relations = self._resolve_links(links)  # NotFoundError before any write
         entity_id, now = new_id(), datetime.now(UTC)
         slug = unique_slug(title, entity_id, self._taken_slugs(spec))
         path = self.vault.path_for(spec, slug, now)
         rel = path.relative_to(self.vault.root).as_posix()
-        entity = Entity(id=entity_id, category=category, title=title, project=project,
-                        tags=list(tags), created=now, updated=now, status=status,
-                        provenance=Provenance(writer=actor), relations=relations, body=body)
+        try:
+            entity = Entity(
+                id=entity_id, category=category, title=title, projects=list(projects),
+                project_key=project_key, tags=list(tags), created=now, updated=now,
+                status=status, outcome=outcome, estimated_gpu_hours=estimated_gpu_hours,
+                estimated_impact=estimated_impact, provenance=Provenance(writer=actor),
+                relations=relations, body=body)
+        except ValidationError as exc:
+            raise MemError(str(exc)) from exc
         doc = apply_entity_to_document(entity, None)
         if set_fields:  # namespaced writes appended after the known fields
             _apply_set_fields(doc, set_fields)
@@ -585,31 +876,47 @@ class MemService:
         revision = compute_revision(text)
         op_id = record_op(self.ops, actor=actor, op="entity.create", entity_id=entity_id,
                           after_revision=revision, detail={"path": rel, "slug": slug})
-        self._commit(op_id, path, text, doc, entity, rel, revision, slug, actor, created=True)
-        return SaveResult(id=entity_id, slug=slug, revision=revision, path=rel, created=True)
+        stored = self._commit(
+            op_id, path, text, doc, entity, rel, revision, slug, actor, created=True)
+        return SaveResult(
+            id=entity_id, slug=slug, revision=stored.revision, path=rel, created=True)
 
     def _commit(self, op_id, path, text, doc, entity, rel, revision, slug, actor,
-               created=False) -> None:
+               created=False, expected_revision=None):
         """A file that never wrote -> op ``failed`` and the exception propagates (the verb
         failed). Once the file + applied-op + head land, a derived-index-only failure is a
         SUCCESS: roll back the index txn, warn, and return normally so the caller records a
         completed idempotency response (a same-key retry replays; sync heals the index).
         Event emits after op-applied + head (per spec §7 ordering), before the index leg."""
         try:
-            self.vault.atomic_write(path, text)
+            if created:
+                stored = self.storage.create(rel, text)
+            else:
+                stored = self.storage.replace(rel, text, expected_revision)
         except Exception:
             mark_op(self.ops, op_id, "failed")  # file never landed -> genuine failure, re-raise
             raise
+        revision = stored.revision
+        set_op_after_revision(self.ops, op_id, revision)
         mark_op(self.ops, op_id, "applied")
         set_head(self.ops, entity.id, rel, revision)
         self.events.emit("entity.saved", {"id": entity.id, "slug": slug, "category": entity.category,
                                           "revision": revision, "created": created, "actor": actor})
         try:
-            index_entity(self.vault, self.index, path, text, doc, entity, self.embedder)
+            canonical_text = stored.content or ""
+            canonical_doc = parse_document(canonical_text)
+            canonical_entity = entity_from_document(canonical_doc)
+            kwargs = {} if isinstance(self.storage, FileStorageBackend) else {
+                "ref": rel, "mtime": 0, "backend_revision": revision}
+            index_entity(
+                self.vault, self.index, path, canonical_text, canonical_doc,
+                canonical_entity, self.embedder,
+                artifact_store=self.artifact_store, **kwargs)
         except Exception:
             self.index.rollback()  # durable write landed; op stays applied, sync heals
             logger.warning("index leg failed for %s; op applied, sync will heal", entity.id,
                            exc_info=True)
+        return stored
 
     def _check_status(self, spec: CategorySpec, status: str | None) -> None:
         if status is not None and spec.status is None:

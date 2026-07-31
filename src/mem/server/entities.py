@@ -21,9 +21,14 @@ class EntityCreate(BaseModel):
     title: str | None = None
     body: str = ""
     project: str | None = None
+    projects: list[str] | None = None
+    project_key: str | None = None
     tags: list[str] = []
     links: list[tuple[str, str]] = []
     status: str | None = None
+    outcome: str | None = None
+    estimated_gpu_hours: float | None = None
+    estimated_impact: str | None = None
     id: str | None = None
     append: bool = False
     fields: dict[str, Any] | None = None  # namespaced frontmatter tables -> save(set_fields=)

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Research Write Paper"
+  short_description: "Set up a manuscript repo generated from mem results"
+  default_prompt: "Use $research-write-paper to set up or update the manuscript repository, generating every figure and table from mem experiment data."

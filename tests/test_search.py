@@ -83,6 +83,16 @@ def test_filters_narrow_result_set(corpus, kw, expected):
     assert {r.entity_id for r in res} == expected
 
 
+def test_project_filter_matches_any_membership_and_keeps_projectless(corpus):
+    corpus.execute(
+        "UPDATE entities SET projects = ? WHERE id = ?",
+        ('["castle", "scaling"]', "01P2"),
+    )
+    corpus.commit()
+    got = search(corpus, "widget", SearchFilters(project="scaling"), now=NOW)
+    assert {r.entity_id for r in got} == {"01P1", "01P2"}
+
+
 class Fake16(FakeEmbedder):  # dims-16 embedder queried against a corpus embedded at dims 8
     model_id = "fake:v16"
     dims = 16

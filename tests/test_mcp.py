@@ -34,14 +34,16 @@ def do(mcp, fn):
     return asyncio.run(_c())
 
 
-def call(mcp, name, **args):
-    return do(mcp, lambda c: c.call_tool(name, args)).data
+def call(mcp, tool_name, **args):
+    return do(mcp, lambda c: c.call_tool(tool_name, args)).data
 
 
 def test_list_tools_exposes_verbs_and_action_tools(mcp):
     assert sorted(t.name for t in do(mcp, lambda c: c.list_tools())) == [
         "action_describe", "action_invoke", "action_list",
-        "edit", "forget", "link", "list", "read", "save", "search"]
+        "backend_cleanup", "backend_migrate", "edit", "forget", "link", "list",
+        "read", "save", "schema_apply", "schema_category_add", "schema_diff",
+        "schema_import", "schema_relation_add", "schema_repair", "search"]
 
 
 def test_save_read_roundtrip_returns_full_revision(mcp):
@@ -52,11 +54,62 @@ def test_save_read_roundtrip_returns_full_revision(mcp):
     assert got["title"] == "Round"
 
 
+def test_schema_admin_tools_preserve_confirmation_and_add_declarations(mcp):
+    assert "portable" in call(mcp, "schema_diff")
+    added = call(mcp, "schema_category_add", name="design", folder="designs")
+    assert added["name"] == "design"
+    relation = call(
+        mcp, "schema_relation_add", type="implements",
+        source="design", target="experiment")
+    assert relation == {
+        "type": "implements", "source": "design", "target": "experiment"}
+    with pytest.raises(ToolError, match="confirmation"):
+        call(mcp, "schema_repair", confirmed=False)
+
+
+def test_backend_admin_tools_forward_all_safety_arguments(service, monkeypatch):
+    captured = []
+    monkeypatch.setattr(
+        service, "backend_migrate",
+        lambda **kwargs: captured.append(("migrate", kwargs)) or {"copied": 1})
+    monkeypatch.setattr(
+        service, "backend_cleanup",
+        lambda **kwargs: captured.append(("cleanup", kwargs)) or {"deleted": 1})
+    admin_mcp = build_mcp(service)
+
+    assert call(
+        admin_mcp, "backend_migrate", to="notion",
+        copy=True, verify=True, cutover=True) == {"copied": 1}
+    assert call(
+        admin_mcp, "backend_cleanup", migration="m1",
+        source=True, confirm="workspace") == {"deleted": 1}
+    assert captured == [
+        ("migrate", {
+            "to": "notion", "copy": True, "verify": True, "cutover": True}),
+        ("cleanup", {
+            "migration": "m1", "source": True, "confirm": "workspace"}),
+    ]
+
+
 def test_save_body_omission_keeps_body_on_replace(mcp):
     d = call(mcp, "save", category="paper", title="Keep", body="original\n")
     call(mcp, "save", id=d["id"], project="thesis", if_revision=d["revision"])
     got = call(mcp, "read", id_or_slug=d["id"])
     assert got["body"] == "original\n" and got["project"] == "thesis"
+
+
+def test_save_experiment_fields_and_clear_outcome(mcp):
+    d = call(
+        mcp, "save", category="experiment", title="Sweep",
+        outcome="inconclusive", estimated_gpu_hours=4, estimated_impact="low",
+    )
+    updated = call(
+        mcp, "save", id=d["id"], if_revision=d["revision"],
+        clear_fields=["outcome"],
+    )
+    got = call(mcp, "read", id_or_slug=d["id"])
+    assert updated["created"] is False and got["status"] == "open"
+    assert got["outcome"] is None and got["estimated_gpu_hours"] == 4
 
 
 def test_edit_zero_match_error_reaches_caller_verbatim(mcp):

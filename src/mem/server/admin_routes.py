@@ -11,17 +11,36 @@ class SyncBody(BaseModel):
 class ReindexBody(BaseModel):
     embeddings: bool = False
 
-def _sync_response(request: Request, *, rebuild: bool) -> dict:
-    report, external = request.app.state.service.sync(rebuild=rebuild)
+class RepairBody(BaseModel):
+    confirmed: bool = False
+
+async def _sync_response(request: Request, *, rebuild: bool) -> dict:
+    report, external = await request.app.state.sync_runner.sync(rebuild=rebuild)
     return {"sync": report, "reconcile": external}
 
 @router.post("/admin/sync")
 async def admin_sync(body: SyncBody, request: Request) -> dict:
-    return _sync_response(request, rebuild=body.rebuild)
+    return await _sync_response(request, rebuild=body.rebuild)
 
 @router.post("/admin/reindex")
 async def admin_reindex(body: ReindexBody, request: Request) -> dict:
-    return _sync_response(request, rebuild=True)
+    return await _sync_response(request, rebuild=True)
+
+@router.get("/admin/schema/diff")
+async def schema_diff(request: Request) -> dict:
+    return request.app.state.service.schema_diff()
+
+@router.post("/admin/schema/apply")
+async def schema_apply(request: Request) -> dict:
+    return request.app.state.service.schema_apply()
+
+@router.post("/admin/schema/import")
+async def schema_import(request: Request) -> dict:
+    return request.app.state.service.schema_import()
+
+@router.post("/admin/schema/repair")
+async def schema_repair(body: RepairBody, request: Request) -> dict:
+    return request.app.state.service.schema_repair(confirmed=body.confirmed)
 
 @router.get("/admin/events")
 async def admin_events(request: Request, limit: int = 50) -> list[dict]:
@@ -30,6 +49,10 @@ async def admin_events(request: Request, limit: int = 50) -> list[dict]:
 @router.get("/admin/jobs")
 async def admin_jobs(request: Request, limit: int = 50) -> list[dict]:
     return request.app.state.service.jobs.list(limit=limit)
+
+@router.get("/admin/jobs/{job_id}")
+async def admin_job(job_id: int, request: Request) -> dict:
+    return request.app.state.service.jobs.get(job_id)
 
 @router.post("/admin/jobs/{job_id}/retry")
 async def admin_job_retry(job_id: int, request: Request) -> dict:

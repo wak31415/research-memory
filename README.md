@@ -16,8 +16,9 @@ records.
 > HTTP/MCP transports, hybrid search, artifact indexing, jobs, and plugin SDK
 > are implemented and tested. The planned Marker (`mem-paper`) and Zotero
 > (`mem-zotero`) integrations live in separate packages and are not included in
-> this repository. A Notion storage backend is deferred; Obsidian works today
-> by opening the Markdown vault directly.
+> this repository. Notion is available through the local `mem-notion` workspace
+> plugin. Obsidian can use the Markdown vault directly or enable its derived
+> Bases and dashboards with `storage.backend = "obsidian"`.
 
 ## Highlights
 
@@ -225,7 +226,9 @@ authentication and startup enforcement are tracked in
 ## Obsidian
 
 Use an Obsidian vault itself as the `mem` vault, or open an initialized `mem`
-vault in Obsidian. The default `wikilink` style is native to Obsidian, and
+vault in Obsidian. Set `storage.backend = "obsidian"` and run
+`mem schema apply` to reconcile managed Bases and the Home/project dashboards.
+The default `wikilink` style is native to Obsidian, and
 `.obsidian`, `.mem`, and underscore-prefixed directories are excluded from
 entity discovery. Edits made in Obsidian become searchable after:
 
@@ -234,15 +237,33 @@ mem sync
 ```
 
 Choose `link_style = "markdown"` if another Markdown editor is the primary UI.
-Obsidian is a view/editor over the canonical store, not a second synchronization
-backend.
+Obsidian is a presentation alias over the same canonical file store, not a
+second synchronization backend. User text outside dashboard markers is
+preserved.
+
+Create projects and experiments through the CLI:
+
+```bash
+mem project add compiler --title "Compiler research"
+mem save --category experiment --title "Ablate tokenizer" \
+  --project compiler --estimated-gpu-hours 12 --estimated-impact high
+```
+
+Experiments default to `open`. Their lifecycle is `open`, `thinking`, `running`,
+`need-input`, and `done`; agents must change experiment status through the CLI.
 
 ## Plugins and external integrations
 
 Plugins are normal Python packages exposing the `mem.plugins` entry-point
-group. Install them into the same environment that runs `mem serve`:
+group. The official plugins live as independently packaged workspace members
+under `plugins/`, keeping their optional dependencies out of the core package.
+Install a plugin into the same environment that runs `mem serve`:
 
 ```bash
+uv sync --package mem-notion
+uv sync --package mem-paper
+uv sync --package mem-zotero
+# External plugins remain installable by package or Git URL:
 mem plugin install <pypi-package-or-https-github-url> --vault /path/to/vault
 mem plugin list --vault /path/to/vault
 # restart mem serve after install, update, or removal
@@ -260,8 +281,18 @@ library_id = "1234567"
 api_key_env = "ZOTERO_API_KEY"
 default_collection = "pyramid-vidmem"
 
-[plugin.paper]
-summary_agent = "claude -p"
+[plugin.paper.marker]
+vlm = false
+
+[plugin.paper.page]
+full_text = "collapsed" # collapsed | expanded | omit
+
+[plugin.paper.digest]
+mode = "none"           # none | subscription | api
+# provider = "openai"   # openai | anthropic
+# execution = "call"    # call | agent
+# model = "gpt-5"
+# api_key_env = "OPENAI_API_KEY"
 ```
 
 The exact keys belong to each plugin; core preserves the tables and exposes
@@ -272,16 +303,24 @@ any transport:
 mem action list
 mem action describe paper.ingest
 mem action invoke paper.ingest --input '{"source":"paper.pdf"}'
+mem jobs show <job-id>
 ```
+
+Paper ingestion never requires AI by default. Subscription mode returns a
+`research-digest-paper <paper-id>` next action naming the skill in
+[`skills/`](skills/README.md) that finishes the job; API mode queues
+a separate digest job after Marker artifacts are durable. The legacy
+`summary_agent` input remains temporarily supported, but the digest pipeline is
+its replacement.
 
 Current integration support:
 
 | Integration | Status | Intended role |
 |---|---|---|
 | Obsidian | Core-compatible now | Open/edit the Markdown vault |
-| Marker PDF ingestion | Separate `mem-paper` plugin required | PDF to full text, figures, and indexed blocks |
-| Zotero | Separate `mem-zotero` plugin required | File ingested papers into Zotero; existing-library import is deferred |
-| Notion | Deferred | Possible future API-backed storage/capture integration |
+| Marker PDF ingestion | First-party `plugins/mem-paper` package | PDF to full text, figures, and indexed blocks |
+| Zotero | First-party `plugins/mem-zotero` package | File ingested papers into Zotero; existing-library import is deferred |
+| Notion | First-party `plugins/mem-notion` package | Canonical Notion databases, page content, and artifacts |
 
 ## MCP
 
@@ -293,8 +332,35 @@ http://127.0.0.1:6363/mcp
 
 It exposes the seven core verbs plus `action_list`, `action_describe`, and
 `action_invoke`. When authentication is configured, supply the same bearer
-token used by the HTTP API. The repository also includes an agent workflow at
-`.claude/skills/mem-research/SKILL.md`.
+token used by the HTTP API.
+
+## Agent skills
+
+[`skills/`](skills/README.md) ships a pack of agent skills that structure a
+research project on top of mem — ideation, literature, coding, experimentation,
+and writing — with the memory contract each stage must satisfy. They work with
+Claude Code, Codex, and Gemini/Antigravity.
+
+The skills belong in the research project you are working on, not here. Install
+them from that project's directory:
+
+```bash
+npx skills add wak31415/research-memory --all
+```
+
+`--all` takes every skill for every agent it detects; drop it to pick
+interactively. `-g` installs once for every project rather than the current
+one, which also avoids having to know each agent's global directory. Re-run
+`npx skills update` to pull in later changes.
+
+To follow this repository directly instead, clone it once and link the pack in.
+A `git pull` then refreshes every project that points at it:
+
+```bash
+git clone https://github.com/wak31415/research-memory ~/src/research-memory
+ln -s ~/src/research-memory/skills .agents/skills   # Codex, Gemini, Antigravity
+ln -s ../.agents/skills .claude/skills              # Claude Code reads only this
+```
 
 ## Development
 
@@ -302,6 +368,9 @@ token used by the HTTP API. The repository also includes an agent workflow at
 uv sync
 uv run pytest
 uv run ruff check .
+uv run --package mem-notion pytest plugins/mem-notion/tests
+uv run --package mem-paper pytest plugins/mem-paper/tests
+uv run --package mem-zotero pytest plugins/mem-zotero/tests
 ```
 
 Tests live in `tests/`; package code lives in `src/mem/`. New behavior should

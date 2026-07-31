@@ -120,3 +120,28 @@ def test_links_rejected_on_replace_and_append(svc):  # I1: links are create-only
         svc.save(id=c.id, if_revision=c.revision, body="b2\n", links=[(t.id, "cites")])
     with pytest.raises(MemError, match="links are only accepted on create"):
         svc.save(id=c.id, append=True, body="x\n", links=[(t.id, "cites")])
+
+
+def test_update_rewrites_legacy_project_and_supports_explicit_clears(svc):
+    c = svc.save(
+        category="experiment", title="Sweep", project="castle",
+        outcome="negative", estimated_gpu_hours=4, estimated_impact="low",
+    )
+    path = svc.vault.root / c.path
+    text = path.read_text().replace("projects: [castle]", "project: castle")
+    path.write_text(text)
+    r = svc.save(
+        id=c.id, if_revision=compute_revision(text), projects=[],
+        outcome=None, estimated_gpu_hours=None, estimated_impact=None,
+    )
+    after = path.read_text()
+    ent = _entity(svc, r.path)
+    assert ent.projects == [] and ent.project is None
+    assert (ent.outcome, ent.estimated_gpu_hours, ent.estimated_impact) == (None, None, None)
+    assert "\nproject:" not in after and "\nprojects:" not in after
+
+
+def test_project_key_is_immutable(svc):
+    c = svc.save(category="project", title="Castle", project_key="castle")
+    with pytest.raises(MemError, match="immutable"):
+        svc.save(id=c.id, if_revision=c.revision, project_key="other")

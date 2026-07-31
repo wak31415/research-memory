@@ -39,7 +39,9 @@ def _greet(calls) -> ActionSpec:
 
 @pytest.fixture
 def svc(tmp_path):
-    s = MemService(tmp_path / "vault", embedder=None)
+    # Core transport tests must not depend on which workspace plugins happen
+    # to be installed in the development environment.
+    s = MemService(tmp_path / "vault", embedder=None, plugins=False)
     yield s
     s.close()
 

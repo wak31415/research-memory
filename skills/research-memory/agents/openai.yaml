@@ -1,0 +1,4 @@
+interface:
+  display_name: "mem Research Memory"
+  short_description: "Use mem safely during research work"
+  default_prompt: "Use $research-memory to search, update, and link this project’s research memory."

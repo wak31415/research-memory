@@ -5,13 +5,14 @@ import pytest
 import mem.reconcile as reconcile_mod
 import mem.service as service_mod
 from mem.entity import entity_from_document
-from mem.errors import MemError
+from mem.errors import MemError, NotFoundError
 from mem.frontmatter import parse_document
 from mem.index_db import get_entity
 from mem.ops_db import get_head, open_ops, record_op, set_head
 from mem.reconcile import ReconcileReport, heal_pending
 from mem.revision import compute_revision
 from mem.service import MemService
+from mem.storage import StoredContent
 from mem.sync import sync_vault
 
 
@@ -53,6 +54,50 @@ def test_heal_completes_when_file_at_after_revision(vault, index_conn, ops_conn)
     r = heal_pending(vault, index_conn, ops_conn)
     assert r.completed == [op] and r.failed == [] and get_head(ops_conn, "01A")["revision"] == rev == get_entity(index_conn, "01A").revision
     assert heal_pending(vault, index_conn, ops_conn) == ReconcileReport()  # idempotent
+
+
+class ExternalBackend:
+    def __init__(self, values):
+        self.values = values
+
+    def read(self, ref):
+        try:
+            revision, content = self.values[ref]
+        except KeyError as exc:
+            raise NotFoundError(ref) from exc
+        return StoredContent(ref, revision, content)
+
+
+def test_heal_external_create_adopts_canonical_revision(vault, index_conn, ops_conn):
+    text = ("---\nid: 01A\ncategory: paper\ntitle: T\n"
+            "created: 2026-07-01T00:00:00Z\nupdated: 2026-07-01T00:00:00Z\n"
+            "---\nCanonical remote body.\n")
+    backend = ExternalBackend({"remote/page": ("opaque-canonical-revision", text)})
+    op = _pending(
+        ops_conn, "entity.create", "01A", after="predicted-local-hash", rel="remote/page")
+
+    report = heal_pending(vault, index_conn, ops_conn, backend)
+
+    assert report.completed == [op]
+    assert get_head(ops_conn, "01A")["revision"] == "opaque-canonical-revision"
+    assert get_entity(index_conn, "01A").revision == "opaque-canonical-revision"
+    stored_op = ops_conn.execute("SELECT * FROM oplog WHERE id = ?", (op,)).fetchone()
+    assert stored_op["state"] == "applied"
+    assert stored_op["after_revision"] == "opaque-canonical-revision"
+
+
+def test_heal_completed_external_delete(vault, index_conn, ops_conn):
+    before = we(vault, "papers/a.md")
+    sync_vault(vault, index_conn)
+    set_head(ops_conn, "01A", "remote/page", before)
+    op = _pending(
+        ops_conn, "entity.forget", "01A", before=before, after=None, rel="remote/page")
+
+    report = heal_pending(vault, index_conn, ops_conn, ExternalBackend({}))
+
+    assert report.completed == [op]
+    assert get_head(ops_conn, "01A") is None
+    assert get_entity(index_conn, "01A") is None
 
 
 def test_heal_fails_writes_that_never_landed(vault, index_conn, ops_conn):

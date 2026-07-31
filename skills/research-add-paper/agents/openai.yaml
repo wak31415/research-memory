@@ -1,0 +1,4 @@
+interface:
+  display_name: "Add Paper"
+  short_description: "Ingest, digest, and cite a paper into mem"
+  default_prompt: "Use $research-add-paper to ingest <source>, finish its digest, resolve its authoritative BibTeX, and link it into the project."

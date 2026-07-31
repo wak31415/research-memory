@@ -161,3 +161,59 @@ def test_ctx_artifacts_attach_and_read_under_harness(tmp_path):
         got = h.ctx.artifacts.read(r.id, "fulltext")
         assert got.text == "hello\n"
         assert got.revision == hashlib.sha256(b"hello\n").hexdigest()
+
+
+def test_link_remote_directory_records_metadata_without_copy(svc):
+    eid, rev = _entity(svc)
+    decl = ArtifactDecl(id="evals", role="evaluation-gallery",
+                        uri="ssh://gpu-box/runs/42/images", kind="directory",
+                        revision="sha256:manifest")
+    result = svc.link_artifact(eid, artifact=decl, if_revision=rev)
+    entity = svc.read(result.id)
+    assert entity.frontmatter["artifacts"][0]["uri"] == decl.uri
+    row = svc.index.execute(
+        "SELECT path, revision FROM artifacts WHERE entity_id=? AND artifact_id='evals'",
+        (eid,)).fetchone()
+    assert (row["path"], row["revision"]) == (decl.uri, "sha256:manifest")
+
+
+def test_include_image_puts_backend_asset_and_appends_markdown(svc):
+    eid, rev = _entity(svc)
+    result = svc.include_image(eid, name="plot.png", content=b"PNG", alt="loss curve",
+                               if_revision=rev)
+    assert "![loss curve](_assets/" in svc.read(eid).body
+    assert (svc.vault.root / "problems" / "_assets" / "attention" / "plot.png").read_bytes() == b"PNG"
+    assert result.revision == svc.read(eid).revision
+
+
+def test_put_inline_asset_returns_url_without_editing_body(svc):
+    created = svc.save(category="paper", title="Report", body="unchanged")
+    asset = svc.put_inline_asset(
+        created.id, name="plot.png", content=b"PNG", media_type="image/png")
+    assert asset.markdown_url == "_assets/report/plot.png"
+    assert svc.read(created.id).body == "unchanged"
+
+
+def test_artifact_store_blocks_sidecar_is_indexed(svc):
+    created = svc.save(category="paper", title="Stored blocks", body="Summary")
+    full_ref = f"{created.path}::full-text.md"
+    blocks_ref = f"{created.path}::mem.blocks.v1.jsonl"
+    full = svc.artifact_store.put(full_ref, b"Extracted text", "text/markdown")
+    svc.artifact_store.put(
+        blocks_ref,
+        b'{"id":"p1","text":"remote sidecar phrase","page":7,'
+        b'"section_path":["Results"]}\n',
+        "application/x-ndjson",
+    )
+    svc.attach_artifact(
+        created.id,
+        artifact=ArtifactDecl(
+            id="full-text", role="full-text", uri=f"artifact:{full.ref}",
+            revision=full.revision, blocks=f"artifact:{blocks_ref}",
+        ),
+        if_revision=created.revision,
+    )
+    [result] = svc.search("remote sidecar phrase")
+    assert result.locator.artifact_id == "full-text"
+    assert svc.read_block(
+        created.id, result.locator.artifact_id, result.locator.block_id).page == 7
