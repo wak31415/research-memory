@@ -20,6 +20,10 @@ PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUB"
     "AScY42YAAAAASUVORK5CYII="
 )
+# Cloudflare's WAF 403s these bytes verbatim on file_uploads/*/send when they go
+# up unpacked, and real Marker output is full of the shape (#108). The live paper
+# artifact set carries them so a regression fails here rather than in an ingest.
+WAF_TRIPPING = b"MultiHead(Q, K, V) = Concat(head_1, ..., head_h) W^O\n" * 40
 
 
 def _credentials():
@@ -105,8 +109,11 @@ def test_live_paper_artifact_set_with_nested_figure(tmp_path, monkeypatch):
         store = NotionArtifactStore(vault, client=backend.client)
         payloads = {
             "source-pdf": (b"%PDF-1.4\n%%EOF\n", "application/pdf"),
-            "full-text.md": (b"# Extracted paper\n", "text/markdown"),
-            "mem.blocks.v1.jsonl": (b'{"id":"block-1","text":"paper"}\n', "application/jsonl"),
+            "full-text.md": (b"# Extracted paper\n" + WAF_TRIPPING, "text/markdown"),
+            "mem.blocks.v1.jsonl": (
+                b'{"id":"block-1","text":"x = Concat(a, b) or 1=1"}\n' * 40,
+                "application/jsonl",
+            ),
             "figures/page-1.png": (PNG, "image/png"),
         }
         try:
