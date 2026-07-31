@@ -16,6 +16,8 @@ from mem.vault import Vault
 
 _SYNC_FIELDS = ("added", "updated", "removed", "unmanaged", "errors")
 _ERROR_WIDTH = 120  # `jobs list` error summaries are elided past this
+_TYPE_HELP = ("Only jobs of this type; an action name matches the 'action.' jobs "
+              "'mem action invoke' enqueues.")
 
 class JobStatus(str, Enum):  # renders as --status [queued|running|failed|done]
     queued = "queued"
@@ -84,12 +86,15 @@ def jobs_list(ctx: typer.Context,
               limit: int = typer.Option(
                   50, "--limit", help="Newest jobs to return; default 50."),
               status: JobStatus | None = typer.Option(
-                  None, "--status", help="Only jobs in this state (filtered server-side).")
-              ) -> None:
+                  None, "--status", help="Only jobs in this state (filtered server-side)."),
+              job_type: str | None = typer.Option(
+                  None, "--type", help=_TYPE_HELP)) -> None:
     from mem.cli.main import out
     params: dict[str, object] = {"limit": limit}
     if status is not None:
         params["status"] = status.value
+    if job_type is not None:
+        params["type"] = job_type
     resp = request(api_client(ctx.obj.settings), "GET", "/admin/jobs", params=params)
     out(ctx, resp.json(), _jobs_human)
 
@@ -126,8 +131,8 @@ def _job_human(d: dict) -> str:
 def jobs_retry(ctx: typer.Context, job_id: int | None = typer.Argument(None),
                failed: bool = typer.Option(False, "--failed",
                                            help="Requeue every failed job instead of one id."),
-               job_type: str | None = typer.Option(None, "--type",
-                                                   help="With --failed: only this job type.")) -> None:
+               job_type: str | None = typer.Option(
+                   None, "--type", help=f"With --failed. {_TYPE_HELP}")) -> None:
     from mem.cli.main import out
     client = api_client(ctx.obj.settings)
     if failed:

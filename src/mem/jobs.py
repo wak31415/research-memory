@@ -20,6 +20,7 @@ from mem.idempotency import run_idempotent
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
+ACTION_PREFIX = "action."  # `mem action invoke <name>` enqueues type `action.<name>`
 BACKOFF = 30  # requeue run_after = now + 2**attempts * BACKOFF seconds
 ERROR_TAIL = 4000  # cap persisted diagnostics; the raise site is at the end of a traceback
 
@@ -109,18 +110,39 @@ class JobQueue:
                          "WHERE id=? AND status='failed'", (job_id,))
         self.ops.commit()
 
+    def resolve_type(self, job_type: str | None) -> str | None:
+        """`--type paper.ingest` must find the `action.paper.ingest` rows `mem action invoke`
+        enqueues -- a filter that silently matches nothing costs an operator an hour. The
+        fallback only fires when the literal type matches NO job at all, so a real type is
+        never shadowed, and `action.` is the action registry's namespace, so it is unambiguous.
+        Matching transparently beats a "did you mean" hint here because the same filter feeds a
+        read (`jobs list`) and a mutation (`retry --failed`), and an empty list is a legitimate
+        answer for both -- turning it into an error would break `--json` callers."""
+        if job_type is None or job_type.startswith(ACTION_PREFIX) or self._has_type(job_type):
+            return job_type
+        prefixed = ACTION_PREFIX + job_type
+        return prefixed if self._has_type(prefixed) else job_type
+
+    def _has_type(self, job_type: str) -> bool:
+        return self.ops.execute("SELECT 1 FROM jobs WHERE type=? LIMIT 1",
+                                (job_type,)).fetchone() is not None
+
     def failed_ids(self, job_type: str | None = None) -> list[int]:
         """Read-only: ids of every failed job, oldest first, optionally one type."""
+        job_type = self.resolve_type(job_type)
         where = "status='failed'" + (" AND type=?" if job_type is not None else "")
         params = () if job_type is None else (job_type,)
         rows = self.ops.execute(f"SELECT id FROM jobs WHERE {where} ORDER BY id", params).fetchall()
         return [row["id"] for row in rows]
 
-    def list(self, limit: int = 50, status: str | None = None) -> list[dict]:
+    def list(self, limit: int = 50, status: str | None = None,
+             job_type: str | None = None) -> list[dict]:
         # filter in SQL: with hundreds of jobs the newest `limit` rows must already be
         # the ones the caller asked for, not a page that gets thinned client-side
-        where = "WHERE jobs.status=? " if status else ""
-        args = ((status, limit) if status else (limit,))
+        terms = [(sql, v) for sql, v in (("jobs.status=?", status),
+                                         ("jobs.type=?", self.resolve_type(job_type))) if v]
+        where = ("WHERE " + " AND ".join(sql for sql, _ in terms) + " ") if terms else ""
+        args = (*(v for _, v in terms), limit)
         rows = self.ops.execute(
             "SELECT jobs.id, ts, type, payload, status, attempts, run_after, "
             "last_error, result "

@@ -242,6 +242,43 @@ def test_jobs_retry_failed_requeues_every_failed_job_and_honors_type(tmp_path, c
     svc.close()
 
 
+def test_list_and_failed_ids_filter_by_type_falling_back_to_the_action_prefix(q):
+    ingest = [q.enqueue("action.paper.ingest", {"n": n}) for n in range(2)]
+    other = q.enqueue("sync", {})
+    q.ops.execute("UPDATE jobs SET status='failed' WHERE id IN (?, ?)", (ingest[0], other))
+    q.ops.commit()
+    # `mem action invoke paper.ingest` enqueues `action.paper.ingest`; the short form finds it
+    assert [j["id"] for j in q.list(job_type="paper.ingest")] == [ingest[1], ingest[0]]
+    assert q.failed_ids(job_type="paper.ingest") == [ingest[0]]
+    assert [j["id"] for j in q.list(job_type="action.paper.ingest")] == [ingest[1], ingest[0]]
+    assert [j["id"] for j in q.list(job_type="sync", status="failed")] == [other]
+    assert q.list(job_type="nosuch") == [] and q.failed_ids(job_type="nosuch") == []
+
+
+def test_a_literal_job_type_is_never_shadowed_by_its_action_prefixed_namesake(q):
+    literal, prefixed = q.enqueue("sync", {}), q.enqueue("action.sync", {})
+    assert [j["id"] for j in q.list(job_type="sync")] == [literal]  # exact match wins outright
+    assert [j["id"] for j in q.list(job_type="action.sync")] == [prefixed]
+
+
+def test_jobs_cli_type_filters_accept_the_unprefixed_action_name(tmp_path, cli_transport):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    ids = [svc.jobs.enqueue("action.paper.ingest", {"n": n}) for n in range(2)]
+    svc.jobs.ops.execute("UPDATE jobs SET status='failed' WHERE id=?", (ids[0],))
+    svc.jobs.ops.commit()
+    listed = json.loads(runner.invoke(
+        app, ["--json", "jobs", "list", "--type", "paper.ingest"]).output)
+    assert [j["id"] for j in listed] == [ids[1], ids[0]]  # was a silent empty match
+    assert json.loads(runner.invoke(
+        app, ["--json", "jobs", "list", "--type", "action.paper.ingest"]).output) == listed
+    assert runner.invoke(app, ["jobs", "list", "--type", "nosuch"]).output.strip() == "(no jobs)"
+    retried = json.loads(runner.invoke(
+        app, ["--json", "jobs", "retry", "--failed", "--type", "paper.ingest"]).output)
+    assert retried == {"count": 1, "ids": [ids[0]]}
+    svc.close()
+
+
 @pytest.mark.parametrize("args", [[], ["1", "--failed"], ["1", "--type", "t"]])
 def test_jobs_retry_rejects_missing_or_conflicting_selection(tmp_path, cli_transport, args):
     svc = MemService(tmp_path / "vault", embedder=None)

@@ -2,7 +2,7 @@
 router. ``/admin/reindex`` = ``sync(rebuild=True)``; ``embeddings`` is spec parity only."""
 from typing import Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
 router = APIRouter()
@@ -54,9 +54,9 @@ async def admin_events(request: Request, limit: int = 50) -> list[dict]:
     return request.app.state.service.events.recent(limit=limit)
 
 @router.get("/admin/jobs")
-async def admin_jobs(request: Request, limit: int = 50,
-                     status: JobStatus | None = None) -> list[dict]:
-    return request.app.state.service.jobs.list(limit=limit, status=status)
+async def admin_jobs(request: Request, limit: int = 50, status: JobStatus | None = None,
+                     job_type: str | None = Query(None, alias="type")) -> list[dict]:
+    return request.app.state.service.jobs.list(limit=limit, status=status, job_type=job_type)
 
 @router.get("/admin/jobs/{job_id}")
 async def admin_job(job_id: int, request: Request) -> dict:
