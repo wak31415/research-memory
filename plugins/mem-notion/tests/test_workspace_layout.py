@@ -121,7 +121,7 @@ def test_the_grouped_view_is_dropped_when_the_status_property_is_unknown():
 
 
 def test_tables_page_gets_only_an_intro_since_tables_describe_themselves():
-    resources = tables_layout("data-page", sorted(SOURCES))
+    resources = tables_layout("data-page")
 
     assert [resource.key for resource in resources] == ["tables.intro"]
     assert all(resource.parent_id == "data-page" for resource in resources)

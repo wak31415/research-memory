@@ -54,20 +54,6 @@ class MarkdownRegionUpdate:
         }
 
 
-@dataclass(frozen=True)
-class MarkdownRegionInsert:
-    content: str
-
-    def payload(self) -> dict:
-        return {
-            "type": "insert_content",
-            "insert_content": {
-                "content": self.content,
-                "position": {"type": "end"},
-            },
-        }
-
-
 def render_project_narrative(markdown: str) -> str:
     content = markdown.strip()
     middle = f"\n{content}\n" if content else "\n"
@@ -99,39 +85,16 @@ def plan_project_narrative_update(
     return None if old == new else MarkdownRegionUpdate(old, new)
 
 
-def render_home_navigation(links: list[tuple[str, str]]) -> str:
-    items = "\n".join(f"- [{label}]({url})" for label, url in links)
-    return (
-        f"{HOME_NAVIGATION_START}\n"
-        "## Quick navigation\n\n"
-        f"{items}\n"
-        f"{HOME_NAVIGATION_END}"
-    )
-
-
-def plan_home_navigation_update(
-    page_markdown: str,
-    links: list[tuple[str, str]],
-    *,
-    truncated: bool = False,
-) -> MarkdownRegionInsert | MarkdownRegionUpdate | None:
-    """Append navigation once, then update only its marker-managed region."""
-    if truncated:
-        raise MemError("cannot update home navigation from truncated Markdown")
-    desired = render_home_navigation(links)
-    old = _managed_region(
-        page_markdown, HOME_NAVIGATION_START, HOME_NAVIGATION_END
-    )
-    if old is None:
-        return MarkdownRegionInsert(desired)
-    return None if old == desired else MarkdownRegionUpdate(old, desired)
-
-
 def plan_home_navigation_removal(
     page_markdown: str,
     *,
     truncated: bool = False,
 ) -> MarkdownRegionUpdate | None:
+    """Clear the legacy ``Quick navigation`` region, if a workspace still has one.
+
+    Nothing writes this region any more; only the sweep that retires it from
+    workspaces provisioned by the pre-linked-view layout still looks for it.
+    """
     if truncated:
         raise MemError("cannot remove home navigation from truncated Markdown")
     old = _managed_region(
