@@ -83,8 +83,75 @@ def revision(content: str | bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_FENCED = re.compile(r"(?ms)^(?P<fence>```|~~~).*?^(?P=fence)[ \t]*$")
+_HTML_TABLE = re.compile(r"(?ms)^<table\b(?P<attrs>[^>]*)>\n(?P<rows>.*?)^</table>[ \t]*$")
+_HTML_ROW = re.compile(r"(?ms)^<tr>\n(?P<cells>.*?)^</tr>[ \t]*$")
+_HTML_CELL = re.compile(r"(?ms)^<t[dh]>(?P<text>.*?)</t[dh]>[ \t]*$")
+
+
+def _pipe_row(cells: Sequence[str], width: int) -> str:
+    return "| " + " | ".join([*cells, *[""] * (width - len(cells))]) + " |"
+
+
+def _pipe_table(match: re.Match[str]) -> str:
+    """Rewrite Notion's HTML table serialisation as the GFM table mem sent it."""
+    rows = [
+        [cell.group("text").replace("\n", " ").replace("|", r"\|")
+         for cell in _HTML_CELL.finditer(row.group("cells"))]
+        for row in _HTML_ROW.finditer(match.group("rows"))
+    ]
+    if not rows:
+        return match.group(0)
+    width = max(len(row) for row in rows)
+    headed = 'header-row="true"' in match.group("attrs")
+    head = [rows[0] if headed else [""] * width, ["---"] * width]
+    body = rows[1:] if headed else rows
+    return "\n".join(_pipe_row(row, width) for row in [*head, *body])
+
+
+def restore_tables(content: str) -> str:
+    """Undo the HTML table round trip everywhere except inside fenced code."""
+    parts, cursor = [], 0
+    for fence in _FENCED.finditer(content):
+        parts += [_HTML_TABLE.sub(_pipe_table, content[cursor : fence.start()]), fence.group(0)]
+        cursor = fence.end()
+    return "".join([*parts, _HTML_TABLE.sub(_pipe_table, content[cursor:])])
+
+
+_SECTION = re.compile(r"(?m)^(?:#{1,6}[ \t]+|<summary>)(?P<text>.+?)(?:</summary>)?[ \t]*$")
+_TABLE_ROW = re.compile(r"(?m)^\|.*\|[ \t]*$")
+
+
+def _landmark(text: str) -> str:
+    """A section title stripped of the emphasis and attributes Notion rewrites."""
+    return re.sub(r"[\\`*_\s]+|\{[^}]*\}", "", text).lower()
+
+
+def assert_persisted(sent: str, stored: str) -> None:
+    """Refuse to record a body Notion kept only part of.
+
+    Notion answers 200 whether or not its Markdown parser kept everything, and
+    every revision mem compares afterwards derives from Notion's own echo, so a
+    partial write looks exactly like a clean one. Compare the echo with what went
+    out and name what vanished instead of storing the remains (issue #120).
+    """
+    kept = {_landmark(match.group("text")) for match in _SECTION.finditer(stored)}
+    lost = [
+        match.group("text") for match in _SECTION.finditer(sent)
+        if _landmark(match.group("text")) not in kept
+    ]
+    rows = len(_TABLE_ROW.findall(sent)) - len(_TABLE_ROW.findall(stored))
+    if lost or rows > 0:
+        raise MemError(
+            f"Notion did not persist the Markdown mem sent: {max(rows, 0)} table row(s) "
+            f"and section(s) {lost} are missing from the page it stored. Tables are the "
+            "known trigger; rewriting them as bullet lists avoids the loss."
+        )
+
+
 def normalize_markdown(content: str) -> str:
     """Undo Notion Markdown transformations that make YAML frontmatter invalid."""
+    content = restore_tables(content)
     content = re.sub(
         r"\\<!--(?P<body>[^\n]*?)--\\>",
         lambda match: "<!--" + match.group("body").replace("\\:", ":") + "-->",
@@ -881,9 +948,7 @@ class NotionStorageBackend:
                     StoredContent(ref, self.state["pages"][ref].get("revision", ""), deleted=True)
                 )
                 continue
-            markdown = normalize_markdown(
-                self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
-            )
+            markdown = self._remote_markdown(page_id)
             properties = self.state["pages"][ref].get("properties", {})
             canonical = self._canonical_content(markdown, properties, ref=ref)
             self._scan_content[ref] = canonical
@@ -1643,6 +1708,16 @@ class NotionStorageBackend:
             ) + "\n"
         return render_document(new_document(fields, body))
 
+    def _remote_markdown(self, page_id: str) -> str:
+        """Whole-page Markdown, refusing the partial answer Notion may return."""
+        data = self.client.request("GET", f"pages/{page_id}/markdown").json()
+        if data.get("truncated"):
+            raise MemError(
+                f"Notion returned truncated Markdown for page {page_id}; "
+                "storing it would drop the rest of the body"
+            )
+        return normalize_markdown(data["markdown"])
+
     def _page_id(self, ref: str) -> str:
         try:
             return self.state["pages"][ref]["page_id"]
@@ -1689,11 +1764,7 @@ class NotionStorageBackend:
                 # Neither query nor retrieve-page last_edited_time reliably changes
                 # after enhanced-Markdown edits. Hash remote Markdown for correctness;
                 # cache it only in memory so sync does not fetch a changed page twice.
-                markdown = normalize_markdown(
-                    self.client.request(
-                        "GET", f"pages/{page['id']}/markdown"
-                    ).json()["markdown"]
-                )
+                markdown = self._remote_markdown(str(page["id"]))
                 canonical = self._canonical_content(markdown, props, ref=ref)
                 self._scan_content[ref] = canonical
                 scan_revision = revision(canonical)
@@ -1727,10 +1798,8 @@ class NotionStorageBackend:
         page_id = self._page_id(ref)
         content = self._scan_content.pop(ref, None)
         if content is None:
-            data = self.client.request("GET", f"pages/{page_id}/markdown").json()
-            markdown = normalize_markdown(data["markdown"])
             content = self._canonical_content(
-                markdown,
+                self._remote_markdown(page_id),
                 self._live_properties(ref, page_id),
                 ref=ref,
             )
@@ -1771,6 +1840,7 @@ class NotionStorageBackend:
             project_key = document.frontmatter.get("project_key")
             if project_key:
                 self._reconcile_project_or_defer(ref, str(project_key))
+        assert_persisted(payload["markdown"], self._remote_markdown(page["id"]))
         canonical = self.read(ref)
         if canonical.revision != rev:
             _, canonical_props = self._properties(
@@ -1818,15 +1888,12 @@ class NotionStorageBackend:
         actual = normalize_markdown(result.get("markdown", page_markdown))
         # Notion canonicalizes Markdown. Verify replacement before appending
         # native uploaded image children, whose Markdown appears only afterward.
-        immediate = normalize_markdown(
-            self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
-        )
+        immediate = self._remote_markdown(page_id)
         if revision(immediate) != revision(actual):
             raise StorageConflictError(revision(actual), revision(immediate))
         self._append_inline_images(ref, page_markdown)
-        actual = normalize_markdown(
-            self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
-        )
+        actual = self._remote_markdown(page_id)
+        assert_persisted(page_markdown, actual)
         _, provisional = self._properties(content, revision(content), ref=ref)
         canonical = self._canonical_content(actual, provisional, ref=ref)
         rev = revision(canonical)
