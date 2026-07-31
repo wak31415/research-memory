@@ -18,7 +18,6 @@ from mem.actions import ActionRegistry
 from mem.artifacts import validate_artifact_path
 from mem.backend_migration import cleanup as cleanup_backend
 from mem.backend_migration import migrate as migrate_backend
-from mem.blocks_v1 import verify_locator
 from mem.categories import CategorySpec
 from mem.config import DEFAULT_CONFIG_TOML, load_config
 from mem.editing import apply_patch
@@ -228,6 +227,19 @@ class MemService:
             finally:
                 self._lock_owner = None
 
+    def _row(self, ref: str, label: str = "entity") -> EntityRow:
+        """Resolve a reference id-then-slug, or raise. Every verb starts here."""
+        row = get_entity(self.index, ref)
+        if row is None:
+            raise NotFoundError(f"{label} '{ref}' not found")
+        return row
+
+    def _idempotent(self, op, key, scope, request, run, model):
+        """Run one write verb under the single-writer lock and its idempotency key."""
+        with self._write_lock():
+            result, _ = run_idempotent(self.ops, scope, op, key, request, run, model)
+            return result
+
     def close(self) -> None:
         self.index.close()
         self.ops.close()
@@ -291,10 +303,8 @@ class MemService:
                    "estimated_impact": _jsonable(estimated_impact),
                    "actor": actor, "id": id, "if_revision": if_revision, "append": append,
                    "set_fields": set_fields}
-        with self._write_lock():
-            result, _ = run_idempotent(self.ops, scope, "save", idempotency_key,
-                                       request, _run, SaveResult)
-            return result
+        return self._idempotent(
+            "save", idempotency_key, scope, request, _run, SaveResult)
 
     def _write_existing(self, id, category, title, body, projects, project_key, tags,
                         status, outcome, estimated_gpu_hours, estimated_impact,
@@ -304,10 +314,7 @@ class MemService:
         comments survive; provenance is never reset)."""
         if id is None:
             raise MemError("--id is required to append")
-        row = get_entity(self.index, id)  # id then slug
-        if row is None:
-            raise NotFoundError(f"entity '{id}' not found")
-        path = self.vault.root / row.path
+        row = self._row(id)
         stored = self.storage.read(row.path)
         current, before = stored.content or "", stored.revision
         doc = parse_document(current)
@@ -364,9 +371,8 @@ class MemService:
         op_id = record_op(self.ops, actor=actor, op=op, entity_id=entity.id,
                           before_revision=before, after_revision=after,
                           detail={"path": row.path, "slug": row.slug})
-        stored = self._commit(
-            op_id, path, text, doc, entity, row.path, after, row.slug, actor,
-            expected_revision=before)
+        stored = self._commit(op_id, text, entity, row.path, row.slug, actor,
+                              expected_revision=before)
         return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                           path=row.path, created=False)
 
@@ -377,12 +383,9 @@ class MemService:
         reusing the replace leg's op-logged commit. Revision is checked BEFORE
         matching, so a stale revision beats any EditMatchError."""
         def _run() -> SaveResult:
-            row = get_entity(self.index, id_or_slug)  # id then slug
-            if row is None:
-                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            row = self._row(id_or_slug)
             if if_revision is None:
                 raise MemError("--if-revision is required to edit")
-            path = self.vault.root / row.path
             stored = self.storage.read(row.path)
             current, before = stored.content or "", stored.revision
             if before != if_revision:
@@ -397,17 +400,14 @@ class MemService:
             op_id = record_op(self.ops, actor=actor, op="entity.edit", entity_id=entity.id,
                               before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug})
-            stored = self._commit(
-                op_id, path, text, doc, entity, row.path, after, row.slug, actor,
-                expected_revision=before)
+            stored = self._commit(op_id, text, entity, row.path, row.slug, actor,
+                                  expected_revision=before)
             return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "old_string": old_string,
                    "new_string": new_string, "if_revision": if_revision, "actor": actor}
-        with self._write_lock():
-            result, _ = run_idempotent(self.ops, scope, "edit", idempotency_key,
-                                       request, _run, SaveResult)
-            return result
+        return self._idempotent(
+            "edit", idempotency_key, scope, request, _run, SaveResult)
 
     def link(self, source: str, target: str, *, reltype: str = "relates-to",
              remove: bool = False, if_revision: str, actor: str = "user",
@@ -416,13 +416,8 @@ class MemService:
         stored as an immutable id). A duplicate add is a content no-op -- nothing is
         written; removing an absent relation raises NotFoundError."""
         def _run() -> SaveResult:
-            row = get_entity(self.index, source)  # id then slug
-            if row is None:
-                raise NotFoundError(f"entity '{source}' not found")
-            target_row = get_entity(self.index, target)  # id then slug
-            if target_row is None:
-                raise NotFoundError(f"link target '{target}' not found")
-            path = self.vault.root / row.path
+            row = self._row(source)
+            target_row = self._row(target, "link target")
             stored = self.storage.read(row.path)
             current, before = stored.content or "", stored.revision
             if before != if_revision:
@@ -451,17 +446,14 @@ class MemService:
                               before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug,
                                       "target": target_row.id, "reltype": reltype})
-            stored = self._commit(
-                op_id, path, text, doc, entity, row.path, after, row.slug, actor,
-                expected_revision=before)
+            stored = self._commit(op_id, text, entity, row.path, row.slug, actor,
+                                  expected_revision=before)
             return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"source": source, "target": target, "reltype": reltype, "remove": remove,
                    "if_revision": if_revision, "actor": actor}
-        with self._write_lock():
-            result, _ = run_idempotent(self.ops, scope, "link", idempotency_key,
-                                       request, _run, SaveResult)
-            return result
+        return self._idempotent(
+            "link", idempotency_key, scope, request, _run, SaveResult)
 
     def forget(self, id_or_slug: str, *, if_revision: str, actor: str = "user",
               idempotency_key: str | None = None, scope: str = "local") -> dict:
@@ -469,9 +461,7 @@ class MemService:
         delete_head + index delete_entity (which cleans FTS/vectors/blocks/relations,
         demoting incoming relations to unresolved)."""
         def _run() -> ForgetResult:
-            row = get_entity(self.index, id_or_slug)  # id then slug
-            if row is None:
-                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            row = self._row(id_or_slug)
             before = self.storage.read(row.path).revision
             if before != if_revision:
                 raise RevisionMismatchError(if_revision, before)  # nothing deleted
@@ -494,17 +484,13 @@ class MemService:
                                exc_info=True)
             return ForgetResult(id=row.id, slug=row.slug, deleted=True)
         request = {"id_or_slug": id_or_slug, "if_revision": if_revision, "actor": actor}
-        with self._write_lock():
-            result, _ = run_idempotent(self.ops, scope, "forget", idempotency_key,
-                                       request, _run, ForgetResult)
-            return result.model_dump()
+        return self._idempotent(
+            "forget", idempotency_key, scope, request, _run, ForgetResult).model_dump()
 
     def read(self, id_or_slug: str, *, with_links: bool = False, direction: str = "both",
              rel: str | None = None, depth: int = 1) -> ReadResult:
         """id-then-slug via the index; revision/frontmatter/body read fresh off the live file (truth)."""
-        row = get_entity(self.index, id_or_slug)  # id then slug
-        if row is None:
-            raise NotFoundError(f"entity '{id_or_slug}' not found")
+        row = self._row(id_or_slug)
         stored = self.storage.read(row.path)
         text = stored.content or ""
         doc = parse_document(text)
@@ -678,9 +664,7 @@ class MemService:
         ``artifact:<ref>`` declarations resolve through the configured
         :class:`ArtifactStore`; vault-relative paths retain the legacy file behavior.
         """
-        row = get_entity(self.index, id_or_slug)  # id then slug
-        if row is None:
-            raise NotFoundError(f"entity '{id_or_slug}' not found")
+        row = self._row(id_or_slug)
         art = self.index.execute(
             "SELECT path, media_type, revision FROM artifacts "
             "WHERE entity_id = ? AND artifact_id = ?", (row.id, artifact_id)).fetchone()
@@ -719,16 +703,13 @@ class MemService:
         if blocks_content is not None and artifact.blocks is None:
             raise MemError("blocks_content requires the artifact to declare a blocks sidecar")
         def _run() -> SaveResult:
-            row = get_entity(self.index, id_or_slug)  # id then slug -- NotFoundError
-            if row is None:
-                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            row = self._row(id_or_slug)
             art_path = (validate_artifact_path(self.vault.root, artifact.path)
                         if artifact.path is not None else None)
             blocks_path = (validate_artifact_path(self.vault.root, artifact.blocks)
                            if artifact.blocks is not None else None)
             if if_revision is None:
                 raise MemError("--if-revision is required to attach an artifact")
-            path = self.vault.root / row.path
             stored = self.storage.read(row.path)
             current, before = stored.content or "", stored.revision
             if before != if_revision:
@@ -752,9 +733,8 @@ class MemService:
             op_id = record_op(self.ops, actor=actor, op="entity.attach-artifact",
                               entity_id=entity.id, before_revision=before, after_revision=after,
                               detail={"path": row.path, "slug": row.slug, "artifact_id": artifact.id})
-            stored = self._commit(
-                op_id, path, text, doc, entity, row.path, after, row.slug, actor,
-                expected_revision=before)
+            stored = self._commit(op_id, text, entity, row.path, row.slug, actor,
+                                  expected_revision=before)
             return SaveResult(id=entity.id, slug=row.slug, revision=stored.revision,
                               path=row.path, created=False)
         request = {"id_or_slug": id_or_slug, "artifact": artifact.model_dump(),
@@ -762,10 +742,8 @@ class MemService:
                    "blocks_sha256": (hashlib.sha256(blocks_content.encode("utf-8")).hexdigest()
                                      if blocks_content is not None else None),
                    "if_revision": if_revision, "actor": actor}
-        with self._write_lock():
-            result, _ = run_idempotent(self.ops, scope, "attach-artifact", idempotency_key,
-                                       request, _run, SaveResult)
-            return result
+        return self._idempotent(
+            "attach-artifact", idempotency_key, scope, request, _run, SaveResult)
 
     def link_artifact(self, id_or_slug: str, *, artifact: ArtifactDecl,
                       if_revision: str | None = None, actor: str = "user",
@@ -781,9 +759,7 @@ class MemService:
                       if_revision: str | None = None, actor: str = "user") -> SaveResult:
         """Store a report image in the canonical backend and append its Markdown."""
         with self._write_lock():
-            row = get_entity(self.index, id_or_slug)
-            if row is None:
-                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            row = self._row(id_or_slug)
             current = self.storage.read(row.path)
             if if_revision is None:
                 raise MemError("--if-revision is required to include an image")
@@ -799,9 +775,7 @@ class MemService:
                          media_type: str = "image/png") -> InlineAsset:
         """Store a presentation asset without changing the canonical document."""
         with self._write_lock():
-            row = get_entity(self.index, id_or_slug)
-            if row is None:
-                raise NotFoundError(f"entity '{id_or_slug}' not found")
+            row = self._row(id_or_slug)
             return self.storage.put_inline_asset(row.path, name, content, media_type)
 
     def read_block(self, id_or_slug: str, artifact_id: str, block_id: str,
@@ -809,9 +783,7 @@ class MemService:
         """Read one block's text + complete locator, plus up to ``context`` ordinal-neighbor siblings
         each side within the same artifact. Body ordinals restart per section, so body neighbors
         also require a matching section (sidecar unchanged); NotFoundError on unknown entity/block."""
-        row = get_entity(self.index, id_or_slug)  # id then slug
-        if row is None:
-            raise NotFoundError(f"entity '{id_or_slug}' not found")
+        row = self._row(id_or_slug)
         blk = self.index.execute(
             "SELECT ordinal, text, artifact_revision, blocks_revision, section_path, page FROM blocks "
             "WHERE entity_id = ? AND artifact_id = ? AND block_id = ?",
@@ -833,16 +805,10 @@ class MemService:
                             artifact_revision=blk["artifact_revision"],
                             blocks_revision=blk["blocks_revision"]))
 
-    def verify_locator(self, locator: Locator) -> bool:
-        """True iff the located block still exists at the locator's revisions."""
-        return verify_locator(self.index, locator)
-
     def relations(self, id_or_slug: str, direction: str = "both", rel: str | None = None,
                  depth: int = 1) -> list[Edge]:
         """id-then-slug resolution, then bounded traversal from that entity."""
-        row = get_entity(self.index, id_or_slug)
-        if row is None:
-            raise NotFoundError(f"entity '{id_or_slug}' not found")
+        row = self._row(id_or_slug)
         return traverse(self.index, row.id, direction, [rel] if rel else None, depth)
 
     def _create(self, category, title, body, projects, project_key, tags, links, status,
@@ -876,13 +842,12 @@ class MemService:
         revision = compute_revision(text)
         op_id = record_op(self.ops, actor=actor, op="entity.create", entity_id=entity_id,
                           after_revision=revision, detail={"path": rel, "slug": slug})
-        stored = self._commit(
-            op_id, path, text, doc, entity, rel, revision, slug, actor, created=True)
+        stored = self._commit(op_id, text, entity, rel, slug, actor, created=True)
         return SaveResult(
             id=entity_id, slug=slug, revision=stored.revision, path=rel, created=True)
 
-    def _commit(self, op_id, path, text, doc, entity, rel, revision, slug, actor,
-               created=False, expected_revision=None):
+    def _commit(self, op_id, text, entity, rel, slug, actor,
+                created=False, expected_revision=None):
         """A file that never wrote -> op ``failed`` and the exception propagates (the verb
         failed). Once the file + applied-op + head land, a derived-index-only failure is a
         SUCCESS: roll back the index txn, warn, and return normally so the caller records a
@@ -896,7 +861,7 @@ class MemService:
         except Exception:
             mark_op(self.ops, op_id, "failed")  # file never landed -> genuine failure, re-raise
             raise
-        revision = stored.revision
+        path, revision = self.vault.root / rel, stored.revision
         set_op_after_revision(self.ops, op_id, revision)
         mark_op(self.ops, op_id, "applied")
         set_head(self.ops, entity.id, rel, revision)
@@ -928,9 +893,7 @@ class MemService:
     def _resolve_links(self, links: Sequence[tuple[str, str]]) -> list[Relation]:
         relations = []
         for target_ref, reltype in links:
-            row = get_entity(self.index, target_ref)  # id then slug
-            if row is None:
-                raise NotFoundError(f"link target '{target_ref}' not found")
+            row = self._row(target_ref, "link target")
             relations.append(Relation(type=reltype, target=row.id))
         return relations
 
