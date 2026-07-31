@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from mem.errors import MemError, RevisionMismatchError
+from pydantic import ValidationError
 
 from mem_paper.ingest import ingest
 from mem_paper.models import ConversionResult, MarkerBlock, PaperIngestInput, ResolvedPaper
@@ -129,6 +130,52 @@ def test_ingest_resolves_ocr_precedence(monkeypatch, marker_config, input_ocr, e
     ctx = _ctx_for_ocr(marker_config, saves=[])
     ingest(PaperIngestInput(source="ignored", ocr=input_ocr), ctx)
     assert calls == [expected_ocr]
+
+
+@pytest.mark.parametrize(
+    "marker_config, ingest_input, expected_mode",
+    [
+        ({}, {}, None),  # nothing set -> defer to Marker's device default
+        ({"vlm": True}, {}, "balanced"),  # config vlm means the LOCAL VLM path
+        ({"vlm": False}, {}, "fast"),
+        ({"mode": "balanced"}, {}, "balanced"),
+        ({"mode": "fast", "vlm": True}, {}, "fast"),  # explicit mode beats vlm shorthand
+        ({"vlm": True}, {"vlm": False}, "fast"),  # per-ingest input overrides config
+        ({"mode": "fast"}, {"marker_mode": "balanced"}, "balanced"),
+        ({"mode": "balanced"}, {"vlm": False}, "fast"),
+    ],
+)
+def test_ingest_resolves_marker_mode_precedence(
+    monkeypatch, marker_config, ingest_input, expected_mode
+):
+    monkeypatch.setattr(ingest_module, "resolve_source", lambda *a: ResolvedPaper(pdf=b"%PDF"))
+    calls = []
+
+    def convert_pdf(*args, **kwargs):
+        calls.append(kwargs.get("mode"))
+        assert "vlm" not in kwargs  # never a cloud-LLM toggle
+        return ConversionResult(markdown="# Paper")
+
+    monkeypatch.setattr(ingest_module, "convert_pdf", convert_pdf)
+    ctx = _ctx_for_ocr(marker_config, saves=[])
+    ingest(PaperIngestInput(source="ignored", **ingest_input), ctx)
+    assert calls == [expected_mode]
+
+
+def test_ingest_rejects_stale_marker_mode_from_config(monkeypatch):
+    monkeypatch.setattr(ingest_module, "resolve_source", lambda *a: ResolvedPaper(pdf=b"%PDF"))
+    monkeypatch.setattr(ingest_module, "convert_pdf", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("must not convert")))
+    ctx = _ctx_for_ocr({"mode": "accurate"}, saves=[])
+    with pytest.raises(MemError, match="fast.*balanced"):
+        ingest(PaperIngestInput(source="ignored"), ctx)
+
+
+def test_paper_ingest_input_rejects_stale_accurate_mode():
+    with pytest.raises(ValidationError):
+        PaperIngestInput(source="ignored", marker_mode="accurate")
+    assert PaperIngestInput(source="ignored").marker_mode is None
+    assert PaperIngestInput(source="ignored", marker_mode="balanced").marker_mode == "balanced"
 
 
 def test_dedupe_skips_marker_without_force(monkeypatch):

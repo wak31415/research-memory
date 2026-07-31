@@ -13,7 +13,7 @@ from mem.errors import MemError
 from mem_paper.blocks import blocks_jsonl
 from mem_paper.content import paper_body
 from mem_paper.digest import digest_config
-from mem_paper.models import PaperIngestInput, PaperIngestOutput
+from mem_paper.models import MARKER_MODES, PaperIngestInput, PaperIngestOutput
 from mem_paper.sources import resolve_source
 from mem_paper.summary import summarize
 from mem_paper.worker import convert_pdf
@@ -39,6 +39,27 @@ def _find_existing(ctx, doi: str | None, arxiv_id: str | None,
         for entity in entities:
             if _norm(_paper_fields(entity).get(key)) == wanted:
                 return entity
+    return None
+
+
+def _marker_mode(inp: PaperIngestInput, marker: dict[str, Any]) -> str | None:
+    """Resolve Marker's layout mode; None defers to Marker's device default.
+
+    First setting wins: per-ingest `marker_mode`, per-ingest `vlm`, configured
+    `mode`, configured `vlm`. `vlm` is a shorthand for the LOCAL VLM path
+    (`balanced`) versus the lightweight CPU path (`fast`) — never a cloud LLM.
+    """
+    def vlm_mode(flag):
+        return None if flag is None else ("balanced" if flag else "fast")
+
+    for value in (inp.marker_mode, vlm_mode(inp.vlm),
+                  marker.get("mode"), vlm_mode(marker.get("vlm"))):
+        if value is None:
+            continue
+        if value not in MARKER_MODES:
+            raise MemError(
+                f"unknown Marker mode {value!r}; use one of {', '.join(MARKER_MODES)}")
+        return value
     return None
 
 
@@ -110,13 +131,11 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
 
     secrets = getattr(ctx, "secrets", None)
     marker = secrets.get("marker", {}) if secrets is not None else {}
-    marker = marker or {}
-    configured_vlm = marker.get("vlm", False) if isinstance(marker, dict) else False
-    configured_ocr = marker.get("ocr", False) if isinstance(marker, dict) else False
+    marker = marker if isinstance(marker, dict) else {}
+    configured_ocr = marker.get("ocr", False)
     converted = convert_pdf(
-        resolved.pdf, mode=inp.marker_mode,
+        resolved.pdf, mode=_marker_mode(inp, marker),
         ocr=configured_ocr if inp.ocr is None else inp.ocr,
-        vlm=configured_vlm if inp.vlm is None else inp.vlm,
     )
     summary = summarize(inp.summary_agent, converted.markdown, inp, ctx)
     canonical_body = paper_body(converted.markdown, digest=summary or "")

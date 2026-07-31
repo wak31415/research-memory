@@ -282,7 +282,8 @@ api_key_env = "ZOTERO_API_KEY"
 default_collection = "pyramid-vidmem"
 
 [plugin.paper.marker]
-vlm = false
+# mode = "balanced"   # fast | balanced (local VLM); unset = Marker device default
+# vlm = true          # shorthand for mode = "balanced"; never a cloud LLM
 
 [plugin.paper.page]
 full_text = "collapsed" # collapsed | expanded | omit
