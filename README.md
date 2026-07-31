@@ -257,17 +257,34 @@ Experiments default to `open`. Their lifecycle is `open`, `thinking`, `running`,
 Plugins are normal Python packages exposing the `mem.plugins` entry-point
 group. The official plugins live as independently packaged workspace members
 under `plugins/`, keeping their optional dependencies out of the core package.
-Install a plugin into the same environment that runs `mem serve`:
+A plugin must end up in the same environment that runs `mem serve`.
+
+From a development checkout, one command installs every official plugin side by
+side:
 
 ```bash
-uv sync --package mem-notion
-uv sync --package mem-paper
-uv sync --package mem-zotero
-# External plugins remain installable by package or Git URL:
+uv sync --all-packages                 # core + mem-notion, mem-paper, mem-zotero
+# with the optional extras: local embeddings, and Marker for real PDF conversion
+uv sync --all-packages --extra embed --extra marker
+```
+
+Use `--all-packages`, not `uv sync --package <name>`: the latter syncs the
+environment to exactly that package, so each call uninstalls the plugin synced
+before it.
+
+From a `uv tool install`, `mem plugin install` adds a plugin to the environment
+running `mem` — a local checkout directory, a PyPI name, or an HTTPS Git URL:
+
+```bash
+mem plugin install ./plugins/mem-notion --vault /path/to/vault
 mem plugin install <pypi-package-or-https-github-url> --vault /path/to/vault
 mem plugin list --vault /path/to/vault
 # restart mem serve after install, update, or removal
 ```
+
+Extras are not part of that syntax; to get mem-paper's heavy `marker` extra in a
+tool environment, name it at install time instead:
+`uv tool install . --with './plugins/mem-paper[marker]'`.
 
 Only install trusted packages: plugins run in the server process with the same
 filesystem and network privileges as `mem`. Pins are recorded in
