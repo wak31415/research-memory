@@ -259,6 +259,7 @@ Create projects and experiments through the CLI:
 
 ```bash
 mem project add compiler --title "Compiler research"
+mem project list          # key, status, and title per project (--json for machines)
 mem save --category experiment --title "Ablate tokenizer" \
   --project compiler --estimated-gpu-hours 12 --estimated-impact high
 ```
@@ -336,6 +337,8 @@ mem action list
 mem action describe paper.ingest
 mem action invoke paper.ingest --input '{"source":"paper.pdf"}'
 mem jobs show <job-id>
+mem jobs retry <job-id>              # requeue one failed job
+mem jobs retry --failed              # requeue every failed job (add --type to narrow)
 ```
 
 Paper ingestion never requires AI by default. Subscription mode returns a

@@ -14,6 +14,9 @@ class ReindexBody(BaseModel):
 class RepairBody(BaseModel):
     confirmed: bool = False
 
+class RetryFailedBody(BaseModel):
+    type: str | None = None
+
 async def _sync_response(request: Request, *, rebuild: bool) -> dict:
     report, external = await request.app.state.sync_runner.sync(rebuild=rebuild)
     return {"sync": report, "reconcile": external}
@@ -53,6 +56,16 @@ async def admin_jobs(request: Request, limit: int = 50) -> list[dict]:
 @router.get("/admin/jobs/{job_id}")
 async def admin_job(job_id: int, request: Request) -> dict:
     return request.app.state.service.jobs.get(job_id)
+
+@router.post("/admin/jobs/retry-failed")
+async def admin_jobs_retry_failed(body: RetryFailedBody, request: Request) -> dict:
+    # bulk recovery: the listing is taken server-side so the set requeued is the
+    # set reported, then each id goes through the same retry as the per-id route
+    jobs = request.app.state.service.jobs
+    ids = jobs.failed_ids(job_type=body.type)
+    for job_id in ids:
+        jobs.retry(job_id)
+    return {"count": len(ids), "ids": ids}
 
 @router.post("/admin/jobs/{job_id}/retry")
 async def admin_job_retry(job_id: int, request: Request) -> dict:

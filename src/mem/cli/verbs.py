@@ -122,6 +122,21 @@ def project_add(ctx: typer.Context, key: str = typer.Argument(...),
           json_body=payload, headers=headers)
 
 @cli_guard
+def project_list(ctx: typer.Context, limit: int = typer.Option(200, "--limit")) -> None:
+    from mem.cli.main import out
+    # every project, never narrowed by the context project: a project entity is
+    # not a member of itself, so the default project filter would hide them all
+    rows = request(api_client(ctx.obj.settings), "GET", "/entities",
+                   params=_q(category="project", all_projects=True, limit=limit)).json()
+    out(ctx, [{"key": r["project_key"], "title": r["title"], "status": r["status"],
+               "slug": r["slug"]} for r in rows], _projects_human)
+
+def _projects_human(data: list[dict]) -> str:
+    if not data:
+        return "(no projects)"
+    return "\n".join(f"{p['key'] or p['slug']} {p['status'] or '-'} {p['title']}" for p in data)
+
+@cli_guard
 def search(ctx: typer.Context, query: str = typer.Argument(...),
            category: str = typer.Option(None, "--category"),
            tag: list[str] = typer.Option([], "--tag"),
