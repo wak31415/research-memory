@@ -64,6 +64,7 @@ schema_category_app.command("add")(edit_cmds.category_add)
 schema_app.add_typer(schema_category_app, name="category")
 schema_relation_app = typer.Typer(help="Portable relation declarations.")
 schema_relation_app.command("add")(schema_cmds.relation_add)
+schema_relation_app.command("list")(schema_cmds.relation_list)
 schema_app.add_typer(schema_relation_app, name="relation")
 app.add_typer(schema_app, name="schema")
 

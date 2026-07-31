@@ -195,6 +195,15 @@ mem schema relation add cites --from paper --to paper
 Stricter typing is the same knob from the other end: trim `suggested` (or set
 it to `[]`) and enumerate the shapes the vault should accept.
 
+`mem schema relation list` prints the effective surface — one line per
+vocabulary type (`vocabulary (any of <categories>)`, since each is usable
+between any two of them) followed by the declared extras, plus `--json` for the
+same data as `{categories, vocabulary, declared, shapes}`:
+
+```bash
+mem schema relation list --vault .
+```
+
 The vocabulary is what a storage backend provisions and enforces; the Markdown
 itself keeps whatever relation type it was written with. On the Notion backend
 each shape becomes a relation property on the source database — six suggested
