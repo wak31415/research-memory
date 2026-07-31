@@ -51,6 +51,7 @@ app.add_typer(category_app, name="category")
 
 project_app = typer.Typer(help="Project lifecycle commands.")
 project_app.command("add")(verbs.project_add)
+project_app.command("list")(verbs.project_list)
 app.add_typer(project_app, name="project")
 
 schema_app = typer.Typer(help="Reconcile portable and backend schemas.")

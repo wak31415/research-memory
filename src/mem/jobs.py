@@ -107,6 +107,13 @@ class JobQueue:
                          "WHERE id=? AND status='failed'", (job_id,))
         self.ops.commit()
 
+    def failed_ids(self, job_type: str | None = None) -> list[int]:
+        """Read-only: ids of every failed job, oldest first, optionally one type."""
+        where = "status='failed'" + (" AND type=?" if job_type is not None else "")
+        params = () if job_type is None else (job_type,)
+        rows = self.ops.execute(f"SELECT id FROM jobs WHERE {where} ORDER BY id", params).fetchall()
+        return [row["id"] for row in rows]
+
     def list(self, limit: int = 50) -> list[dict]:
         rows = self.ops.execute(
             "SELECT jobs.id, ts, type, payload, status, attempts, run_after, "

@@ -151,6 +151,46 @@ def test_jobs_list_route_and_retry_via_cli(tmp_path, cli_transport):
     svc.close()
 
 
+def _fail_all(jobs):
+    jobs.ops.execute("UPDATE jobs SET status='failed', attempts=3")
+    jobs.ops.commit()
+
+
+def test_failed_ids_lists_failed_jobs_oldest_first_optionally_by_type(q):
+    q.register("a", lambda p: None)
+    ids = [q.enqueue("a", {"n": 1}), q.enqueue("b", {"n": 2}), q.enqueue("a", {"n": 3})]
+    assert q.failed_ids() == []  # queued jobs are not failed
+    _fail_all(q)
+    assert q.failed_ids() == ids
+    assert q.failed_ids(job_type="b") == [ids[1]]
+
+
+def test_jobs_retry_failed_requeues_every_failed_job_and_honors_type(tmp_path, cli_transport):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    svc.jobs.register("t", lambda p: None)
+    ids = [svc.jobs.enqueue("t", {"n": 1}), svc.jobs.enqueue("u", {"n": 2})]
+    _fail_all(svc.jobs)
+    typed = json.loads(runner.invoke(app, ["--json", "jobs", "retry", "--failed",
+                                           "--type", "u"]).output)
+    assert typed == {"count": 1, "ids": [ids[1]]}
+    assert {j["id"]: j["status"] for j in svc.jobs.list()} == {ids[0]: "failed", ids[1]: "queued"}
+    res = runner.invoke(app, ["jobs", "retry", "--failed"])
+    assert res.exit_code == 0 and f"requeued 1 failed job: {ids[0]}" in res.output
+    assert all(j["status"] == "queued" and j["attempts"] == 0 for j in svc.jobs.list())
+    assert "requeued 0 failed jobs" in runner.invoke(app, ["jobs", "retry", "--failed"]).output
+    svc.close()
+
+
+@pytest.mark.parametrize("args", [[], ["1", "--failed"], ["1", "--type", "t"]])
+def test_jobs_retry_rejects_missing_or_conflicting_selection(tmp_path, cli_transport, args):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    res = runner.invoke(app, ["jobs", "retry", *args])
+    assert res.exit_code == 1 and "--failed" in res.output and "Traceback" not in res.output
+    svc.close()
+
+
 def test_worker_runs_a_job_then_stops_cleanly(q):
     ran = threading.Event()
     q.register("t", lambda p: ran.set())
