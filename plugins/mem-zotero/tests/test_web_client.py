@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 
 import httpx
+import pytest
 
-from mem_zotero.web import ZoteroWebClient
+from mem_zotero.web import DEFAULT_TIMEOUT, ZoteroWebClient
 
 API_KEY = "test-key-123"
 LIBRARY_ID = "9999"
@@ -247,3 +248,73 @@ def test_trash_item_patches_deleted_flag_with_version_header():
 
     client = web_client(handler)
     client.trash_item("K1", 7)
+
+
+def retrying_client(handler, sleeps: list) -> ZoteroWebClient:
+    """A client whose sleeps are recorded instead of actually waiting."""
+    return ZoteroWebClient(
+        API_KEY, LIBRARY_ID, client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=sleeps.append, clock=lambda: 0.0,
+    )
+
+
+def test_real_client_gets_a_generous_timeout_not_the_5s_httpx_default():
+    """Zotero's fuzzy ``q=`` dedupe search routinely outruns httpx's 5s default,
+    and a WebDAV-sized PDF body outruns it by more."""
+    client = ZoteroWebClient(API_KEY, LIBRARY_ID)
+    try:
+        assert client._client.timeout.read == DEFAULT_TIMEOUT
+        assert client._client.timeout.write == DEFAULT_TIMEOUT
+    finally:
+        client.close()
+
+
+def test_429_is_retried_honouring_retry_after():
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        if len(seen) == 1:
+            return httpx.Response(429, headers={"Retry-After": "7"}, json={})
+        return httpx.Response(200, json=[])
+
+    sleeps = []
+    assert retrying_client(handler, sleeps).find_by_doi_or_arxiv(doi="x") is None
+    assert len(seen) == 2 and sleeps == [7.0]
+
+
+def test_backoff_header_delays_the_next_request():
+    """Zotero's ``Backoff`` asks for a pause before the NEXT call, not a retry."""
+    def handler(request):
+        return httpx.Response(200, headers={"Backoff": "3"}, json=[])
+
+    sleeps = []
+    client = retrying_client(handler, sleeps)
+    client.find_by_doi_or_arxiv(doi="x")
+    assert sleeps == []  # the first response only arms the backoff
+    client.find_by_doi_or_arxiv(doi="y")
+    assert sleeps == [3.0]  # ... which is paid before the next request
+
+
+def test_persistent_429_eventually_raises_rather_than_looping_forever():
+    def handler(request):
+        return httpx.Response(429, json={})
+
+    sleeps = []
+    with pytest.raises(httpx.HTTPStatusError):
+        retrying_client(handler, sleeps).find_by_doi_or_arxiv(doi="x")
+    assert len(sleeps) == 4  # bounded: max_retries sleeps, then it gives up
+
+
+def test_create_is_not_replayed_after_a_transport_error():
+    """A create Zotero may already have applied must never be sent twice."""
+    attempts = []
+
+    def handler(request):
+        attempts.append(request.url.path)
+        raise httpx.ConnectError("boom")
+
+    sleeps = []
+    with pytest.raises(httpx.ConnectError):
+        retrying_client(handler, sleeps).create_item({"itemType": "journalArticle"})
+    assert len(attempts) == 1 and sleeps == []

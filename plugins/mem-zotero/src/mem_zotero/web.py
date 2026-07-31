@@ -5,11 +5,23 @@ otherwise.
 """
 import hashlib
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 
 API_VERSION = "3"
+
+# httpx defaults to 5s, which Zotero's fuzzy ``q=`` dedupe search over a real
+# library routinely exceeds -- and a PDF upload body exceeds by much more.
+DEFAULT_TIMEOUT = 120.0
+
+# 429/503 mean the request was REJECTED, so replaying it is safe for any method.
+RETRY_STATUSES = frozenset({429, 503})
+
+# A create Zotero may already have applied must never be replayed after a
+# transport error: only methods that add nothing when repeated are retried.
+REPLAYABLE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 class ZoteroWebClient:
@@ -18,23 +30,56 @@ class ZoteroWebClient:
     service runs on a headless remote box")."""
 
     def __init__(self, api_key: str, library_id: str,
-                 base_url: str = "https://api.zotero.org", client: httpx.Client | None = None):
+                 base_url: str = "https://api.zotero.org", client: httpx.Client | None = None,
+                 *, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic,
+                 max_retries: int = 4, timeout: float = DEFAULT_TIMEOUT):
         self.api_key = api_key
         self.library_id = library_id
         self.base_url = base_url.rstrip("/")
-        self._client = client or httpx.Client()
+        self._client = client or httpx.Client(timeout=timeout)
+        self.sleep = sleep
+        self.clock = clock
+        self.max_retries = max_retries
+        self._backoff_until: float | None = None
+
+    def _send(self, method: str, url: str, **kwargs) -> httpx.Response:
+        """Every Zotero call goes through here: honour the ``Backoff`` pause
+        Zotero asks for, retry the rejections that are safe to replay, and
+        raise for anything left over."""
+        method = method.upper()
+        delay = 1.0
+        for attempt in range(self.max_retries + 1):
+            if self._backoff_until is not None:
+                self.sleep(max(0.0, self._backoff_until - self.clock()))
+                self._backoff_until = None
+            try:
+                response = self._client.request(method, url, **kwargs)
+            except httpx.TransportError:
+                if attempt == self.max_retries or method not in REPLAYABLE_METHODS:
+                    raise
+                self.sleep(delay)
+                delay = min(delay * 2, 30.0)
+                continue
+            if (backoff := response.headers.get("Backoff")) is not None:
+                self._backoff_until = self.clock() + float(backoff)
+            if response.status_code not in RETRY_STATUSES or attempt == self.max_retries:
+                response.raise_for_status()
+                return response
+            retry_after = response.headers.get("Retry-After")
+            self.sleep(min(float(retry_after) if retry_after is not None else delay, 60.0))
+            delay = min(delay * 2, 30.0)
+        raise AssertionError("unreachable")
 
     def trash_item(self, item_key: str, version: int) -> None:
         """Move an item to the trash (a normal item update -- syncs to
         desktop clients without a delete-tombstone conflict)."""
-        r = self._client.patch(self._url(f"/items/{item_key}"), json={"deleted": 1},
-                               headers=self._headers(**{"If-Unmodified-Since-Version": str(version)}))
-        r.raise_for_status()
+        self._send("PATCH", self._url(f"/items/{item_key}"), json={"deleted": 1},
+                   headers=self._headers(**{"If-Unmodified-Since-Version": str(version)}))
 
     def list_trash(self, limit: int = 100) -> list[dict]:
-        r = self._client.get(self._url(f"/items/trash?limit={limit}"), headers=self._headers())
-        r.raise_for_status()
-        return r.json()
+        return self._send(
+            "GET", self._url(f"/items/trash?limit={limit}"), headers=self._headers()).json()
 
     def close(self) -> None:
         self._client.close()
@@ -80,9 +125,8 @@ class ZoteroWebClient:
         for query, field in ((doi, "doi"), (arxiv_id, "arxiv")):
             if not query:
                 continue
-            resp = self._client.get(self._url("/items"), headers=self._headers(),
-                                     params={"q": query, "qmode": "everything"})
-            resp.raise_for_status()
+            resp = self._send("GET", self._url("/items"), headers=self._headers(),
+                              params={"q": query, "qmode": "everything"})
             for item in resp.json():
                 if self._confirms(item, field, query):
                     return item
@@ -96,16 +140,14 @@ class ZoteroWebClient:
         return query in (data.get("extra") or "")  # arXiv id lives in the extra field
 
     def create_item(self, metadata: dict) -> str:
-        resp = self._client.post(self._url("/items"), headers=self._headers(), json=[metadata])
-        resp.raise_for_status()
+        resp = self._send("POST", self._url("/items"), headers=self._headers(), json=[metadata])
         return resp.json()["successful"]["0"]["key"]
 
     def list_children(self, item_key: str) -> list[dict]:
         """The item's child attachments/notes (GET /items/{key}/children) -- used to
         keep ``attach_pdf`` idempotent so a re-ingest never adds a duplicate linked_file."""
-        resp = self._client.get(self._url(f"/items/{item_key}/children"), headers=self._headers())
-        resp.raise_for_status()
-        return resp.json()
+        return self._send(
+            "GET", self._url(f"/items/{item_key}/children"), headers=self._headers()).json()
 
     def attach_pdf(self, item_key: str, pdf_path: Path) -> None:
         """v1: registers a ``linked_file`` attachment pointing at ``pdf_path`` on
@@ -127,8 +169,7 @@ class ZoteroWebClient:
             "path": str(pdf_path),
             "contentType": "application/pdf",
         }
-        resp = self._client.post(self._url("/items"), headers=self._headers(), json=[attachment])
-        resp.raise_for_status()
+        self._send("POST", self._url("/items"), headers=self._headers(), json=[attachment])
 
     def attach_pdf_bytes(self, item_key: str, content: bytes, filename: str) -> str | None:
         """Upload a PDF as an imported-file child using Zotero's three-step API."""
@@ -141,13 +182,12 @@ class ZoteroWebClient:
             "linkMode": "imported_file", "title": filename, "filename": filename,
             "contentType": "application/pdf",
         }
-        created = self._client.post(
-            self._url("/items"), headers=self._headers(), json=[attachment])
-        created.raise_for_status()
+        created = self._send(
+            "POST", self._url("/items"), headers=self._headers(), json=[attachment])
         attachment_key = created.json()["successful"]["0"]["key"]
         self._attachment_created(attachment_key)
-        authorization = self._client.post(
-            self._url(f"/items/{attachment_key}/file"),
+        authorization = self._send(
+            "POST", self._url(f"/items/{attachment_key}/file"),
             headers=self._headers(**{"If-None-Match": "*"}),
             data={
                 "md5": hashlib.md5(content, usedforsecurity=False).hexdigest(),
@@ -155,21 +195,18 @@ class ZoteroWebClient:
                 "mtime": str(time.time_ns() // 1_000_000),
             },
         )
-        authorization.raise_for_status()
         upload = authorization.json()
         if upload.get("exists"):
             return attachment_key
         body = upload.get("prefix", "").encode() + content + upload.get("suffix", "").encode()
-        sent = self._client.post(
-            upload["url"], content=body,
+        self._send(
+            "POST", upload["url"], content=body,
             headers={"Content-Type": upload.get("contentType", "application/octet-stream")},
         )
-        sent.raise_for_status()
-        registered = self._client.post(
-            self._url(f"/items/{attachment_key}/file"), headers=self._headers(),
+        self._send(
+            "POST", self._url(f"/items/{attachment_key}/file"), headers=self._headers(),
             data={"upload": upload["uploadKey"]},
         )
-        registered.raise_for_status()
         return attachment_key
 
     def create_webdav_attachment(
@@ -184,13 +221,12 @@ class ZoteroWebClient:
             data = child.get("data", {})
             if data.get("linkMode") == "imported_file" and data.get("filename") == filename:
                 attachment_key = child.get("key") or data.get("key")
-                updated = self._client.patch(
-                    self._url(f"/items/{attachment_key}"),
+                self._send(
+                    "PATCH", self._url(f"/items/{attachment_key}"),
                     headers=self._headers(**{
                         "If-Unmodified-Since-Version": str(child["version"])}),
                     json=metadata,
                 )
-                updated.raise_for_status()
                 return attachment_key
         attachment = {
             "itemType": "attachment",
@@ -201,9 +237,8 @@ class ZoteroWebClient:
             "contentType": "application/pdf",
             **metadata,
         }
-        created = self._client.post(
-            self._url("/items"), headers=self._headers(), json=[attachment])
-        created.raise_for_status()
+        created = self._send(
+            "POST", self._url("/items"), headers=self._headers(), json=[attachment])
         attachment_key = created.json()["successful"]["0"]["key"]
         self._attachment_created(attachment_key)
         return attachment_key
@@ -212,14 +247,12 @@ class ZoteroWebClient:
         """Hook for fixture ownership tracking immediately after metadata creation."""
 
     def ensure_collection(self, name: str) -> str:
-        resp = self._client.get(self._url("/collections"), headers=self._headers())
-        resp.raise_for_status()
+        resp = self._send("GET", self._url("/collections"), headers=self._headers())
         for collection in resp.json():
             if collection["data"]["name"] == name:
                 return collection["data"]["key"]
-        resp = self._client.post(self._url("/collections"), headers=self._headers(),
-                                  json=[{"name": name}])
-        resp.raise_for_status()
+        resp = self._send("POST", self._url("/collections"), headers=self._headers(),
+                          json=[{"name": name}])
         return resp.json()["successful"]["0"]["key"]
 
     def add_to_collection(self, item_key: str, collection_key: str) -> None:
@@ -227,21 +260,18 @@ class ZoteroWebClient:
         collections = list(item["data"].get("collections", []))
         if collection_key not in collections:
             collections.append(collection_key)
-        resp = self._client.patch(
-            self._url(f"/items/{item_key}"), json={"collections": collections},
+        self._send(
+            "PATCH", self._url(f"/items/{item_key}"), json={"collections": collections},
             headers=self._headers(**{"If-Unmodified-Since-Version": str(item["version"])}))
-        resp.raise_for_status()
 
     def get_item(self, item_key: str) -> dict:
-        resp = self._client.get(self._url(f"/items/{item_key}"), headers=self._headers())
-        resp.raise_for_status()
-        return resp.json()
+        return self._send(
+            "GET", self._url(f"/items/{item_key}"), headers=self._headers()).json()
 
     def delete_item(self, item_key: str, version: int) -> None:
         """Deletes a single item; Zotero's optimistic-concurrency check requires
         the item's current version. Only ever called for best-effort cleanup of
         test-created items -- never from the paper.ingested filing path."""
-        resp = self._client.delete(
-            self._url(f"/items/{item_key}"),
+        self._send(
+            "DELETE", self._url(f"/items/{item_key}"),
             headers=self._headers(**{"If-Unmodified-Since-Version": str(version)}))
-        resp.raise_for_status()

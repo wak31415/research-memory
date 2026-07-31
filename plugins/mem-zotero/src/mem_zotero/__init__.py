@@ -40,8 +40,12 @@ def _secrets(ctx) -> tuple[str, str]:
 
 
 def _client(api_key: str, library_id: str) -> ZoteroWebClient:
-    override = {"transport": plugin_transport} if plugin_transport is not None else {}
-    return ZoteroWebClient(api_key, library_id, client=httpx.Client(**override))
+    # Only hand in a client when a test transport must be injected; otherwise let
+    # ZoteroWebClient build its own, so DEFAULT_TIMEOUT applies instead of httpx's 5s.
+    if plugin_transport is None:
+        return ZoteroWebClient(api_key, library_id)
+    return ZoteroWebClient(api_key, library_id,
+                           client=httpx.Client(transport=plugin_transport))
 
 
 def _pdf_attachment_settings(ctx) -> dict:
@@ -69,11 +73,15 @@ def _pdf_attachment_settings(ctx) -> dict:
 
 
 def _webdav(settings: dict) -> ZoteroWebDAV:
-    override = {"transport": webdav_transport} if webdav_transport is not None else {}
-    client = httpx.Client(**override)
+    # As in _client: a real run gets ZoteroWebDAV's own generous timeout, which a
+    # multi-megabyte PDF PUT needs far more than an api.zotero.org call does.
+    override = (
+        {"client": httpx.Client(transport=webdav_transport)}
+        if webdav_transport is not None else {}
+    )
     return ZoteroWebDAV(
         settings["url"], settings["username"], settings["password"],
-        auth=settings["auth"], client=client,
+        auth=settings["auth"], **override,
     )
 
 
@@ -116,25 +124,46 @@ def _artifact_pdf(payload: dict, ctx) -> tuple[bytes, str] | None:
     return content, filename
 
 
+def _resolve_item(payload: dict, ctx, client) -> str:
+    """Resolve this paper's Zotero item, checkpointing the key onto the paper
+    entity the moment it exists.
+
+    ``create_item`` is not idempotent and a paper carrying neither a DOI nor an
+    arXiv id has no dedupe key of its own, so a job that died after the create
+    (jobs retry up to three times) would otherwise file a second item for the
+    same paper on every attempt. The checkpoint IS that paper's dedupe key."""
+    paper_id = payload["paper_id"]
+    # Frontmatter is user-editable Markdown, so treat anything that is not the
+    # mapping we write as "not filed yet" rather than crashing the job on it.
+    filed = ctx.entities.read(paper_id).frontmatter.get("zotero")
+    if isinstance(filed, dict) and filed.get("key"):
+        return str(filed["key"])  # an earlier attempt already resolved it
+    found = client.find_by_doi_or_arxiv(doi=payload.get("doi"),
+                                        arxiv_id=payload.get("arxiv_id"))
+    if found is not None:
+        item_key = found["key"]  # dedupe hit -> reuse, never create
+    else:
+        metadata = {"itemType": "journalArticle", "title": payload.get("title")}
+        if payload.get("doi"):  # only-present fields -> no "DOI": None in the payload
+            metadata["DOI"] = payload["doi"]
+        if payload.get("arxiv_id"):
+            metadata["extra"] = f"arXiv: {payload['arxiv_id']}"
+        item_key = client.create_item(metadata)
+    current = ctx.entities.read(paper_id)  # re-read: the HTTP above is not instant
+    ctx.entities.save(id=paper_id, if_revision=current.revision,
+                      set_fields={"zotero": {"key": item_key}})
+    return item_key
+
+
 def file_job(payload: dict, ctx) -> None:
-    """Off the write path (jobs may write freely): create-or-find the Zotero item,
-    attach the PDF, file it into a collection, write the key back into the paper
-    entity, emit ``zotero.item.added``, and append a cursor line to the blobs log."""
+    """Off the write path (jobs may write freely): create-or-find the Zotero item
+    and write its key back, attach the PDF, file it into a collection, emit
+    ``zotero.item.added``, and append a cursor line to the blobs log."""
     paper_id = payload["paper_id"]
     api_key, library_id = _secrets(ctx)
     attachment_settings = _pdf_attachment_settings(ctx)
     with _client(api_key, library_id) as client:  # closes the httpx pool on the way out
-        found = client.find_by_doi_or_arxiv(doi=payload.get("doi"),
-                                            arxiv_id=payload.get("arxiv_id"))
-        if found is not None:
-            item_key = found["key"]  # dedupe hit -> reuse, never create
-        else:
-            metadata = {"itemType": "journalArticle", "title": payload.get("title")}
-            if payload.get("doi"):  # only-present fields -> no "DOI": None in the payload
-                metadata["DOI"] = payload["doi"]
-            if payload.get("arxiv_id"):
-                metadata["extra"] = f"arXiv: {payload['arxiv_id']}"
-            item_key = client.create_item(metadata)
+        item_key = _resolve_item(payload, ctx, client)
         artifact_pdf = _artifact_pdf(payload, ctx)
         if artifact_pdf is not None:
             if attachment_settings["backend"] == "zotero":
@@ -153,9 +182,6 @@ def file_job(payload: dict, ctx) -> None:
         collection = payload.get("collection") or ctx.secrets.get("default_collection", "mem")
         client.add_to_collection(item_key, client.ensure_collection(collection))
 
-    current = ctx.entities.read(paper_id)  # current revision authority for the write-back
-    ctx.entities.save(id=paper_id, if_revision=current.revision,
-                      set_fields={"zotero": {"key": item_key}})
     ctx.events.emit("zotero.item.added", {"paper_id": paper_id, "key": item_key})
     with (ctx.blobs / "filed.log").open("a", encoding="utf-8") as log:  # tiny cursor/log line
         log.write(f"{paper_id}\t{item_key}\t{collection}\n")
