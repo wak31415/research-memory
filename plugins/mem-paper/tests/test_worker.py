@@ -62,7 +62,7 @@ def test_marker_config_honors_mode_without_llm_in_fast_path():
     assert marker_config("fast", None) == {
         "output_format": "markdown",
         "mode": "fast",
-        "disable_multiprocessing": True,
+        "pdftext_workers": 1,
     }
     assert marker_config("balanced", True) == {
         "output_format": "markdown", "mode": "balanced", "force_ocr": True,
@@ -74,6 +74,17 @@ def test_marker_config_never_requests_a_cloud_llm_service():
     for mode in (None, "fast", "balanced"):
         assert "use_llm" not in marker_config(mode, None)
         assert "llm_service" not in marker_config(mode, None)
+
+
+def test_marker_config_never_sends_markers_cli_only_multiprocessing_flag():
+    """`disable_multiprocessing` is CLI sugar for `pdftext_workers=1`.
+
+    Marker's converter config never reads it (only `MarkerConfigParser`
+    translates it, in `marker/config/parser.py`), so passing it raw is inert.
+    """
+    for mode in (None, "fast", "balanced"):
+        for ocr in (None, True, False):
+            assert "disable_multiprocessing" not in marker_config(mode, ocr)
 
 
 def test_marker_config_defers_unset_mode_to_markers_device_default():
@@ -117,6 +128,6 @@ def test_marker_tree_preserves_available_page_bbox_and_section():
     assert marker_config("fast", False) == {
         "output_format": "markdown",
         "mode": "fast",
-        "disable_multiprocessing": True,
+        "pdftext_workers": 1,
         "disable_ocr": True,
     }
