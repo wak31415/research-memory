@@ -234,6 +234,42 @@ def test_job_can_copy_artifact_pdf_to_zotero_webdav(tmp_path, monkeypatch):
     assert metadata[4] == uploaded[4]
 
 
+class FlakyZotero(RecordingZotero):
+    """Fails the collection lookup once, so the job raises AFTER create_item
+    and is retried -- the real shape of a transient Zotero outage."""
+
+    def __init__(self):
+        super().__init__(existing=None)
+        self.collection_calls = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/collections"):
+            self.collection_calls += 1
+            if self.collection_calls == 1:
+                self.requests.append((request.method, request.url.path, None))
+                return httpx.Response(500, json={"error": "transient"})
+        return super().__call__(request)
+
+
+def test_retry_after_partial_failure_does_not_duplicate_untitled_item(tmp_path, monkeypatch):
+    """A paper with neither DOI nor arXiv id has no dedupe key, so a retried job
+    must not create a second Zotero item for the same paper."""
+    monkeypatch.setenv("ZOTERO_KEY_TEST", "secret-key")
+    zot = FlakyZotero()
+    monkeypatch.setattr(mem_zotero, "plugin_transport", httpx.MockTransport(zot))
+    with _harness(tmp_path, CONFIG) as h:
+        paper_id = _save_paper(h)
+        h.emit("paper.ingested", {"paper_id": paper_id, "title": "A Paper"})
+        h.run_jobs()  # attempt 1: creates the item, then dies on /collections
+        assert len(zot.created_articles()) == 1
+        assert h.service.jobs.list()[0]["status"] == "queued"  # backoff-requeued, not failed
+        h.service.jobs.ops.execute("UPDATE jobs SET run_after=NULL")  # backoff window elapses
+        h.service.jobs.ops.commit()
+        h.run_jobs()  # attempt 2: succeeds -- and must reuse the first item
+        assert len(zot.created_articles()) == 1, "retry created a duplicate Zotero item"
+        assert h.service.read(paper_id).frontmatter["zotero"]["key"] == "NEWKEY1"
+
+
 def test_webdav_backend_requires_indirected_credentials():
     settings = {"pdf_attachment_backend": "webdav"}
     ctx = SimpleNamespace(

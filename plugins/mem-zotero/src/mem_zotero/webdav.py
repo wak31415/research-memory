@@ -7,6 +7,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
+# httpx defaults to 5s, which a multi-megabyte PDF PUT exceeds routinely.
+DEFAULT_TIMEOUT = 300.0
+
 
 class ZoteroWebDAV:
     """Write Zotero's ``<key>.zip`` and ``<key>.prop`` WebDAV pair."""
@@ -19,6 +22,7 @@ class ZoteroWebDAV:
         *,
         auth: str = "basic",
         client: httpx.Client | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
     ):
         parsed = urlsplit(base_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -34,7 +38,7 @@ class ZoteroWebDAV:
             if auth == "basic"
             else httpx.DigestAuth(username, password)
         )
-        self._client = client or httpx.Client(auth=credentials)
+        self._client = client or httpx.Client(auth=credentials, timeout=timeout)
         if client is not None:
             client.auth = credentials
 

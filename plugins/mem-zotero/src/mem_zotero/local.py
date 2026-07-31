@@ -11,9 +11,11 @@ class LocalZotero:
     """Talks to the Zotero 7 desktop app's local HTTP API (127.0.0.1:23119) --
     no API key needed since it's the same machine's own library."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:23119", client: httpx.Client | None = None):
+    def __init__(self, base_url: str = "http://127.0.0.1:23119", client: httpx.Client | None = None,
+                 timeout: float = 30.0):
         self.base_url = base_url.rstrip("/")
-        self._client = client or httpx.Client()
+        # Loopback, but the desktop app can still stall on a large library read.
+        self._client = client or httpx.Client(timeout=timeout)
 
     def ping(self) -> bool:
         try:
