@@ -481,8 +481,11 @@ A plain FIFO `jobs` table with retry-with-backoff, processed by one global
 worker — which also naturally serializes heavy marker ingestion. Handlers
 enqueue via context (`ctx.jobs.enqueue("paper.ingest", {...})`);
 `mem jobs retry` re-runs a failed job. Submission uses the core idempotency
-contract. Named lanes and per-lane concurrency are deferred until a second job
-type needs isolation (issue).
+contract. A handler that knows a retry cannot help — an upstream 4xx, a
+misconfiguration — raises `mem.errors.PermanentJobError` (`from` the original
+error, so the diagnostic is kept) and the queue fails the job on that attempt
+instead of backing off. Named lanes and per-lane concurrency are deferred until
+a second job type needs isolation (issue).
 
 No cron/scheduling in v1.
 

@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from mem.cli.main import app
 from mem.entity import format_ts
-from mem.errors import IdempotencyConflictError, NotFoundError
+from mem.errors import IdempotencyConflictError, NotFoundError, PermanentJobError
 from mem.jobs import MAX_ATTEMPTS, JobQueue
 from mem.ops_db import open_ops
 from mem.service import MemService
@@ -92,6 +92,25 @@ def test_failure_backs_off_is_not_yet_due_then_fails_on_third_attempt(q):
     q.retry(jid)  # failed -> queued, attempts and backoff reset from the top
     reset = _st(q, jid)
     assert reset["status"] == "queued" and reset["attempts"] == 0 and reset["run_after"] is None
+
+
+def test_permanent_error_fails_immediately_keeping_the_diagnostic(q):
+    """A handler that knows retrying cannot help (a 4xx from an upstream API,
+    a misconfiguration) raises PermanentJobError -> failed on attempt 1, no backoff."""
+    def boom(payload):
+        raise PermanentJobError("bad api key: retrying cannot fix this") from ValueError("403")
+
+    q.register("perm", boom)
+    jid = q.enqueue("perm", {})
+    assert q.run_once() is True
+    failed = _st(q, jid)
+    assert failed["status"] == "failed" and failed["attempts"] == 1  # no retries burned
+    assert failed["run_after"] is None
+    assert "retrying cannot fix this" in failed["last_error"]
+    assert "ValueError" in failed["last_error"]  # the cause is preserved for jobs show
+    assert q.run_once() is False  # nothing requeued
+    q.retry(jid)  # an operator who fixed the config can still requeue it by hand
+    assert _st(q, jid)["status"] == "queued"
 
 
 def test_unknown_type_fails_immediately_with_message(q, caplog):

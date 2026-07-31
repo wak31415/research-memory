@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pydantic import BaseModel
 
 from mem.entity import format_ts
-from mem.errors import NotFoundError
+from mem.errors import NotFoundError, PermanentJobError
 from mem.idempotency import run_idempotent
 
 logger = logging.getLogger(__name__)
@@ -86,9 +86,11 @@ class JobQueue:
         return True
 
     def _retry_or_fail(self, row, exc: Exception) -> None:
+        # A PermanentJobError is the handler saying "this answer will not change":
+        # fail now, keeping the traceback, rather than replaying it MAX_ATTEMPTS times.
         attempts = row["attempts"] + 1
         error = _tail("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
-        if attempts >= MAX_ATTEMPTS:
+        if isinstance(exc, PermanentJobError) or attempts >= MAX_ATTEMPTS:
             logger.warning("job %s (%s) failed after %s attempts: %s",
                            row["id"], row["type"], attempts, exc)
             self._set(row["id"], "failed", attempts, error=error)
