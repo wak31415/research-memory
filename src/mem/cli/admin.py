@@ -84,12 +84,16 @@ def jobs_list(ctx: typer.Context,
               limit: int = typer.Option(
                   50, "--limit", help="Newest jobs to return; default 50."),
               status: JobStatus | None = typer.Option(
-                  None, "--status", help="Only jobs in this state (filtered server-side).")
+                  None, "--status", help="Only jobs in this state (filtered server-side)."),
+              job_type: str | None = typer.Option(
+                  None, "--type", help="Only jobs of this type (filtered server-side).")
               ) -> None:
     from mem.cli.main import out
     params: dict[str, object] = {"limit": limit}
     if status is not None:
         params["status"] = status.value
+    if job_type is not None:
+        params["type"] = job_type
     resp = request(api_client(ctx.obj.settings), "GET", "/admin/jobs", params=params)
     out(ctx, resp.json(), _jobs_human)
 
