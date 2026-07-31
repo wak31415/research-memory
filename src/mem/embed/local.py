@@ -1,6 +1,6 @@
 """Local sentence-transformers embedder. ``sentence-transformers`` is
-imported lazily, at construction time, so ``mem[embed]`` is only required
-when a vault configures a ``local:`` embedder.
+imported lazily, at construction time, so the ``embed`` extra is only
+required when a vault configures a ``local:`` embedder.
 """
 from mem.embed import register_embedder
 from mem.errors import MemError
@@ -14,7 +14,8 @@ class LocalEmbedder:
         except ImportError as exc:
             raise MemError(
                 f"Local embedder '{self.model_id}' requires sentence-transformers. "
-                "Install with: pip install 'mem[embed]'"
+                "Install the embed extra with: uv sync --extra embed (from a checkout) "
+                "or uv tool install 'mem-research[embed]'"
             ) from exc
         self._model = SentenceTransformer(self.model_id)
         self.dims = self._model.get_sentence_embedding_dimension()
