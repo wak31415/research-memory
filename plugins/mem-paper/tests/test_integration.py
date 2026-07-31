@@ -3,7 +3,8 @@ import importlib
 from mem.storage import LocalArtifactStore
 from mem.testing import PluginHarness
 
-from mem_paper import plugin, register_summary_agent, unregister_summary_agent
+from mem_paper import plugin
+from mem_paper.content import current_digest
 from mem_paper.models import ConversionResult, MarkerBlock, ResolvedPaper
 
 ingest_module = importlib.import_module("mem_paper.ingest")
@@ -25,36 +26,32 @@ def _mock_conversion(monkeypatch):
 
 def test_action_job_writes_real_mem_entity_and_artifacts(tmp_path, monkeypatch):
     _mock_conversion(monkeypatch)
-    register_summary_agent("test", lambda *_args: "A generated summary.")
-    try:
-        with PluginHarness(plugin, tmp_path / "vault", embedder=None) as harness:
-            handle = harness.invoke(
-                "paper.ingest", {"source": "ignored", "summary_agent": "test"})
-            assert set(handle) == {"job_id"}
-            harness.run_jobs()
-            [row] = harness.service.list(category="paper")
-            paper = harness.service.read(row.id)
-            assert paper.title == "Integrated Paper"
-            assert paper.body.startswith(
-                "<!-- mem:digest:start -->\nA generated summary."
-            )
-            assert "Searchable content" in paper.body
-            assert {item["id"] for item in paper.frontmatter["artifacts"]} == {
-                "source-pdf", "full-text", "blocks",
-            }
-            full_text = next(
-                item for item in paper.frontmatter["artifacts"] if item["id"] == "full-text")
-            assert full_text["blocks"].startswith("artifact:")
-            indexed = harness.service.index.execute(
-                "SELECT page, section_path FROM blocks "
-                "WHERE entity_id = ? AND artifact_id = 'full-text'",
-                (paper.id,),
-            ).fetchone()
-            assert tuple(indexed) == (0, "")
-            with harness.ctx.artifacts.open(f"{row.path}::source-pdf") as stream:
-                assert stream.read() == b"%PDF-integration"
-    finally:
-        unregister_summary_agent("test")
+    with PluginHarness(plugin, tmp_path / "vault", embedder=None) as harness:
+        handle = harness.invoke("paper.ingest", {"source": "ignored"})
+        assert set(handle) == {"job_id"}
+        harness.run_jobs()
+        [row] = harness.service.list(category="paper")
+        paper = harness.service.read(row.id)
+        assert paper.title == "Integrated Paper"
+        # No digest configured, so a fresh ingest leaves the region empty for the
+        # digest pipeline to fill; nothing else writes it.
+        assert current_digest(paper.body) == ""
+        assert paper.frontmatter["paper"]["digest_status"] == "disabled"
+        assert "Searchable content" in paper.body
+        assert {item["id"] for item in paper.frontmatter["artifacts"]} == {
+            "source-pdf", "full-text", "blocks",
+        }
+        full_text = next(
+            item for item in paper.frontmatter["artifacts"] if item["id"] == "full-text")
+        assert full_text["blocks"].startswith("artifact:")
+        indexed = harness.service.index.execute(
+            "SELECT page, section_path FROM blocks "
+            "WHERE entity_id = ? AND artifact_id = 'full-text'",
+            (paper.id,),
+        ).fetchone()
+        assert tuple(indexed) == (0, "")
+        with harness.ctx.artifacts.open(f"{row.path}::source-pdf") as stream:
+            assert stream.read() == b"%PDF-integration"
 
 
 def test_subscription_returns_action_after_artifacts_are_readable(tmp_path, monkeypatch):

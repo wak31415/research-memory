@@ -25,5 +25,9 @@ def test_registers_job_action():
     ]
 
 
-def test_summary_agent_is_off_by_default():
-    assert PaperIngestInput(source="paper.pdf").summary_agent is None
+def test_removed_summary_agent_input_is_gone_and_ignored():
+    """Issue #107: the digest pipeline is the only route to a digest. A stale
+    caller may still send the input, which must neither configure nor crash."""
+    assert "summary_agent" not in PaperIngestInput.model_fields
+    stale = PaperIngestInput.model_validate({"source": "paper.pdf", "summary_agent": "test"})
+    assert not hasattr(stale, "summary_agent")
