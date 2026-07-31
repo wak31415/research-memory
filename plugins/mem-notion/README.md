@@ -41,3 +41,14 @@ Paper pages show the digest first. Marker full text is collapsed by default and
 can be expanded or omitted with `[plugin.paper.page] full_text`. Figures are
 real image blocks in a collapsed Figures section, while the source PDF, Marker
 Markdown, block sidecar, and figure artifacts remain attached and indexed.
+
+## Cloudflare rejections are permanent, and named
+
+`api.notion.com` sits behind Cloudflare, whose WAF can reject a request before
+Notion ever sees it — it answers with an HTML block page rather than Notion's JSON
+error envelope, so a bare `403 Forbidden` is misleading. The client detects that
+case and raises `NotionBlockedError`, a `PermanentJobError` naming Cloudflare, the
+endpoint, the block headline, and the `cf-ray` id (never the whole page). Because
+the verdict is a function of the bytes sent, the job fails at once instead of
+replaying identical bytes through its remaining attempts. Notion's own 4xx
+responses are untouched, and a 429 is still retried with backoff.

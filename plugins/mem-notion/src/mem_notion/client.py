@@ -1,12 +1,14 @@
 """Small synchronous Notion REST client with bounded rate-limit retries."""
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Iterator
 from threading import Lock
 from typing import Any
 
 import httpx
+from mem.errors import PermanentJobError
 
 API_VERSION = "2026-03-11"
 
@@ -19,6 +21,33 @@ DEFAULT_TIMEOUT = 120.0
 # replaying one Notion already applied duplicates the resource. Only methods
 # that can be repeated without adding anything are retried on timeouts and 5xx.
 REPLAYABLE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
+
+
+class NotionBlockedError(PermanentJobError):
+    """Cloudflare's WAF, not Notion, rejected the request at the edge.
+
+    Notion always answers with a JSON error envelope; an HTML block page means the
+    request never reached the API. The verdict is a function of the bytes sent, so
+    replaying them only spends the job's remaining attempts on the same answer.
+    """
+
+
+def cloudflare_block(response: httpx.Response) -> str | None:
+    """Return a one-line diagnostic if this is a Cloudflare rejection, else None.
+
+    Deliberately excludes 429 (transient however it is dressed) and 5xx (the edge
+    reporting an origin problem, which a retry can outlive)."""
+    status = response.status_code
+    content_type = response.headers.get("content-type", "")
+    if not (400 <= status < 500) or status == 429 or "json" in content_type:
+        return None
+    body = response.text
+    if response.headers.get("server", "").lower() != "cloudflare" and "Cloudflare" not in body:
+        return None
+    headline = re.search(r"<h1[^>]*>(.*?)</h1>", body, re.DOTALL)
+    excerpt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", headline[1] if headline else body))
+    ray = response.headers.get("cf-ray", "unknown")
+    return f"{excerpt.strip()[:120]} (cf-ray {ray})"
 
 
 class NotionClient:
@@ -83,6 +112,14 @@ class NotionClient:
                 response.status_code >= 500 and replayable
             )
             if not retryable or attempt == self.max_retries:
+                blocked = cloudflare_block(response)
+                if blocked is not None:
+                    raise NotionBlockedError(
+                        f"blocked by Cloudflare in front of api.notion.com, not a Notion "
+                        f"API error: HTTP {response.status_code} on {method} "
+                        f"{path.lstrip('/')} -- {blocked}. The request body tripped a WAF "
+                        f"signature, so sending the same bytes again cannot succeed."
+                    )
                 response.raise_for_status()
                 return response
             retry_after = response.headers.get("Retry-After")
