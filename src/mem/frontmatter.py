@@ -17,15 +17,28 @@ from mem.errors import FrontmatterError
 
 _OPEN_FENCES = ("---\n", "---\r\n")
 
-_YAML = YAML()
-_YAML.preserve_quotes = True
-_YAML.width = 4096
-_YAML.default_flow_style = False
+
+def _yaml() -> YAML:
+    """A fresh YAML per call -- never share one (issue #112).
+
+    ruamel's YAML object is stateful and not reentrant: ``dump_all`` sets
+    ``_output``/``_context_manager`` before serializing and clears them only on the
+    success path. A module-level instance therefore (a) interleaves its emitter when
+    the API thread and the job worker dump at once, and (b) stays poisoned after any
+    failed dump -- every later dump then writes into the previous call's stream and
+    returns "", silently emptying frontmatter. Construction costs ~13us against a
+    ~456us dump and a ~461us vault write, so a fresh object is the cheap, stateless fix.
+    """
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    yaml.width = 4096
+    yaml.default_flow_style = False
+    return yaml
 
 
 def _dump(mapping: CommentedMap) -> str:
     stream = io.StringIO()
-    _YAML.dump(mapping, stream)
+    _yaml().dump(mapping, stream)
     return stream.getvalue()
 
 
@@ -66,7 +79,7 @@ def parse_document(text: str) -> Document:
 
     raw = text[start:raw_end]
     try:
-        data = _YAML.load(raw)
+        data = _yaml().load(raw)
     except YAMLError as exc:
         raise FrontmatterError(f"invalid YAML frontmatter: {exc}") from exc
     if not isinstance(data, CommentedMap):

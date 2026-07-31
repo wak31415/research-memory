@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from mem.errors import FrontmatterError
@@ -109,3 +111,68 @@ def test_returns_document_dataclass():
     assert isinstance(doc, Document)
     assert doc.frontmatter["id"] == "01J9F3ZK7QABCDEFGHJKMNPQRS"
     assert doc.body == "Free-form markdown body with [[wikilinks]].\n"
+
+
+# --- issue #112: ruamel YAML objects are stateful. Sharing one across threads
+# interleaves the emitter (EmitterError), and because dump_all sets _output /
+# _context_manager before serializing and clears them only on the success path,
+# any failed dump leaves the object poisoned -- every later dump then silently
+# emits "" into the previous call's stream, i.e. writes empty frontmatter.
+
+
+def _doc(i: int) -> Document:
+    return new_document(
+        {"id": f"01J9F3ZK7Q{i:06d}", "category": "paper", "title": f"Doc {i}",
+         "tags": [f"t{i}", "shared"], "projects": ["alpha", "beta"]},
+        f"Body {i}.\n",
+    )
+
+
+def test_concurrent_render_and_parse_never_corrupts_or_raises():
+    """8 threads x 100 render+parse cycles must all produce correct documents."""
+    errors: list[str] = []
+    bad: list[str] = []
+    barrier = threading.Barrier(8)
+
+    def worker(tid: int) -> None:
+        barrier.wait()  # release all threads together to maximise interleaving
+        for i in range(100):
+            n = tid * 1000 + i
+            try:
+                text = render_document(_doc(n))
+                got = parse_document(text)
+            except Exception as exc:  # noqa: BLE001 - any failure is the bug
+                errors.append(f"{type(exc).__name__}: {exc}")
+                return
+            if got.frontmatter.get("id") != f"01J9F3ZK7Q{n:06d}" or got.body != f"Body {n}.\n":
+                bad.append(text)
+                return
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == [], f"{len(errors)} concurrent failures, first: {errors[0]}"
+    assert bad == [], f"{len(bad)} corrupted renders, first: {bad[0]!r}"
+
+
+def test_failed_render_does_not_poison_later_renders():
+    """A dump that raises must not leave state that breaks or empties the next dump."""
+    poison = new_document({"id": "X"}, "body\n")
+    poison.frontmatter["unrepresentable"] = object()
+    with pytest.raises(Exception):  # noqa: B017 - ruamel RepresenterError
+        render_document(poison)
+
+    assert render_document(_doc(1)) == (
+        "---\nid: 01J9F3ZK7Q000001\ncategory: paper\ntitle: Doc 1\n"
+        "tags:\n- t1\n- shared\nprojects:\n- alpha\n- beta\n---\nBody 1.\n"
+    )
+
+
+def test_failed_parse_does_not_poison_later_parses():
+    """parse_document dumps a change-detection baseline; a failure must not leak state."""
+    with pytest.raises(FrontmatterError):
+        parse_document("---\nid: [unclosed\n---\nbody\n")
+    assert render_document(parse_document(SPEC_EXAMPLE)) == SPEC_EXAMPLE

@@ -14,7 +14,6 @@ KNOWN_FIELDS: frozenset[str] = frozenset(
     {"id", "category", "title", "project", "projects", "project_key", "tags", "created",
      "updated", "status", "outcome", "estimated_gpu_hours", "estimated_impact",
      "provenance", "relations", "artifacts"})
-_LOADER = YAML()
 
 def format_ts(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -158,7 +157,8 @@ def _desired(e: Entity) -> dict[str, Any]:
 
 def _node(key: str, value: Any) -> Any:
     if key in ("created", "updated"):
-        return _LOADER.load(format_ts(value))  # TimeStamp: unquoted, re-parses
+        # Fresh YAML per call: a shared loader races across threads (issue #112).
+        return YAML().load(format_ts(value))  # TimeStamp: unquoted, re-parses
     if key in ("tags", "projects"):
         return _flow(CommentedSeq(value))
     if key == "relations":
