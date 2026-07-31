@@ -5,9 +5,12 @@ import fcntl
 import functools
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
+import time
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -60,6 +63,50 @@ from .workspace_views import page_resources
 STANDARD_PROPERTIES = BASE_PROPERTIES
 DEFAULT_HIDDEN_PROPERTIES = HIDDEN_PROPERTIES
 
+logger = logging.getLogger(__name__)
+
+_admissions: dict[str, _Admission] = {}
+_admissions_lock = threading.Lock()
+
+
+class _Admission:
+    """Hand the provider lock to waiters in the order they asked for it.
+
+    ``flock`` wakes an arbitrary waiter, so a thread releasing and immediately
+    re-taking the lock can win it back indefinitely. Every Notion round trip
+    happens under this lock, shared by one ``mem serve``'s requests, job worker
+    and periodic sync -- so a migration's write stream starved interactive
+    reads for minutes. Arrival order caps the wait at a turn per holder ahead.
+    """
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        self._waiting: deque[threading.Event] = deque()
+        self._held = False
+
+    def acquire(self) -> None:
+        with self._mutex:
+            if not self._held:
+                self._held = True
+                return
+            waiter = threading.Event()
+            self._waiting.append(waiter)
+        waiter.wait()  # handed over directly: ``_held`` stays set for us
+
+    def release(self) -> None:
+        with self._mutex:
+            if self._waiting:
+                self._waiting.popleft().set()
+            else:
+                self._held = False
+
+
+def _admission(lock_path: Path) -> _Admission:
+    """The queue for one lock file, shared by every backend in this process."""
+    with _admissions_lock:
+        return _admissions.setdefault(str(lock_path), _Admission())
+
+
 DIGEST_START = "<!-- mem:digest:start -->"
 DIGEST_END = "<!-- mem:digest:end -->"
 FULL_TEXT_START = "<!-- mem:full-text:start -->"
@@ -69,11 +116,25 @@ FIGURES_END = "<!-- mem:figures:end -->"
 
 
 def locked(method):
-    """Run a public entry point under the vault's provider-state lock."""
+    """Run a public entry point under the vault's provider-state lock, and --
+    being the one seam every entry point crosses -- log at debug level how long
+    it queued for that lock, how long its own work took, and how many Notion
+    calls (and how much rate-budget wait) that work was."""
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
+        queued = time.monotonic()
         with self._state_lock():
-            return method(self, *args, **kwargs)
+            held = time.monotonic()
+            calls, waited = self.client.counters
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                if logger.isEnabledFor(logging.DEBUG):
+                    now_calls, now_waited = self.client.counters
+                    logger.debug(
+                        "notion %s: %.3fs lock wait + %.3fs work (%d calls, %.3fs throttled)",
+                        method.__name__, held - queued, time.monotonic() - held,
+                        now_calls - calls, now_waited - waited)
 
     return wrapper
 
@@ -357,24 +418,30 @@ class NotionStorageBackend:
         requests, one for the job worker — each holding its own snapshot. An
         advisory lock plus a reload under it stops them discarding each other's
         writes. ``flock`` is per open file description, so it serialises threads
-        in one process as well as separate processes.
+        in one process as well as separate processes -- but it wakes an
+        arbitrary waiter, so threads queue through ``_Admission`` for it first.
         """
         if getattr(self._nesting, "depth", 0):
             yield  # already held further up this call chain
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            if self._stamp() != self._state_stamp:
-                # Someone else committed since we last read or wrote; adopt it.
-                self.state = self._load_state()
-                self._state_stamp = self._stamp()
-            self._nesting.depth = 1
-            try:
-                yield
-            finally:
-                self._nesting.depth = 0
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        admission = _admission(self.lock_path)
+        admission.acquire()
+        try:
+            with self.lock_path.open("a+") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                if self._stamp() != self._state_stamp:
+                    # Someone else committed since we last read or wrote; adopt it.
+                    self.state = self._load_state()
+                    self._state_stamp = self._stamp()
+                self._nesting.depth = 1
+                try:
+                    yield
+                finally:
+                    self._nesting.depth = 0
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            admission.release()
 
     @locked
     def configure_event_source(self, active: bool = True) -> None:
