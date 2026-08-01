@@ -1,0 +1,4 @@
+interface:
+  display_name: "Digest Paper"
+  short_description: "Create and save a structured paper digest"
+  default_prompt: "Use $research-digest-paper to digest an ingested paper and save it back to mem."

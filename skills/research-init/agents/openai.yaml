@@ -1,0 +1,4 @@
+interface:
+  display_name: "Research Init"
+  short_description: "Scaffold a new research repo bound to mem"
+  default_prompt: "Use $research-init to scaffold a new research project repository and bind it to mem."

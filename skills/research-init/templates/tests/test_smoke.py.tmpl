@@ -1,0 +1,7 @@
+"""Smoke test: the package imports and exposes a version."""
+import {{package_name}}
+
+
+def test_import_and_version() -> None:
+    assert isinstance({{package_name}}.__version__, str)
+    assert {{package_name}}.__version__  # non-empty
