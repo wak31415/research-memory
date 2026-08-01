@@ -1,5 +1,9 @@
 # mem
 
+> **v0.1 — beta.** First public release. The core verbs, plugins, and skill
+> pack are tested end to end, but expect rough edges; issues are triaged in
+> the [tracker](https://github.com/wak31415/research-memory/issues).
+
 **mem is a research memory you own.** Your notes stay plain Markdown in a
 directory you control; mem keeps a rebuildable hybrid index (full-text +
 vectors) over them and exposes the same seven verbs — `save`, `search`, `list`,
@@ -28,10 +32,9 @@ current as part of the work instead of after it.
 ```
 
 <!-- screenshot inserted by release session -->
-![The mem Home dashboard in Notion, showing linked views of open problems, running experiments, and recently added papers](docs/images/notion-home.png)
+<!-- TODO before announcing: capture docs/images/notion-home.png (the Notion Home page) and docs/images/project-page.png (a project page), then restore the two image embeds from git history. Chrome was unavailable in the release session. -->
 
 <!-- screenshot inserted by release session -->
-![A mem project page listing the project's hypotheses and experiments with their status, estimated GPU hours, and outcome](docs/images/project-page.png)
 
 <!-- screenshot inserted by release session -->
 ![A terminal running mem search, printing ranked results as score, category/slug, title, and a matching snippet](docs/images/cli-search.png)
