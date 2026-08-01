@@ -43,6 +43,44 @@ def test_link_typed_then_remove(service):
                              "--if-revision", r1["revision"]])
     assert r2.exit_code == 0 and service.relations(a["id"]) == []
 
+def test_link_without_if_revision_auto_fetches_the_source_revision(service):
+    """Issue #119: the documented `mem link <src> <dst> --type <t>` must work."""
+    a, b = _js("--title", "A"), _js("--title", "B")
+    r1 = runner.invoke(app, ["link", a["id"], b["id"], "--type", "cites"])
+    assert r1.exit_code == 0
+    assert [(e.target, e.type) for e in service.relations(a["id"])] == [(b["id"], "cites")]
+    r2 = runner.invoke(app, ["link", a["id"], b["id"], "--type", "cites", "--remove"])
+    assert r2.exit_code == 0 and service.relations(a["id"]) == []
+
+def test_link_retries_once_on_a_stale_auto_fetched_revision(service, monkeypatch):
+    """Appends commute on the link list, so a lost race re-reads and retries."""
+    from mem.cli import edit_cmds
+    a, b = _js("--title", "A"), _js("--title", "B")
+    service.save(id=a["id"], body="raced", append=True)  # a["revision"] is now stale
+    real, seen = edit_cmds._source_revision, []
+    def stale_once(client, ref):
+        seen.append(ref)
+        return a["revision"] if len(seen) == 1 else real(client, ref)
+    monkeypatch.setattr(edit_cmds, "_source_revision", stale_once)
+    r = runner.invoke(app, ["link", a["id"], b["id"], "--type", "cites"])
+    assert r.exit_code == 0 and len(seen) == 2
+    assert [(e.target, e.type) for e in service.relations(a["id"])] == [(b["id"], "cites")]
+
+def test_link_with_explicit_stale_if_revision_still_fails(service):
+    a, b = _js("--title", "A"), _js("--title", "B")
+    service.save(id=a["id"], body="raced", append=True)
+    r = runner.invoke(app, ["link", a["id"], b["id"], "--if-revision", a["revision"]])
+    assert r.exit_code == 1 and "revision mismatch" in r.output
+    assert service.relations(a["id"]) == []
+
+def test_failure_output_ends_with_the_error_not_the_hint(service):
+    """Issue #119: `| tail -1` consumers must read the verdict, not the hint."""
+    d = _js("-m", "x")
+    r = runner.invoke(app, ["forget", d["id"]])
+    lines = [line for line in r.output.splitlines() if line.strip()]
+    assert r.exit_code == 1 and lines[-1].startswith("error: ")
+    assert any(line.startswith("hint: ") for line in lines[:-1])
+
 def test_forget_then_read_errors(service):
     d = _js("-m", "x")
     r = runner.invoke(app, ["forget", d["id"], "--if-revision", d["revision"]])

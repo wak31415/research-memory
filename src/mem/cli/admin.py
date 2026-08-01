@@ -132,12 +132,18 @@ def jobs_retry(ctx: typer.Context, job_id: int | None = typer.Argument(None),
                failed: bool = typer.Option(False, "--failed",
                                            help="Requeue every failed job instead of one id."),
                job_type: str | None = typer.Option(
-                   None, "--type", help=f"With --failed. {_TYPE_HELP}")) -> None:
+                   None, "--type", help=f"With --failed. {_TYPE_HELP}"),
+               force: bool = typer.Option(False, "--force",
+                                          help="Also requeue a job stuck in running "
+                                               "(only when the worker holding it is dead).")
+               ) -> None:
     from mem.cli.main import out
     client = api_client(ctx.obj.settings)
     if failed:
         if job_id is not None:
             raise CliError(1, "error: pass a job id or --failed, not both")
+        if force:
+            raise CliError(1, "error: --force applies to one running job id, not --failed")
         resp = request(client, "POST", "/admin/jobs/retry-failed", json_body={"type": job_type})
         out(ctx, resp.json(), _retry_failed_human)
         return
@@ -145,7 +151,7 @@ def jobs_retry(ctx: typer.Context, job_id: int | None = typer.Argument(None),
         raise CliError(1, "error: pass a job id, or --failed to requeue all failed jobs")
     if job_type is not None:
         raise CliError(1, "error: --type only applies with --failed")
-    resp = request(client, "POST", f"/admin/jobs/{job_id}/retry")
+    resp = request(client, "POST", f"/admin/jobs/{job_id}/retry", params={"force": force})
     out(ctx, resp.json(), lambda d: f"job {d['id']}: {d['status']}")
 
 def _retry_failed_human(data: dict) -> str:

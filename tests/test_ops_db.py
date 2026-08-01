@@ -36,11 +36,11 @@ def test_fresh_open_seeds_version_silently_and_keeps_data_on_reopen(tmp_path, ca
     assert not [r for r in caplog.records if r.name == "mem.ops_db"]
     assert get_head(conn2, "01A")["revision"] == "rev1"
 
-def test_open_ops_migrates_jobs_last_error_column_in_place(tmp_path, caplog):
+def test_open_ops_migrates_added_jobs_columns_in_place(tmp_path, caplog):
     # Hand-build a pre-migration ops.db: correct schema_version, but the jobs
-    # table predates the last_error column. This must NOT trip the version-gate
-    # wipe -- only an additive ALTER TABLE -- so oplog/entity_heads/jobs data
-    # from before the migration all survive untouched.
+    # table predates the last_error and lane columns. This must NOT trip the
+    # version-gate wipe -- only additive ALTER TABLEs -- so oplog/entity_heads/jobs
+    # data from before the migration all survive untouched.
     path = tmp_path / "ops.db"
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -67,9 +67,10 @@ def test_open_ops_migrates_jobs_last_error_column_in_place(tmp_path, caplog):
 
     assert not [r for r in caplog.records if r.name == "mem.ops_db"]  # additive migration, no wipe
     cols = {r["name"] for r in reopened.execute("PRAGMA table_info(jobs)")}
-    assert "last_error" in cols
-    job = reopened.execute("SELECT type, status, attempts FROM jobs").fetchone()
+    assert {"last_error", "lane"} <= cols
+    job = reopened.execute("SELECT type, status, attempts, lane FROM jobs").fetchone()
     assert job["type"] == "x" and job["status"] == "failed" and job["attempts"] == 3
+    assert job["lane"] is None  # a job enqueued before lanes existed is simply unlaned
     assert get_head(reopened, "01A")["revision"] == "rev1"
     assert pending_ops(reopened) == []  # the seeded row was 'applied', not 'pending'
     assert reopened.execute("SELECT COUNT(*) FROM oplog").fetchone()[0] == 1
