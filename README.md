@@ -388,9 +388,8 @@ mem jobs retry --failed              # requeue every failed job (add --type to n
 Paper ingestion never requires AI by default. Subscription mode returns a
 `research-digest-paper <paper-id>` next action naming the skill in
 [`skills/`](skills/README.md) that finishes the job; API mode queues
-a separate digest job after Marker artifacts are durable. The legacy
-`summary_agent` input remains temporarily supported, but the digest pipeline is
-its replacement.
+a separate digest job after Marker artifacts are durable. The digest pipeline is
+the only path to a paper digest.
 
 Current integration support:
 
