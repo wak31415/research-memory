@@ -1576,22 +1576,62 @@ class NotionStorageBackend:
             for match in pattern.finditer(markdown)
         ]
 
-    def _empty_image_slots(
+    @staticmethod
+    def _block_text(block: Mapping[str, Any]) -> str:
+        """Every string Notion shows for a block, wherever the type parks it.
+
+        ``rich_text`` for prose, ``cells`` for a table row -- collecting
+        ``plain_text`` wherever it appears keeps this independent of the shape.
+        """
+        parts: list[str] = []
+
+        def collect(value: object) -> None:
+            if isinstance(value, Mapping):
+                if "plain_text" in value:
+                    parts.append(str(value["plain_text"]))
+                    return
+                for item in value.values():
+                    collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+
+        collect(block.get(str(block.get("type")), {}))
+        return "\n".join(parts)
+
+    def _inline_figure_plan(
         self,
         parent_id: str,
         blocks: list[Mapping[str, Any]],
-    ) -> list[tuple[str, Mapping[str, Any]]]:
-        found = []
+    ) -> list[tuple[str | None, tuple[str, Mapping[str, Any]] | None]]:
+        """Where each upload reference of the sent Markdown landed, in page order.
+
+        ``(None, slot)`` is the empty image block Notion leaves where it turned
+        ``![](notion-upload://...)`` into a block. ``(upload_id, None)`` is a
+        reference the import kept as literal text: Notion stores some runs of a
+        long body verbatim in one paragraph, and a reference inside such a run
+        never becomes a block (issue #142). Both are references the page still
+        accounts for, and only counting the slots made a figure-heavy paper look
+        like a partial write -- while pairing slots positionally against every
+        reference would hand each slot an upload belonging further up the page.
+        """
+        found: list[tuple[str | None, tuple[str, Mapping[str, Any]] | None]] = []
         for block in blocks:
-            image = block.get("image", {}) if block.get("type") == "image" else {}
-            subtype = image.get("type")
-            if subtype == "external" and not (image.get("external") or {}).get("url"):
-                found.append((parent_id, block))
+            if block.get("type") == "image":
+                image = block.get("image", {})
+                external = (image.get("external") or {}).get("url")
+                if image.get("type") == "external" and not external:
+                    found.append((None, (parent_id, block)))
+            else:
+                found.extend(
+                    (upload_id, None)
+                    for upload_id in self._upload_ids(self._block_text(block))
+                )
             if block.get("has_children"):
                 children = list(
                     self.client.paginate("GET", f"blocks/{block['id']}/children")
                 )
-                found.extend(self._empty_image_slots(str(block["id"]), children))
+                found.extend(self._inline_figure_plan(str(block["id"]), children))
         return found
 
     def _adopt_inline_alt_text(self, ref: str, content: str) -> None:
@@ -1692,16 +1732,24 @@ class NotionStorageBackend:
                 inline_parent_id = str(page["page_id"])
                 figures_index = blocks.index(figures) if figures is not None else len(blocks)
                 inline_scope = blocks[full_text_index + 1 : figures_index]
-            empty_slots = self._empty_image_slots(inline_parent_id, inline_scope)
-            if len(empty_slots) != len(upload_ids):
+            plan = self._inline_figure_plan(inline_parent_id, inline_scope)
+            if len(plan) != len(upload_ids):
                 raise MemError(
-                    "Notion rendered an unexpected number of inline figure blocks "
-                    f"({len(empty_slots)} for {len(upload_ids)} uploads)"
+                    "Notion accounted for "
+                    f"{len(plan)} of {len(upload_ids)} inline figure references"
                 )
             images_by_upload = {image["upload_id"]: image for image in images}
-            for (parent_id, block), upload_id in zip(
-                empty_slots, upload_ids, strict=True
-            ):
+            for (rendered_id, slot), upload_id in zip(plan, upload_ids, strict=True):
+                if rendered_id is not None and rendered_id != upload_id:
+                    raise MemError(
+                        "Notion reordered the inline figure references: "
+                        f"expected {upload_id}, found {rendered_id}"
+                    )
+                if slot is None:
+                    # Kept as text, so its Markdown reference is still on the
+                    # page and the Figures gallery below still shows the image.
+                    continue
+                parent_id, block = slot
                 try:
                     image = images_by_upload[upload_id]
                 except KeyError as exc:

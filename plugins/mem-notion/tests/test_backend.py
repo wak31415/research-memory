@@ -847,6 +847,126 @@ def test_uploaded_figures_fill_inline_blocks_and_append_gallery(vault, notion_en
     ]
 
 
+def _inline_slot(block_id):
+    return {
+        "id": block_id, "type": "image", "has_children": False,
+        "image": {"type": "external", "external": {"url": ""}},
+    }
+
+
+def _verbatim_paragraph(block_id, text):
+    """A run Notion's Markdown import stored as text instead of parsing it."""
+    return {
+        "id": block_id, "type": "paragraph", "has_children": False,
+        "paragraph": {"rich_text": [{"plain_text": text}]},
+    }
+
+
+def _inline_figure_page(vault, uploads, full_text_children):
+    store = backend(vault, lambda request: httpx.Response(200, json={}))
+    store.state["pages"]["papers/p.md"] = {
+        "page_id": "page-1",
+        "inline_images": [
+            {"name": f"{upload}.png", "caption": upload, "upload_id": upload}
+            for upload in uploads
+        ],
+    }
+    children = {
+        "page-1": [{
+            "id": "full-text-heading", "type": "heading_2", "has_children": True,
+            "heading_2": {"rich_text": [{"plain_text": "Full text"}]},
+        }],
+        "full-text-heading": full_text_children,
+    }
+    requests = []
+    store.client = SimpleNamespace(
+        paginate=lambda method, path: iter(
+            children.get(path.removeprefix("blocks/").removesuffix("/children"), [])
+        ),
+        request=lambda method, path, **kwargs: (
+            requests.append((method, path, kwargs.get("json"))) or SimpleNamespace()
+        ),
+    )
+    return store, requests
+
+
+def test_reference_notion_kept_as_text_still_pairs_slots_with_their_uploads(
+    vault, notion_env
+):
+    """Notion imports some runs of a long body verbatim into a single paragraph,
+    and an ``![](notion-upload://...)`` inside such a run stays literal text
+    instead of becoming an image block. Those references are neither lost nor
+    misplaced, so the page must still be written -- and the slots Notion *did*
+    render must take the uploads that belong to them, not the ones shifted in
+    by the references it kept as text (issue #142)."""
+    store, requests = _inline_figure_page(
+        vault,
+        ["upload-1", "upload-2", "upload-3", "upload-4"],
+        [
+            _inline_slot("inline-1"),
+            _verbatim_paragraph(
+                "verbatim",
+                "prose\n![](notion-upload://upload-2)\nmore prose\n"
+                "![](notion-upload://upload-3)\ntail",
+            ),
+            _inline_slot("inline-2"),
+        ],
+    )
+
+    store._append_inline_images(
+        "papers/p.md",
+        "\n".join(f"![](notion-upload://upload-{index})" for index in range(1, 5)),
+    )
+
+    placed = [
+        (path, payload["children"][0]["image"]["file_upload"]["id"],
+         payload["position"]["after_block"]["id"])
+        for method, path, payload in requests
+        if method == "PATCH" and "position" in (payload or {})
+    ]
+    assert placed == [
+        ("blocks/full-text-heading/children", "upload-1", "inline-1"),
+        ("blocks/full-text-heading/children", "upload-4", "inline-2"),
+    ]
+    # every upload still reaches the reader through the gallery
+    gallery = requests[-1][2]["children"]
+    assert [child["image"]["file_upload"]["id"] for child in gallery] == [
+        "upload-1", "upload-2", "upload-3", "upload-4",
+    ]
+
+
+def test_inline_figure_reference_notion_dropped_fails_loudly(vault, notion_env):
+    """A reference that came back as neither a slot nor text is a real drop."""
+    store, _ = _inline_figure_page(
+        vault, ["upload-1", "upload-2", "upload-3"], [_inline_slot("inline-1")]
+    )
+
+    with pytest.raises(MemError, match="1 of 3 inline figure"):
+        store._append_inline_images(
+            "papers/p.md",
+            "\n".join(f"![](notion-upload://upload-{index})" for index in range(1, 4)),
+        )
+
+
+def test_inline_figure_references_out_of_order_fail_loudly(vault, notion_env):
+    """The references Notion kept as text carry their upload id, so they anchor
+    the positional pairing of the slots around them."""
+    store, _ = _inline_figure_page(
+        vault,
+        ["upload-1", "upload-2"],
+        [
+            _verbatim_paragraph("verbatim", "prose ![](notion-upload://upload-2)"),
+            _inline_slot("inline-1"),
+        ],
+    )
+
+    with pytest.raises(MemError, match="expected upload-1, found upload-2"):
+        store._append_inline_images(
+            "papers/p.md",
+            "![](notion-upload://upload-1)\n![](notion-upload://upload-2)",
+        )
+
+
 def test_uploaded_figure_urls_restore_to_stable_upload_references(vault, notion_env):
     store = backend(vault, lambda request: httpx.Response(200, json={}))
     store.state["pages"]["papers/p.md"] = {
