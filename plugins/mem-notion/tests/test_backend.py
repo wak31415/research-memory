@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -13,6 +15,7 @@ from mem_notion.backend import (
     DEFAULT_HIDDEN_PROPERTIES,
     STANDARD_PROPERTIES,
     NotionStorageBackend,
+    _admission,
     _isolate_upload_images,
     _unwrap_paragraphs,
     normalize_markdown,
@@ -1617,3 +1620,74 @@ def test_deliberate_hard_breaks_survive_unwrapping():
     # a wrapped paragraph next to them is still rejoined
     mixed = _unwrap_paragraphs("Signed,  \nprose that wraps\nonto two lines.\n")
     assert mixed.splitlines() == ["Signed,  ", "prose that wraps onto two lines."]
+
+
+def test_provider_lock_admits_waiters_in_arrival_order(vault, notion_env):
+    """``flock`` picks an arbitrary waiter, so under a migration's job load an
+    interactive read could sit behind an unbounded run of worker writes."""
+    store = backend(vault, lambda request: httpx.Response(200, json={}))
+    gate = _admission(store.lock_path)
+    order: list[str] = []
+    entered, keep_going = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with store._state_lock():
+            entered.set()
+            keep_going.wait(5)
+
+    def wait_then_record(name: str) -> None:
+        with store._state_lock():
+            order.append(name)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert entered.wait(5)
+    waiters = []
+    for name in ("first", "second", "third"):
+        thread = threading.Thread(target=wait_then_record, args=(name,))
+        thread.start()
+        waiters.append(thread)
+        deadline = time.monotonic() + 5
+        while len(gate._waiting) < len(waiters) and time.monotonic() < deadline:
+            time.sleep(0.001)  # each is queued before the next one asks
+
+    keep_going.set()
+    holder.join(5)
+    for thread in waiters:
+        thread.join(5)
+    assert order == ["first", "second", "third"]
+
+
+def test_saturating_writers_cannot_overtake_an_already_queued_reader(vault, notion_env):
+    """The reported failure: a job worker taking the provider lock in a tight
+    loop starved interactive reads for minutes. Once the reader is queued, only
+    the writers already ahead of it may go first -- one turn each."""
+    store = backend(vault, lambda request: httpx.Response(200, json={}))
+    gate = _admission(store.lock_path)
+    stop, counting, acquired = threading.Event(), threading.Event(), threading.Event()
+    overtakes = []
+
+    def saturate() -> None:
+        while not stop.is_set():
+            with store._state_lock():
+                if counting.is_set() and not acquired.is_set():
+                    overtakes.append(1)
+
+    def read_once() -> None:
+        with store._state_lock():
+            acquired.set()
+
+    hogs = [threading.Thread(target=saturate) for _ in range(4)]
+    for hog in hogs:
+        hog.start()
+    reader = threading.Thread(target=read_once)
+    reader.start()
+    deadline = time.monotonic() + 5
+    while not gate._waiting and not acquired.is_set() and time.monotonic() < deadline:
+        time.sleep(0.0005)
+    counting.set()
+    assert acquired.wait(5)
+    stop.set()
+    for thread in [*hogs, reader]:
+        thread.join(5)
+    assert len(overtakes) <= len(hogs)

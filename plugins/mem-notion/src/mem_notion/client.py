@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections.abc import Callable, Iterator
 from threading import Lock
@@ -73,21 +74,36 @@ class NotionClient:
         self._last_request_at: float | None = None
         self._throttle_lock = Lock()
         self.max_retries = max_retries
+        self._counters = threading.local()
         self.headers = {
             "Authorization": f"Bearer {token}",
             "Notion-Version": API_VERSION,
         }
 
+    @property
+    def counters(self) -> tuple[int, float]:
+        """(requests sent, seconds waiting for rate budget) on THIS thread, since
+        it started -- difference them around a phase to attribute its cost. Per
+        thread because request path and job worker share a client, not a story."""
+        return (getattr(self._counters, "calls", 0),
+                getattr(self._counters, "waited", 0.0))
+
+    def _record(self, *, calls: int = 0, waited: float = 0.0) -> None:
+        self._counters.calls = getattr(self._counters, "calls", 0) + calls
+        self._counters.waited = getattr(self._counters, "waited", 0.0) + waited
+
     def _throttle(self) -> None:
+        entered = self.clock()
         with self._throttle_lock:
             now = self.clock()
             if self._last_request_at is None:
                 self._last_request_at = now
-                return
-            target = self._last_request_at + self.request_interval
-            if now < target:
-                self.sleep(target - now)
-            self._last_request_at = max(target, self.clock())
+            else:
+                target = self._last_request_at + self.request_interval
+                if now < target:
+                    self.sleep(target - now)
+                self._last_request_at = max(target, self.clock())
+        self._record(waited=self.clock() - entered)
 
     def request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         method = method.upper()
@@ -95,6 +111,7 @@ class NotionClient:
         delay = 0.5
         for attempt in range(self.max_retries + 1):
             self._throttle()
+            self._record(calls=1)
             try:
                 response = self._client.request(
                     method, f"{self.base_url}/{path.lstrip('/')}", headers=self.headers, **kwargs
