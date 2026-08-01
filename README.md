@@ -89,7 +89,7 @@ mem search "hierarchical memory" --project pyramid-vidmem
 mem list experiment --project pyramid-vidmem
 ```
 
-Writes that can lose content — replace, `edit`, `link`, and `forget` — are
+Writes that can lose content — replace, `edit`, and `forget` — are
 revision-guarded, so they take the revision `save` and `read` print:
 
 ```bash
@@ -102,6 +102,19 @@ mem forget hierarchical-memory-improves-recall --if-revision <revision>
 The full 64-character revision works too; anything shorter than the printed 12
 characters, or a revision that is no longer current, is refused and writes
 nothing.
+
+`link` is guarded the same way on the server, but appending a link is
+commutative on the source's link list, so the CLI fetches the source revision
+for you and retries once if it loses a race:
+
+```bash
+mem link <experiment-id> <hypothesis-id> --type tests
+mem link <experiment-id> <hypothesis-id> --type tests --remove
+```
+
+Pass `--if-revision` to make the guard explicit instead: a stale revision then
+fails rather than retrying. Every failure prints its hint first and the error
+last, so `mem ... | tail -1` is always the verdict.
 
 `mem serve` binds to `127.0.0.1:6363` by default. Run it from a service manager
 for long-lived use, and point clients at it with `MEM_URL`.
