@@ -383,7 +383,14 @@ mem action invoke paper.ingest --input '{"source":"paper.pdf"}'
 mem jobs show <job-id>
 mem jobs retry <job-id>              # requeue one failed job
 mem jobs retry --failed              # requeue every failed job (add --type to narrow)
+mem jobs retry <job-id> --force      # requeue a job stuck in running (worker known dead)
 ```
+
+A job left in `running` by a crashed or restarted worker is requeued
+automatically the next time the worker starts — there is one global worker, so a
+`running` row at startup is provably orphaned. Its `attempts` count is kept as
+is: the attempt died, it did not fail. `--force` is only for requeueing such a
+job by hand while the server is up.
 
 Paper ingestion never requires AI by default. Subscription mode returns a
 `research-digest-paper <paper-id>` next action naming the skill in

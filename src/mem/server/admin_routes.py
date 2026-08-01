@@ -73,6 +73,9 @@ async def admin_jobs_retry_failed(body: RetryFailedBody, request: Request) -> di
     return {"count": len(ids), "ids": ids}
 
 @router.post("/admin/jobs/{job_id}/retry")
-async def admin_job_retry(job_id: int, request: Request) -> dict:
-    request.app.state.service.jobs.retry(job_id)
-    return {"id": job_id, "status": "queued"}
+async def admin_job_retry(job_id: int, request: Request, force: bool = False) -> dict:
+    # force also requeues a 'running' job (dead worker). The status is read back rather
+    # than assumed, so a refused retry reports what the job actually is.
+    jobs = request.app.state.service.jobs
+    jobs.retry(job_id, force=force)
+    return {"id": job_id, "status": jobs.get(job_id)["status"]}
