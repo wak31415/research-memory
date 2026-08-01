@@ -1649,11 +1649,12 @@ class NotionStorageBackend:
             markdown,
         )
 
-    def _append_inline_images(self, ref: str, rendered_markdown: str) -> None:
+    def _append_inline_images(self, ref: str, rendered_markdown: str) -> bool:
+        """Place this page's uploads, reporting whether the page now differs."""
         page = self.state["pages"][ref]
         images = page.get("inline_images", [])
         if not images:
-            return
+            return False
         blocks = list(self.client.paginate("GET", f"blocks/{page['page_id']}/children"))
         full_text_index = next(
             (
@@ -1735,6 +1736,7 @@ class NotionStorageBackend:
                 "PATCH", f"blocks/{target_id}/children",
                 json={"children": children[index:index + 100]},
             )
+        return True
 
     def _canonical_content(
         self,
@@ -1926,13 +1928,41 @@ class NotionStorageBackend:
                 self._live_properties(ref, page_id),
                 ref=ref,
             )
+        return self._record_revision(ref, content)
+
+    def _record_revision(self, ref: str, content: str) -> StoredContent:
+        """Register ``content`` as this page's canonical state and revision."""
         current = revision(content)
-        self.state["pages"][ref]["revision"] = current
-        pending = self.state["pages"][ref].pop("pending_last_edited_time", None)
+        page = self.state["pages"][ref]
+        page["revision"] = current
+        pending = page.pop("pending_last_edited_time", None)
         if pending is not None:
-            self.state["pages"][ref]["last_edited_time"] = pending
+            page["last_edited_time"] = pending
         self._save_state()
         return StoredContent(ref, current, content)
+
+    def _settled(
+        self, ref: str, markdown: str, page: Mapping[str, Any]
+    ) -> StoredContent:
+        """The canonical state a write landed at, from what Notion already sent.
+
+        ``markdown`` is the body this write has already read back and vetted,
+        and the page object every page write answers with carries the
+        properties exactly as a retrieve would report them, Notion's
+        normalisation included. The provider lock is still held, so nothing
+        can have touched the page since -- reading it back again would only
+        re-fetch this thread's own write.
+        """
+        properties = page.get("properties")
+        if not isinstance(properties, Mapping):  # a response without the page
+            properties = self._live_properties(ref, self._page_id(ref))
+        else:
+            self.state["pages"][ref]["properties"] = dict(properties)
+        # Any content a scan primed for this ref predates this write.
+        self._scan_content.pop(ref, None)
+        return self._record_revision(
+            ref, self._canonical_content(markdown, properties, ref=ref)
+        )
 
     @locked
     def create(self, ref: str, content: str) -> StoredContent:
@@ -1963,8 +1993,13 @@ class NotionStorageBackend:
             project_key = document.frontmatter.get("project_key")
             if project_key:
                 self._reconcile_project_or_defer(ref, str(project_key))
-        assert_persisted(payload["markdown"], self._remote_markdown(page["id"]))
-        canonical = self.read(ref)
+        # Notion canonicalizes the Markdown it was sent, so the body has to be
+        # read back -- and that one read is both what ``assert_persisted``
+        # weighs and what the page settles at. The properties came back on the
+        # create itself.
+        markdown = self._remote_markdown(page["id"])
+        assert_persisted(payload["markdown"], markdown)
+        canonical = self._settled(ref, markdown, page)
         if canonical.revision != rev:
             _, canonical_props = self._properties(
                 canonical.content or "", canonical.revision, ref=ref
@@ -1983,6 +2018,10 @@ class NotionStorageBackend:
     @locked
     def replace(self, ref: str, content: str, if_revision: str) -> StoredContent:
         self._check(ref, if_revision)
+        return self._write(ref, content)
+
+    def _write(self, ref: str, content: str) -> StoredContent:
+        """Write ``content`` to a page whose revision the caller just checked."""
         page_id = self._page_id(ref)
         page_markdown = self._page_markdown(content, ref=ref)
         category = str(parse_document(content).frontmatter["category"])
@@ -2014,27 +2053,25 @@ class NotionStorageBackend:
         immediate = self._remote_markdown(page_id)
         if revision(immediate) != revision(actual):
             raise StorageConflictError(revision(actual), revision(immediate))
+        actual = immediate  # equal by the check above, and the later of the two
         self._adopt_inline_alt_text(ref, content)
-        self._append_inline_images(ref, page_markdown)
-        actual = self._remote_markdown(page_id)
+        if self._append_inline_images(ref, page_markdown):
+            # Uploaded images reach the page's Markdown only once appended, so
+            # only then is there a newer page for ``assert_persisted`` to weigh.
+            actual = self._remote_markdown(page_id)
         assert_persisted(page_markdown, actual)
         _, provisional = self._properties(content, revision(content), ref=ref)
         canonical = self._canonical_content(actual, provisional, ref=ref)
-        rev = revision(canonical)
-        _, properties = self._properties(canonical, rev, ref=ref)
-        self.client.request("PATCH", f"pages/{page_id}", json={"properties": properties})
-        self.state["pages"][ref]["revision"] = rev
-        self.state["pages"][ref]["properties"] = properties
-        self._save_state()
+        _, properties = self._properties(canonical, revision(canonical), ref=ref)
+        page = self.client.request(
+            "PATCH", f"pages/{page_id}", json={"properties": properties}
+        ).json()
         # ``canonical`` was built from the provisional properties, but the page
-        # now stores the ones derived from ``canonical`` itself. Settle by
-        # reading back -- as ``create`` already does -- so the revision handed
-        # to a caller is the one its next read will report. Callers chain
-        # writes on this value; returning an unreproducible one breaks them.
-        # Any content a scan primed for this ref predates this write, and
-        # ``read`` would serve it instead of going back to Notion.
-        self._scan_content.pop(ref, None)
-        return self.read(ref)
+        # now stores the ones derived from ``canonical`` itself, so the revision
+        # handed to a caller has to be the one those settle at -- callers chain
+        # writes on this value, and an unreproducible one breaks them. This
+        # PATCH answers with the page carrying exactly them.
+        return self._settled(ref, actual, page)
 
     @locked
     def update(
@@ -2043,7 +2080,10 @@ class NotionStorageBackend:
         current = self._check(ref, if_revision)
         document = parse_document(current.content or "")
         document.frontmatter.update(fields)
-        return self.replace(ref, render_document(document), current.revision)
+        # ``_check`` read the page under this same lock hold and nothing has
+        # gone out to Notion since, so the revision ``replace`` would verify is
+        # the one that read just produced.
+        return self._write(ref, render_document(document))
 
     @locked
     def delete(self, ref: str, if_revision: str) -> None:
