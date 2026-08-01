@@ -5,7 +5,7 @@ import asyncio
 import json
 import logging
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import BaseModel
@@ -264,6 +264,61 @@ def test_jobs_retry_failed_requeues_every_failed_job_and_honors_type(tmp_path, c
     assert all(j["status"] == "queued" and j["attempts"] == 0 for j in svc.jobs.list())
     assert "requeued 0 failed jobs" in runner.invoke(app, ["jobs", "retry", "--failed"]).output
     svc.close()
+
+
+def _drain(q):
+    while q.run_once():
+        pass
+
+
+def test_lane_defaults_to_payload_project_then_job_type_and_can_be_overridden(q):
+    ids = [q.enqueue("t", {"project": "alpha"}), q.enqueue("t", {"n": 1}),
+           q.enqueue("t", {"project": "alpha", "n": 2}, lane="beta")]
+    lanes = [q.ops.execute("SELECT lane FROM jobs WHERE id=?", (i,)).fetchone()["lane"]
+             for i in ids]
+    assert lanes == ["alpha", "t", "beta"]
+
+
+def test_ready_jobs_take_turns_across_lanes_so_a_bulk_batch_starves_nobody(q):
+    """#128: one agent's bulk batch must not push a second agent's first job to the
+    back of the queue. Lanes take turns; ids stay FIFO within a lane."""
+    order = []
+    q.register("t", lambda p: order.append(p["n"]))
+    for n in ("a1", "a2", "a3", "a4"):
+        q.enqueue("t", {"n": n, "project": "alpha"})
+    for n in ("b1", "b2"):  # a second agent, enqueued entirely behind the first batch
+        q.enqueue("t", {"n": n, "project": "beta"})
+    _drain(q)
+    assert order == ["a1", "b1", "a2", "b2", "a3", "a4"]
+
+
+def test_bulk_retry_requeues_old_ids_without_jumping_a_newer_lane(q):
+    """`mem jobs retry --failed` resurrects low ids; they keep their lane, so they
+    interleave with newer work instead of preempting all of it."""
+    order = []
+    q.register("t", lambda p: order.append(p["n"]))
+    for n in ("a1", "a2", "a3"):
+        q.enqueue("t", {"n": n, "project": "alpha"})
+    _fail_all(q)
+    for n in ("b1", "b2"):
+        q.enqueue("t", {"n": n, "project": "beta"})
+    for job_id in q.failed_ids():
+        q.retry(job_id)
+    _drain(q)
+    assert order == ["a1", "b1", "a2", "b2", "a3"]
+
+
+def test_a_lane_backed_off_into_the_future_neither_runs_early_nor_blocks_another(q):
+    order = []
+    q.register("t", lambda p: order.append(p["n"]))
+    later = format_ts(datetime.now(UTC) + timedelta(hours=1))
+    backed_off = q.enqueue("t", {"n": "alpha", "project": "alpha"})
+    q.ops.execute("UPDATE jobs SET run_after=? WHERE id=?", (later, backed_off))
+    q.ops.commit()
+    q.enqueue("t", {"n": "beta", "project": "beta"})
+    _drain(q)
+    assert order == ["beta"]  # due-only selection survives the round robin
+    assert _st(q, backed_off)["status"] == "queued"
 
 
 def test_jobs_retry_force_requeues_a_running_job_while_plain_retry_refuses(tmp_path,
