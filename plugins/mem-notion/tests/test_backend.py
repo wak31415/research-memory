@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -102,6 +103,67 @@ def test_normalize_notion_preserves_intentional_markdown_link_scalar():
     frontmatter = parse_document(normalize_markdown(content)).frontmatter
 
     assert frontmatter["paper"]["note"] == link
+
+
+ESCAPED_PROSE = (
+    r"a speedup of \>=1\.5x from 32-\>4 layers \+ a fused kernel\, "
+    r"see \#141 and notes\/perf\.md"
+)
+
+
+def test_normalize_strips_inert_notion_escapes_from_prose():
+    assert normalize_markdown(f"{ESCAPED_PROSE}\n") == (
+        "a speedup of >=1.5x from 32->4 layers + a fused kernel, "
+        "see #141 and notes/perf.md\n"
+    )
+
+
+def test_normalize_keeps_notion_escapes_inside_code_spans_and_fences():
+    fenced = "```python\nif a \\>= b:\n    x = 32-\\>4\n```\n"
+    assert normalize_markdown(fenced) == fenced
+    span = "run `mask \\>= 1` before the kernel\\.\n"
+    assert normalize_markdown(span) == "run `mask \\>= 1` before the kernel.\n"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        r"\- not a bullet",
+        r"\+ not a bullet either",
+        r"\> not a block quote",
+        r"\# not a heading",
+        r"1\. not an ordered list",
+        r"> \- not a nested bullet",
+        r"- \# not a heading in a list item",
+    ],
+)
+def test_normalize_keeps_escapes_that_would_otherwise_open_a_block(line):
+    assert normalize_markdown(f"{line}\n") == f"{line}\n"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        r"a \*not emphasis\* and \_not emphasis\_ either",
+        r"an \[unlinked label\] and a \!\[non-image\]\(x\)",
+        r"a literal backslash \\ and a \~\~kept\~\~ \| pipe",
+        r'an <span id="f1"></span> tag and \>= after it',
+        r"a \$math\$ span, \%\%comment\%\%, and \=\=highlight\=\=",
+    ],
+)
+def test_normalize_keeps_load_bearing_inline_escapes(line):
+    assert normalize_markdown(f"{line}\n") == f"{line}\n"
+
+
+def test_normalize_escape_stripping_is_idempotent():
+    echoed = (
+        f"# Perf\n{ESCAPED_PROSE}\n\n\\- not a bullet, ratio 3\\.5\n\n"
+        "```\nliteral \\>= stays\n```\n\n`inline \\-\\> stays` but this \\-\\> goes\\.\n"
+        "a \\\\\\>= double backslash and \\*emphasis\\*\n"
+    )
+    once = normalize_markdown(echoed)
+    assert normalize_markdown(once) == once
+    assert "this -> goes." in once
 
 
 def test_properties_are_complete_and_large_manifest_is_lossless(vault, notion_env):
@@ -400,6 +462,31 @@ def test_table_and_everything_after_it_round_trip_through_notion(vault, notion_e
 
     assert created.content == TABLE_CONTENT.rstrip()
     assert store.read(created.ref).content == TABLE_CONTENT.rstrip()
+
+
+def escaping(markdown: str) -> str:
+    """Echo Markdown the way Notion does: escape punctuation it need not."""
+    return re.sub(r"(?<=[^\n\\])(?P<char>[-+.>])", r"\\\g<char>", markdown)
+
+
+ESCAPE_BODY = (
+    "## Result\n"
+    "A speedup of >=1.5x follows from 32->4 layers.\n"
+    "\n"
+    "\\- not a bullet, and the ratio 3.5 holds.\n"
+)
+ESCAPE_CONTENT = f"---\nid: 01E\ncategory: note\ntitle: Escapes\n---\n{ESCAPE_BODY}"
+
+
+def test_notion_punctuation_escapes_do_not_survive_the_round_trip(vault, notion_env):
+    store = backend(vault, NotionMock(transform=escaping))
+
+    created = store.create("notes/escapes.md", ESCAPE_CONTENT)
+
+    assert created.content == ESCAPE_CONTENT
+    assert store.read(created.ref).content == ESCAPE_CONTENT
+    rewritten = store.replace(created.ref, created.content, created.revision)
+    assert rewritten.content == ESCAPE_CONTENT
 
 
 def test_section_appended_after_a_table_survives_the_write(vault, notion_env):

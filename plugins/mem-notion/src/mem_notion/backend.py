@@ -179,6 +179,71 @@ def restore_tables(content: str) -> str:
     return "".join([*parts, _HTML_TABLE.sub(_pipe_table, content[cursor:])])
 
 
+# Notion escapes Markdown punctuation on the way out whether or not the escape
+# does anything: ``>=`` comes back as ``\>=`` and ``32->4`` as ``32-\>4``. mem
+# adopts that echo as canonical, so the backslashes reach `mem read` and pile up
+# on every write cycle (issue #141). An escape mem reads back was written by
+# Notion and not by the author -- a backslash the author typed comes back
+# doubled, and ``\\`` is never touched here -- so dropping it restores the
+# source text, as long as dropping it cannot change the parse.
+#
+# Inert characters: ASCII punctuation with no *inline* meaning in the vault
+# dialect (CommonMark, GFM tables and strikethrough, Obsidian). Left out are the
+# inline openers (`` ` `` * _ [ ] ! < & ~ | and \ itself), the link destination
+# and title delimiters (( ) " '), and every character that pairs with itself to
+# delimit a span in the wider dialect ($ math, %% comments, == highlights, ^^,
+# {} attributes) -- restoring one of those could swallow the text between them.
+_INERT_ESCAPES = "#+-.,:;?/@>"
+_ESCAPE = re.compile(r"\\(?P<char>.)")
+# What a line may carry before its first content column. At that column an inert
+# character opens a block instead (heading, bullet, quote), which is the one
+# place its escape is load-bearing, so escapes there are kept.
+_BLOCK_PREFIX = re.compile(r"(?:[ \t]*(?:>|[-+*][ \t]|\d{1,9}[.)][ \t]))*[ \t]*")
+_CODE_SPAN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)")
+_FENCE = re.compile(r"^[ \t]{0,3}(?P<fence>`{3,}|~{3,})")
+
+
+def _unescape_line(line: str) -> str:
+    """Drop one line's inert escapes, outside its code spans."""
+    # A same-length mask, so offsets survive: an escaped backtick opens no code
+    # span, and an escaped ``<`` opens no tag for a later ``>`` to close.
+    masked = _ESCAPE.sub("\0\0", line)
+    content = _BLOCK_PREFIX.match(masked).end()
+    spans = [span.span() for span in _CODE_SPAN.finditer(masked)]
+
+    def resolve(match: re.Match[str]) -> str:
+        char, at = match.group("char"), match.start()
+        head, after = masked[content:at], line[match.end() : match.end() + 1]
+        if char not in _INERT_ESCAPES or at == content:
+            return match.group(0)
+        if any(begin <= at < end for begin, end in spans):
+            return match.group(0)  # code spans are verbatim
+        if char == "." and len(head) < 10 and head.isdigit() and after in ("", " ", "\t"):
+            return match.group(0)  # ``1\.`` holds off an ordered list marker
+        if char == ">" and "<" in head:
+            return match.group(0)  # may close an autolink or an HTML tag
+        return char
+
+    return _ESCAPE.sub(resolve, line)
+
+
+def strip_inert_escapes(content: str) -> str:
+    """Drop the backslashes Notion adds where the Markdown ignores them."""
+    lines: list[str] = []
+    fence: str | None = None
+    for line in content.split("\n"):
+        marker = _FENCE.match(line)
+        run = marker.group("fence") if marker else ""
+        if fence is None and run:
+            fence = run
+        elif fence is not None and run.startswith(fence):  # same char, long enough
+            fence = None
+        elif fence is None:
+            line = _unescape_line(line)
+        lines.append(line)
+    return "\n".join(lines)
+
+
 _SECTION = re.compile(r"(?m)^(?:#{1,6}[ \t]+|<summary>)(?P<text>.+?)(?:</summary>)?[ \t]*$")
 _TABLE_ROW = re.compile(r"(?m)^\|.*\|[ \t]*$")
 
@@ -211,7 +276,12 @@ def assert_persisted(sent: str, stored: str) -> None:
 
 
 def normalize_markdown(content: str) -> str:
-    """Undo Notion Markdown transformations that make YAML frontmatter invalid."""
+    """Undo the Notion Markdown transformations mem must not adopt as canonical.
+
+    Escapes are stripped from the body only: inside the YAML fence a backslash
+    is part of the scalar, and the loop below already restores what Notion
+    escaped there.
+    """
     content = restore_tables(content)
     content = re.sub(
         r"\\<!--(?P<body>[^\n]*?)--\\>",
@@ -219,10 +289,10 @@ def normalize_markdown(content: str) -> str:
         content,
     )
     if not content.startswith("---\n"):
-        return content
+        return strip_inert_escapes(content)
     end = content.find("\n---", 4)
     if end < 0:
-        return content
+        return strip_inert_escapes(content)
     frontmatter = content[4:end]
     lines = []
     for line in frontmatter.splitlines():
@@ -261,7 +331,7 @@ def normalize_markdown(content: str) -> str:
             )
         lines.append(line)
     normalized = "\n".join(lines)
-    return f"---\n{normalized}{content[end:]}"
+    return f"---\n{normalized}{strip_inert_escapes(content[end:])}"
 
 
 def _region(body: str, start: str, end: str) -> str | None:
