@@ -102,6 +102,30 @@ If a PDF is a genuine scan with no text layer, set `ocr = true` here or pass
 `{"ocr": true}` per call — otherwise Marker will trust a nonexistent text
 layer and silently emit empty or garbled content.
 
+### Tables with OCR disabled
+
+Marker's `TableProcessor` rebuilds a digital table from the PDF text layer and
+scores the result. Below `min_recon_score` it *discards* the reconstruction and
+re-OCRs the table crop instead — but `disable_ocr` returns early from that
+fallback, so a rejected table ends up with **no body at all**. Its caption is a
+separate block and survives, which is why a paper could keep "Table 2: The
+Transformer achieves better BLEU scores…" while the BLEU numbers vanished from
+`full-text` and `blocks` alike (`blocks` is derived from the same Markdown).
+
+Marker's threshold defaults by mode — 0.75 in `balanced`, 0.5 in `fast` — and
+the strict one assumes the OCR fallback exists. `mem-paper` therefore pins
+`min_recon_score` to the fast-path floor whenever it disables OCR: with no
+fallback to fall back to, the best available reconstruction beats nothing.
+`disable_ocr` already routes layout through Marker's fast detector, so an
+OCR-less run is on the fast path regardless of the requested mode. On
+arXiv:1706.03762 (`mode = "balanced"`, `ocr = false`) this moves Marker from
+1/4 to 4/4 reconstructed tables and restores Tables 1–3.
+
+Reconstruction can still fail (a vector-drawn table, or no text layer at all).
+`paper.ingest` therefore compares table captions against rendered table bodies
+and returns the leftovers in its `warnings`, e.g. `Marker rendered no table body
+for Table 1, Table 2: …`. Read those tables from the stored `source-pdf`.
+
 `[plugin.paper.*]` config is snapshotted once when `mem serve` starts. Editing
 it while the server is running (including in digest mode) has no effect until
 the server is restarted.
