@@ -29,9 +29,10 @@ class Settings(BaseModel):
     timeout: float = _DEFAULT_TIMEOUT
 
 class CliError(Exception):  # exit_code: 1 = API/HTTP error, 2 = transport failure
-    def __init__(self, exit_code: int, message: str):
+    def __init__(self, exit_code: int, message: str, status: int | None = None):
         super().__init__(message)
         self.exit_code = exit_code
+        self.status = status  # HTTP status when the server answered, else None
 
 def find_context_file(start: Path) -> Path | None:
     start = start.resolve()
@@ -87,8 +88,10 @@ def api_client(settings: Settings) -> httpx.Client:
 
 # 428 = a conditional write arrived without a revision. The server's detail speaks
 # HTTP ("If-Match"), so the CLI names its own flag and where a revision comes from.
-_IF_MATCH_HINT = ("\nhint: pass --if-revision <revision>; "
-                  "get the current one from 'mem read <id>'")
+# The hint goes FIRST: the last line of a failure is always the error itself, so
+# `| tail -1` and log scrapers read the verdict (issue #119).
+_IF_MATCH_HINT = ("hint: pass --if-revision <revision>; "
+                  "get the current one from 'mem read <id>'\n")
 
 def _detail(resp: httpx.Response) -> str:
     """``{"detail": ...}`` for handled errors; ``{"error": ..., "request_id": ...}`` for
@@ -114,7 +117,7 @@ def request(client: httpx.Client, method: str, path: str, *, json_body=None,
         raise CliError(2, f"cannot reach mem server at {client.base_url}: {exc}") from exc
     if resp.status_code >= 400:
         hint = _IF_MATCH_HINT if resp.status_code == 428 else ""
-        raise CliError(1, f"error: {_detail(resp)}{hint}")
+        raise CliError(1, f"{hint}error: {_detail(resp)}", status=resp.status_code)
     return resp
 
 def cli_guard(fn):
