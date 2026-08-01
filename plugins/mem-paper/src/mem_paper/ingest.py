@@ -274,6 +274,7 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
         paper_id=saved.id, title=title, doi=resolved.doi, arxiv_id=resolved.arxiv_id,
         collection=inp.collection, digest_status=digest_status,
         digest_job_id=digest_job_id, next_action=next_action,
+        warnings=converted.warnings,
     )
     ctx.events.emit("paper.ingested", output.model_dump())
     return output

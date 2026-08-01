@@ -61,6 +61,23 @@ def test_ingest_stores_outputs_and_emits(monkeypatch):
     assert emitted[0][0] == "paper.ingested"
 
 
+def test_ingest_reports_conversion_warnings_to_the_digest_author(monkeypatch):
+    """A table Marker could not render is only knowable by diffing PDF vs text."""
+    monkeypatch.setattr(ingest_module, "resolve_source", lambda *a: ResolvedPaper(
+        pdf=b"%PDF", title="Resolved", doi="10/test",
+    ))
+    monkeypatch.setattr(ingest_module, "convert_pdf", lambda *a, **k: ConversionResult(
+        markdown="# Paper", blocks=[MarkerBlock(text="body", page=1)],
+        warnings=["Marker rendered no table body for Table 2."],
+    ))
+    emitted = []
+    ctx = _ctx_for_ocr({}, saves=[])
+    ctx.events = SimpleNamespace(emit=lambda name, payload: emitted.append(payload))
+    output = ingest(PaperIngestInput(source="ignored"), ctx)
+    assert output.warnings == ["Marker rendered no table body for Table 2."]
+    assert emitted[0]["warnings"] == output.warnings
+
+
 def test_ingest_rewrites_html_figure_reference(monkeypatch):
     assert ingest_module._rewrite_figure_refs(
         '<img alt="plot" src="_page_1_plot.png">',

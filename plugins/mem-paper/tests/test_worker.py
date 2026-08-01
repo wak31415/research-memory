@@ -5,8 +5,48 @@ from types import SimpleNamespace
 import pytest
 from mem.errors import MemError
 
-from mem_paper.marker_worker import _parser, _walk, marker_config
+from mem_paper.marker_worker import (
+    TABLE_RECON_FLOOR,
+    _parser,
+    _walk,
+    conversion_warnings,
+    dropped_tables,
+    marker_config,
+)
 from mem_paper.worker import convert_pdf
+
+# Trimmed capture of the real Marker Markdown for arXiv:1706.03762 converted with
+# `mode="balanced", disable_ocr=True`: Tables 1-3 kept only their captions, and
+# Table 4 -- the one reconstruction that cleared balanced mode's 0.75 score floor
+# -- kept its body. Captions can carry a leading anchor span, and a body renders
+# after its caption here, so the fixture keeps both quirks.
+DROPPED_TABLE_MARKDOWN = """\
+To this end, we add "positional encodings" to the input embeddings.
+
+<span id="page-5-0"></span>Table 1: Maximum path lengths, per-layer complexity and
+minimum number of sequential operations for different layer types.
+
+#### 3.5 Positional Encoding
+
+Table 2: The Transformer achieves better BLEU scores than previous
+state-of-the-art models at a fraction of the training cost.
+
+<span id="page-7-0"></span>
+
+Residual Dropout We apply dropout to the output of each sub-layer.
+
+<span id="page-8-0"></span>Table 3: Variations on the Transformer architecture.
+We present these results in Table [3.](#page-8-0)
+
+Table 4: The Transformer generalizes well to English constituency parsing
+
+<span id="page-9-4"></span>
+
+| Parser              | Training                 | WSJ 23 F1 |
+|---------------------|--------------------------|-----------|
+| Vinyals & Kaiser    | WSJ only, discriminative | 88.3      |
+| Transformer (4 layers) | semi-supervised       | 92.7      |
+"""
 
 
 def test_marker_is_mocked_at_process_boundary(monkeypatch):
@@ -89,7 +129,46 @@ def test_marker_config_never_sends_markers_cli_only_multiprocessing_flag():
 
 def test_marker_config_defers_unset_mode_to_markers_device_default():
     assert marker_config(None, None) == {"output_format": "markdown"}
-    assert marker_config(None, False) == {"output_format": "markdown", "disable_ocr": True}
+    assert marker_config(None, False) == {
+        "output_format": "markdown",
+        "disable_ocr": True,
+        "min_recon_score": TABLE_RECON_FLOOR,
+    }
+
+
+def test_marker_config_keeps_table_reconstructions_when_ocr_is_disabled():
+    """`disable_ocr` removes the fallback that rescues a rejected table (#146).
+
+    Marker's TableProcessor throws away a pdftext table reconstruction scoring
+    below `min_recon_score` (0.75 in balanced mode) because it expects to OCR the
+    table crop instead -- but `disable_ocr` returns early from that fallback, so
+    the table ends up with no body at all and only its caption survives. With no
+    fallback left, keep what Marker's own fast path would have kept.
+    """
+    for mode in (None, "fast", "balanced"):
+        assert marker_config(mode, False)["min_recon_score"] == TABLE_RECON_FLOOR
+        # OCR available: Marker's own thresholds decide, fallback included.
+        assert "min_recon_score" not in marker_config(mode, None)
+        assert "min_recon_score" not in marker_config(mode, True)
+
+
+def test_dropped_table_bodies_are_named_per_paper():
+    assert dropped_tables(DROPPED_TABLE_MARKDOWN) == ["Table 1", "Table 2", "Table 3"]
+    warning = conversion_warnings(DROPPED_TABLE_MARKDOWN)[0]
+    assert "Table 1, Table 2, Table 3" in warning
+    assert "Table 4" not in warning
+
+
+def test_no_table_warning_when_every_caption_kept_its_body():
+    intact = (
+        "Table 1: Results.\n\n"
+        "| Model | BLEU |\n|---|---|\n| Transformer | 28.4 |\n\n"
+        "<span id=\"p2\"></span>Table 2: Ablations.\n\n"
+        "<table><tr><td>base</td><td>25.8</td></tr></table>\n"
+    )
+    assert dropped_tables(intact) == []
+    assert conversion_warnings(intact) == []
+    assert conversion_warnings("No tables here, just prose about Table 3.") == []
 
 
 def test_worker_omits_mode_flag_when_mode_is_unset(monkeypatch):
@@ -130,4 +209,5 @@ def test_marker_tree_preserves_available_page_bbox_and_section():
         "mode": "fast",
         "pdftext_workers": 1,
         "disable_ocr": True,
+        "min_recon_score": TABLE_RECON_FLOOR,
     }

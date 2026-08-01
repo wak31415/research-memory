@@ -37,6 +37,9 @@ class PaperIngestOutput(BaseModel):
     )
     digest_job_id: int | None = None
     next_action: str | None = None
+    # Content this conversion could not extract (e.g. dropped table bodies), so a
+    # digest author learns about it without diffing the PDF against the Markdown.
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ResolvedPaper(BaseModel):
@@ -80,3 +83,4 @@ class ConversionResult(BaseModel):
     markdown: str
     blocks: list[MarkerBlock] = Field(default_factory=list)
     figures: dict[str, bytes] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
