@@ -2,7 +2,7 @@
 router. ``/admin/reindex`` = ``sync(rebuild=True)``; ``embeddings`` is spec parity only."""
 from typing import Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
 router = APIRouter()
@@ -54,9 +54,9 @@ async def admin_events(request: Request, limit: int = 50) -> list[dict]:
     return request.app.state.service.events.recent(limit=limit)
 
 @router.get("/admin/jobs")
-async def admin_jobs(request: Request, limit: int = 50,
-                     status: JobStatus | None = None) -> list[dict]:
-    return request.app.state.service.jobs.list(limit=limit, status=status)
+async def admin_jobs(request: Request, limit: int = 50, status: JobStatus | None = None,
+                     job_type: str | None = Query(None, alias="type")) -> list[dict]:
+    return request.app.state.service.jobs.list(limit=limit, status=status, job_type=job_type)
 
 @router.get("/admin/jobs/{job_id}")
 async def admin_job(job_id: int, request: Request) -> dict:
@@ -73,6 +73,9 @@ async def admin_jobs_retry_failed(body: RetryFailedBody, request: Request) -> di
     return {"count": len(ids), "ids": ids}
 
 @router.post("/admin/jobs/{job_id}/retry")
-async def admin_job_retry(job_id: int, request: Request) -> dict:
-    request.app.state.service.jobs.retry(job_id)
-    return {"id": job_id, "status": "queued"}
+async def admin_job_retry(job_id: int, request: Request, force: bool = False) -> dict:
+    # force also requeues a 'running' job (dead worker). The status is read back rather
+    # than assumed, so a refused retry reports what the job actually is.
+    jobs = request.app.state.service.jobs
+    jobs.retry(job_id, force=force)
+    return {"id": job_id, "status": jobs.get(job_id)["status"]}

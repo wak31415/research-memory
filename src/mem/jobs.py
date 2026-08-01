@@ -104,10 +104,41 @@ class JobQueue:
             (status, attempts, run_after, error, job_id))
         self.ops.commit()
 
-    def retry(self, job_id: int) -> None:  # failed -> queued, attempts and backoff reset
-        self.ops.execute("UPDATE jobs SET status='queued', attempts=0, run_after=NULL "
-                         "WHERE id=? AND status='failed'", (job_id,))
+    def retry(self, job_id: int, force: bool = False) -> None:
+        """failed -> queued, attempts and backoff reset (an operator saying "start over").
+        ``force`` widens that to a ``running`` job, for an operator who knows the worker
+        holding it is dead; the ordinary crash-and-restart case needs no flag, since
+        ``worker`` reclaims orphans itself. Any other status is left alone."""
+        allowed = ("failed", "running") if force else ("failed",)
+        self.ops.execute(
+            f"UPDATE jobs SET status='queued', attempts=0, run_after=NULL "
+            f"WHERE id=? AND status IN ({','.join('?' * len(allowed))})", (job_id, *allowed))
         self.ops.commit()
+
+    def reclaim_running(self) -> list[int]:
+        """Requeue every row left in ``running`` and return their ids, oldest first.
+
+        There is exactly ONE global worker per process, so a ``running`` row seen at
+        worker startup cannot be running: it belongs to a process that died mid-job
+        (crash, restart, deploy) and would otherwise starve forever -- the worker only
+        claims ``queued``, and ``retry`` only accepts ``failed``.
+
+        ``attempts`` is deliberately left UNCHANGED: the attempt *died*, it did not
+        *fail*, so it must not burn one of MAX_ATTEMPTS or a restart during a long job
+        could exhaust a healthy job's budget. ``run_after`` is cleared so a reclaimed
+        job is due immediately rather than parked behind a stale backoff. Requeueing is
+        safe because job handlers are resume-aware/idempotent by contract.
+        """
+        rows = self.ops.execute(
+            "SELECT id, type, attempts FROM jobs WHERE status='running' ORDER BY id").fetchall()
+        for row in rows:
+            logger.warning("reclaiming job %s (%s) left running by a dead worker; "
+                           "requeued with attempts=%s", row["id"], row["type"], row["attempts"])
+        if rows:
+            self.ops.execute(
+                "UPDATE jobs SET status='queued', run_after=NULL WHERE status='running'")
+            self.ops.commit()
+        return [row["id"] for row in rows]
 
     def failed_ids(self, job_type: str | None = None) -> list[int]:
         """Read-only: ids of every failed job, oldest first, optionally one type."""
@@ -116,11 +147,14 @@ class JobQueue:
         rows = self.ops.execute(f"SELECT id FROM jobs WHERE {where} ORDER BY id", params).fetchall()
         return [row["id"] for row in rows]
 
-    def list(self, limit: int = 50, status: str | None = None) -> list[dict]:
+    def list(self, limit: int = 50, status: str | None = None,
+             job_type: str | None = None) -> list[dict]:
         # filter in SQL: with hundreds of jobs the newest `limit` rows must already be
         # the ones the caller asked for, not a page that gets thinned client-side
-        where = "WHERE jobs.status=? " if status else ""
-        args = ((status, limit) if status else (limit,))
+        terms = [(sql, v) for sql, v in (("jobs.status=?", status), ("jobs.type=?", job_type))
+                 if v is not None]
+        where = ("WHERE " + " AND ".join(sql for sql, _ in terms) + " ") if terms else ""
+        args = (*(v for _, v in terms), limit)
         rows = self.ops.execute(
             "SELECT jobs.id, ts, type, payload, status, attempts, run_after, "
             "last_error, result "
@@ -147,7 +181,10 @@ class JobQueue:
         }
 
     async def worker(self, stop: asyncio.Event, poll: float = 1.0) -> None:
-        # drain until stop is set; an empty queue waits up to poll for stop (immediate wake)
+        # drain until stop is set; an empty queue waits up to poll for stop (immediate wake).
+        # Startup first reclaims jobs orphaned in 'running' by a dead worker -- see
+        # reclaim_running for why that is provably safe (and why attempts stay put).
+        await asyncio.to_thread(self.reclaim_running)
         while not stop.is_set():
             if not await asyncio.to_thread(self.run_once):
                 try:

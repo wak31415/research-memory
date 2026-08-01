@@ -45,3 +45,41 @@ def test_schema_operations_dispatch_portable_schema(tmp_path):
         svc.schema_repair(confirmed=False)
     assert svc.schema_repair(confirmed=True) == {"repaired": True}
     svc.close()
+
+
+def test_portable_schema_exports_the_whole_relation_vocabulary(tmp_path):
+    """Issue #118: a fresh vault ships shapes for the suggested vocabulary, so a
+    backend that provisions the portable schema can hold every documented link."""
+    root = tmp_path / "vault"
+    Vault.init(root)
+    svc = MemService(root, embedder=None, plugins=False)
+    shapes = {(s["type"], s["source"], s["target"]) for s in svc.portable_schema()["relations"]}
+    assert {("addresses", "hypothesis", "problem"), ("addresses", "experiment", "problem"),
+            ("tests", "experiment", "hypothesis"), ("resolves", "bug", "problem"),
+            ("based-on", "paper", "hypothesis"), ("based-on", "hypothesis", "paper"),
+            ("references", "paper", "dataset"), ("relates-to", "dataset", "project")} <= shapes
+    added = svc.schema_category_add("decision", status=["proposed", "accepted"])
+    grown = {(s["type"], s["source"], s["target"]) for s in svc.portable_schema()["relations"]}
+    assert added["name"] == "decision"
+    assert ("addresses", "decision", "problem") in grown  # a new category joins the vocabulary
+    svc.close()
+
+
+def test_schema_import_only_records_shapes_the_vocabulary_does_not_cover(tmp_path):
+    """Importing a backend's shapes must not copy the whole vocabulary into config."""
+    root = tmp_path / "vault"
+    Vault.init(root)
+    svc = MemService(root, embedder=None, plugins=False)
+
+    class Backend:
+        def schema_import(self, portable):
+            return {**portable, "relations": [
+                {"type": "tests", "source": "experiment", "target": "hypothesis"},
+                {"type": "cites", "source": "paper", "target": "paper"},
+            ]}
+
+    svc.storage = Backend()
+    assert svc.schema_import()["imported_relations"] == 1
+    declared = [(s.type, s.source, s.target) for s in svc.vault.config.relations.declared]
+    assert declared == [("cites", "paper", "paper")]
+    svc.close()

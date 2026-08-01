@@ -523,9 +523,12 @@ class MemService:
                "pending_ops": len(pending_ops(self.ops))}
 
     def portable_schema(self) -> dict:
-        return {"categories": {
-            spec.name: spec.model_dump() for spec in self.vault.registry.all()
-        }, "relations": [shape.model_dump() for shape in self.vault.config.relations.declared]}
+        """Categories plus every relation shape the vault stands behind -- the
+        suggested vocabulary across its categories, plus declared extras."""
+        categories = {spec.name: spec.model_dump() for spec in self.vault.registry.all()}
+        return {"categories": categories,
+                "relations": [shape.model_dump()
+                              for shape in self.vault.config.relations.shapes(categories)]}
 
     def schema_diff(self) -> dict:
         portable = self.portable_schema()
@@ -558,8 +561,8 @@ class MemService:
             self.vault.registry.add(spec)
             additions.append(spec)
         relations = imported.get("relations", [])
-        existing = {tuple(shape.model_dump().values())
-                    for shape in self.vault.config.relations.declared}
+        existing = {(shape["type"], shape["source"], shape["target"])  # vocabulary + declared
+                    for shape in self.portable_schema()["relations"]}
         new_relations = [shape for shape in relations
                          if (shape["type"], shape.get("source", shape.get("from")),
                              shape.get("target", shape.get("to"))) not in existing]
