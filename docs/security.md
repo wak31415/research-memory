@@ -41,8 +41,8 @@ Two things to avoid:
 - **Do not send the bearer token over unencrypted remote HTTP.** Use an SSH
   tunnel, Tailscale, or a TLS-terminating authenticated gateway.
 
-Proxy-aware authentication and startup enforcement are tracked in
-[issue #72](https://github.com/wak31415/research-memory/issues/72).
+Proxy-aware authentication and startup enforcement are on the roadmap and
+tracked in the [issue tracker](https://github.com/wak31415/research-memory/issues).
 
 The same token authenticates the HTTP API and the MCP endpoint at `/mcp`.
 
