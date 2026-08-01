@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from mem.errors import NotFoundError, RevisionMismatchError, StorageConflictError
+from mem.errors import MemError, NotFoundError, RevisionMismatchError, StorageConflictError
 from mem.frontmatter import parse_document
 from mem.service import MemService
 from mem.storage import StoredContent
@@ -156,12 +156,34 @@ def test_multi_project_experiment_fields_round_trip_through_native_properties(
     assert canonical.frontmatter["outcome"] == "inconclusive"
 
 
+def notionize(markdown: str) -> str:
+    """Echo Markdown the way Notion does: tables become HTML, blank lines go."""
+    out, table = [], []
+
+    def flush():
+        if table:
+            out.append('<table header-row="true">\n' + "\n".join(table) + "\n</table>")
+            table.clear()
+
+    for line in markdown.splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if not line.startswith("|"):
+            flush()
+            out.extend([line] if line.strip() else [])
+        elif not all(set(cell) <= set("-: ") for cell in cells):
+            table.append("<tr>\n" + "\n".join(f"<td>{c}</td>" for c in cells) + "\n</tr>")
+    flush()
+    return "\n".join(out)
+
+
 class NotionMock:
-    def __init__(self):
+    def __init__(self, transform=None, truncated=False):
         self.pages = {}
         self.properties = {}
         self.created_databases = 0
         self.view_properties = []
+        self.transform = transform or (lambda markdown: markdown)
+        self.truncated = truncated
 
     def __call__(self, request):
         path = request.url.path
@@ -188,11 +210,12 @@ class NotionMock:
             return httpx.Response(200, json={"id": "view-paper", "type": "table"})
         if path == "/v1/pages" and request.method == "POST":
             assert body["parent"]["data_source_id"] == "source-paper"
-            self.pages["page-1"] = body["markdown"]
+            self.pages["page-1"] = self.transform(body["markdown"])
             self.properties["page-1"] = body["properties"]
             return httpx.Response(200, json={"id": "page-1"})
         if path == "/v1/pages/page-1/markdown" and request.method == "GET":
-            return httpx.Response(200, json={"markdown": self.pages["page-1"]})
+            page = {"markdown": self.pages["page-1"], "truncated": self.truncated}
+            return httpx.Response(200, json=page)
         if path == "/v1/pages/page-1/markdown":
             if body["type"] == "update_content":
                 update = body["update_content"]["content_updates"][0]
@@ -200,7 +223,7 @@ class NotionMock:
                     update["old_str"], update["new_str"]
                 )
             else:
-                self.pages["page-1"] = body["replace_content"]["new_str"]
+                self.pages["page-1"] = self.transform(body["replace_content"]["new_str"])
             return httpx.Response(200, json={"markdown": self.pages["page-1"]})
         if path == "/v1/pages/page-1" and request.method == "GET":
             return httpx.Response(
@@ -249,6 +272,71 @@ def test_crud_contract_and_direct_edits_are_authoritative(vault, notion_env):
     assert direct.content.endswith("direct edit")
     store.delete(created.ref, direct.revision)
     with pytest.raises(NotFoundError):
+        store.read(created.ref)
+
+
+TABLE_BODY = (
+    "## A\n| col1 | col2 |\n| --- | --- |\n| a1 | a2 |\n| b1 | b2 |\n"
+    "## B\ntail paragraph after the table\n"
+)
+TABLE_CONTENT = f"---\nid: 01T\ncategory: note\ntitle: Tables\n---\n{TABLE_BODY}"
+
+
+def test_notion_html_table_readback_is_restored_to_a_pipe_table():
+    echoed = (
+        '## A\n<table header-row="true">\n<tr>\n<td>col1</td>\n<td>col2</td>\n</tr>\n'
+        "<tr>\n<td>a1</td>\n<td>a2</td>\n</tr>\n</table>\n## B\ntail\n"
+    )
+    assert normalize_markdown(echoed) == (
+        "## A\n| col1 | col2 |\n| --- | --- |\n| a1 | a2 |\n## B\ntail\n"
+    )
+
+
+def test_html_table_inside_a_code_fence_is_left_alone():
+    fenced = '```html\n<table header-row="true">\n<tr>\n<td>x</td>\n</tr>\n</table>\n```\n'
+    assert normalize_markdown(fenced) == fenced
+
+
+def test_table_and_everything_after_it_round_trip_through_notion(vault, notion_env):
+    store = backend(vault, NotionMock(transform=notionize))
+
+    created = store.create("notes/tables.md", TABLE_CONTENT)
+
+    assert created.content == TABLE_CONTENT.rstrip()
+    assert store.read(created.ref).content == TABLE_CONTENT.rstrip()
+
+
+def test_section_appended_after_a_table_survives_the_write(vault, notion_env):
+    store = backend(vault, NotionMock(transform=notionize))
+    created = store.create("notes/tables.md", TABLE_CONTENT)
+
+    appended = f"{created.content}\n## Relevance\nwhy it matters\n"
+    updated = store.replace(created.ref, appended, created.revision)
+
+    assert updated.content == appended.rstrip()
+    assert "| b1 | b2 |" in updated.content
+
+
+def test_write_fails_loudly_when_notion_drops_content_after_a_table(vault, notion_env):
+    def truncate_at_table(markdown: str) -> str:
+        echoed = notionize(markdown)
+        return echoed[: echoed.index("<td>b1</td>")].rstrip()
+
+    store = backend(vault, NotionMock(transform=truncate_at_table))
+
+    with pytest.raises(MemError) as excinfo:
+        store.create("notes/tables.md", TABLE_CONTENT)
+    message = str(excinfo.value)
+    assert "table" in message and "B" in message
+
+
+def test_truncated_markdown_response_is_never_stored_as_canonical(vault, notion_env):
+    mock = NotionMock(transform=notionize)
+    store = backend(vault, mock)
+    created = store.create("notes/tables.md", TABLE_CONTENT)
+    mock.truncated = True
+
+    with pytest.raises(MemError, match="truncated"):
         store.read(created.ref)
 
 
