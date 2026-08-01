@@ -5,9 +5,12 @@ import fcntl
 import functools
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
+import time
+from collections import Counter, deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -60,6 +63,50 @@ from .workspace_views import page_resources
 STANDARD_PROPERTIES = BASE_PROPERTIES
 DEFAULT_HIDDEN_PROPERTIES = HIDDEN_PROPERTIES
 
+logger = logging.getLogger(__name__)
+
+_admissions: dict[str, _Admission] = {}
+_admissions_lock = threading.Lock()
+
+
+class _Admission:
+    """Hand the provider lock to waiters in the order they asked for it.
+
+    ``flock`` wakes an arbitrary waiter, so a thread releasing and immediately
+    re-taking the lock can win it back indefinitely. Every Notion round trip
+    happens under this lock, shared by one ``mem serve``'s requests, job worker
+    and periodic sync -- so a migration's write stream starved interactive
+    reads for minutes. Arrival order caps the wait at a turn per holder ahead.
+    """
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        self._waiting: deque[threading.Event] = deque()
+        self._held = False
+
+    def acquire(self) -> None:
+        with self._mutex:
+            if not self._held:
+                self._held = True
+                return
+            waiter = threading.Event()
+            self._waiting.append(waiter)
+        waiter.wait()  # handed over directly: ``_held`` stays set for us
+
+    def release(self) -> None:
+        with self._mutex:
+            if self._waiting:
+                self._waiting.popleft().set()
+            else:
+                self._held = False
+
+
+def _admission(lock_path: Path) -> _Admission:
+    """The queue for one lock file, shared by every backend in this process."""
+    with _admissions_lock:
+        return _admissions.setdefault(str(lock_path), _Admission())
+
+
 DIGEST_START = "<!-- mem:digest:start -->"
 DIGEST_END = "<!-- mem:digest:end -->"
 FULL_TEXT_START = "<!-- mem:full-text:start -->"
@@ -69,11 +116,25 @@ FIGURES_END = "<!-- mem:figures:end -->"
 
 
 def locked(method):
-    """Run a public entry point under the vault's provider-state lock."""
+    """Run a public entry point under the vault's provider-state lock, and --
+    being the one seam every entry point crosses -- log at debug level how long
+    it queued for that lock, how long its own work took, and how many Notion
+    calls (and how much rate-budget wait) that work was."""
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
+        queued = time.monotonic()
         with self._state_lock():
-            return method(self, *args, **kwargs)
+            held = time.monotonic()
+            calls, waited = self.client.counters
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                if logger.isEnabledFor(logging.DEBUG):
+                    now_calls, now_waited = self.client.counters
+                    logger.debug(
+                        "notion %s: %.3fs lock wait + %.3fs work (%d calls, %.3fs throttled)",
+                        method.__name__, held - queued, time.monotonic() - held,
+                        now_calls - calls, now_waited - waited)
 
     return wrapper
 
@@ -83,8 +144,75 @@ def revision(content: str | bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_FENCED = re.compile(r"(?ms)^(?P<fence>```|~~~).*?^(?P=fence)[ \t]*$")
+_HTML_TABLE = re.compile(r"(?ms)^<table\b(?P<attrs>[^>]*)>\n(?P<rows>.*?)^</table>[ \t]*$")
+_HTML_ROW = re.compile(r"(?ms)^<tr>\n(?P<cells>.*?)^</tr>[ \t]*$")
+_HTML_CELL = re.compile(r"(?ms)^<t[dh]>(?P<text>.*?)</t[dh]>[ \t]*$")
+
+
+def _pipe_row(cells: Sequence[str], width: int) -> str:
+    return "| " + " | ".join([*cells, *[""] * (width - len(cells))]) + " |"
+
+
+def _pipe_table(match: re.Match[str]) -> str:
+    """Rewrite Notion's HTML table serialisation as the GFM table mem sent it."""
+    rows = [
+        [cell.group("text").replace("\n", " ").replace("|", r"\|")
+         for cell in _HTML_CELL.finditer(row.group("cells"))]
+        for row in _HTML_ROW.finditer(match.group("rows"))
+    ]
+    if not rows:
+        return match.group(0)
+    width = max(len(row) for row in rows)
+    headed = 'header-row="true"' in match.group("attrs")
+    head = [rows[0] if headed else [""] * width, ["---"] * width]
+    body = rows[1:] if headed else rows
+    return "\n".join(_pipe_row(row, width) for row in [*head, *body])
+
+
+def restore_tables(content: str) -> str:
+    """Undo the HTML table round trip everywhere except inside fenced code."""
+    parts, cursor = [], 0
+    for fence in _FENCED.finditer(content):
+        parts += [_HTML_TABLE.sub(_pipe_table, content[cursor : fence.start()]), fence.group(0)]
+        cursor = fence.end()
+    return "".join([*parts, _HTML_TABLE.sub(_pipe_table, content[cursor:])])
+
+
+_SECTION = re.compile(r"(?m)^(?:#{1,6}[ \t]+|<summary>)(?P<text>.+?)(?:</summary>)?[ \t]*$")
+_TABLE_ROW = re.compile(r"(?m)^\|.*\|[ \t]*$")
+
+
+def _landmark(text: str) -> str:
+    """A section title stripped of the emphasis and attributes Notion rewrites."""
+    return re.sub(r"[\\`*_\s]+|\{[^}]*\}", "", text).lower()
+
+
+def assert_persisted(sent: str, stored: str) -> None:
+    """Refuse to record a body Notion kept only part of.
+
+    Notion answers 200 whether or not its Markdown parser kept everything, and
+    every revision mem compares afterwards derives from Notion's own echo, so a
+    partial write looks exactly like a clean one. Compare the echo with what went
+    out and name what vanished instead of storing the remains (issue #120).
+    """
+    kept = {_landmark(match.group("text")) for match in _SECTION.finditer(stored)}
+    lost = [
+        match.group("text") for match in _SECTION.finditer(sent)
+        if _landmark(match.group("text")) not in kept
+    ]
+    rows = len(_TABLE_ROW.findall(sent)) - len(_TABLE_ROW.findall(stored))
+    if lost or rows > 0:
+        raise MemError(
+            f"Notion did not persist the Markdown mem sent: {max(rows, 0)} table row(s) "
+            f"and section(s) {lost} are missing from the page it stored. Tables are the "
+            "known trigger; rewriting them as bullet lists avoids the loss."
+        )
+
+
 def normalize_markdown(content: str) -> str:
     """Undo Notion Markdown transformations that make YAML frontmatter invalid."""
+    content = restore_tables(content)
     content = re.sub(
         r"\\<!--(?P<body>[^\n]*?)--\\>",
         lambda match: "<!--" + match.group("body").replace("\\:", ":") + "-->",
@@ -145,6 +273,9 @@ def _region(body: str, start: str, end: str) -> str | None:
 
 
 _UPLOAD_IMAGE = re.compile(r"!\[[^\]]*\]\(notion-upload://[^)\s]+\)")
+_UPLOAD_IMAGE_ALT = re.compile(
+    r"!\[(?P<alt>[^\]]*)\]\(notion-upload://(?P<upload>[^)\s]+)\)"
+)
 
 
 def _isolate_upload_images(markdown: str) -> str:
@@ -357,24 +488,30 @@ class NotionStorageBackend:
         requests, one for the job worker — each holding its own snapshot. An
         advisory lock plus a reload under it stops them discarding each other's
         writes. ``flock`` is per open file description, so it serialises threads
-        in one process as well as separate processes.
+        in one process as well as separate processes -- but it wakes an
+        arbitrary waiter, so threads queue through ``_Admission`` for it first.
         """
         if getattr(self._nesting, "depth", 0):
             yield  # already held further up this call chain
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            if self._stamp() != self._state_stamp:
-                # Someone else committed since we last read or wrote; adopt it.
-                self.state = self._load_state()
-                self._state_stamp = self._stamp()
-            self._nesting.depth = 1
-            try:
-                yield
-            finally:
-                self._nesting.depth = 0
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        admission = _admission(self.lock_path)
+        admission.acquire()
+        try:
+            with self.lock_path.open("a+") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                if self._stamp() != self._state_stamp:
+                    # Someone else committed since we last read or wrote; adopt it.
+                    self.state = self._load_state()
+                    self._state_stamp = self._stamp()
+                self._nesting.depth = 1
+                try:
+                    yield
+                finally:
+                    self._nesting.depth = 0
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            admission.release()
 
     @locked
     def configure_event_source(self, active: bool = True) -> None:
@@ -881,9 +1018,7 @@ class NotionStorageBackend:
                     StoredContent(ref, self.state["pages"][ref].get("revision", ""), deleted=True)
                 )
                 continue
-            markdown = normalize_markdown(
-                self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
-            )
+            markdown = self._remote_markdown(page_id)
             properties = self.state["pages"][ref].get("properties", {})
             canonical = self._canonical_content(markdown, properties, ref=ref)
             self._scan_content[ref] = canonical
@@ -1002,7 +1137,24 @@ class NotionStorageBackend:
             "missing_properties": missing,
             "incompatible_properties": incompatible,
             "select_option_additions": option_additions,
+            "missing_relations": self._missing_relations(portable_schema),
         }
+
+    def _missing_relations(
+        self, portable_schema: Mapping[str, object] | None
+    ) -> dict[str, list[str]]:
+        """Portable relation shapes this workspace has no property for yet, by source
+        category. Until ``mem schema apply`` creates them, writing one of these links
+        fails -- so a diff that omitted them called an unusable workspace clean."""
+        held = {tuple(shape) for shape in self.state.get("relations", [])}
+        missing: dict[str, set[str]] = {}
+        shapes = (portable_schema or {}).get("relations", [])
+        for shape in shapes if isinstance(shapes, list) else []:
+            kind, origin = str(shape["type"]), str(shape["source"])
+            target = str(shape["target"])
+            if (kind, origin, target) not in held:
+                missing.setdefault(origin, set()).add(f"{kind} · {target}")
+        return {category: sorted(names) for category, names in missing.items()}
 
     @locked
     def apply_schema(self) -> dict[str, list[str]]:
@@ -1347,7 +1499,8 @@ class NotionStorageBackend:
             shape = [kind, category, target["category"]]
             if shape not in self.state.get("relations", []):
                 raise MemError(
-                    f"undeclared relation {kind}: {category} -> {target['category']}"
+                    f"undeclared relation {kind}: {category} -> {target['category']}; "
+                    "run 'mem schema apply' to provision the vault's relation shapes"
                 )
             prop = f"{kind} · {target['category']}"
             props.setdefault(prop, {"relation": []})["relation"].append(
@@ -1440,6 +1593,41 @@ class NotionStorageBackend:
                 )
                 found.extend(self._empty_image_slots(str(block["id"]), children))
         return found
+
+    def _adopt_inline_alt_text(self, ref: str, content: str) -> None:
+        """Carry the alt text an author wrote onto the uploaded image blocks.
+
+        Rendering drops each ``![alt](notion-upload://...)`` line -- an image
+        block stands in for it -- and Notion serves that block's caption back
+        as the alt text. The caption is therefore the only place a round trip
+        can keep what the author wrote; captioning with the upload's filename
+        instead rewrote every ``![alt]`` to ``![file.png]`` on the next read.
+        """
+        images = self.state.get("pages", {}).get(ref, {}).get("inline_images", [])
+        if not images:
+            return
+        alts = {
+            match.group("upload"): match.group("alt").strip()
+            for match in _UPLOAD_IMAGE_ALT.finditer(content)
+        }
+        proposed = {
+            image["upload_id"]: alts.get(image["upload_id"]) or image["name"]
+            for image in images
+        }
+        # A read maps a caption back to its upload, so two images may never
+        # share one. Filenames are unique per page; repeated alt text is not.
+        repeated = {
+            caption for caption, count in Counter(proposed.values()).items() if count > 1
+        }
+        changed = False
+        for image in images:
+            caption = proposed[image["upload_id"]]
+            caption = image["name"] if caption in repeated else caption
+            if image.get("caption") != caption:
+                image["caption"] = caption
+                changed = True
+        if changed:
+            self._save_state()
 
     def _restore_upload_refs(self, markdown: str, ref: str) -> str:
         """Replace expiring Notion file URLs with stable backend upload references."""
@@ -1643,6 +1831,16 @@ class NotionStorageBackend:
             ) + "\n"
         return render_document(new_document(fields, body))
 
+    def _remote_markdown(self, page_id: str) -> str:
+        """Whole-page Markdown, refusing the partial answer Notion may return."""
+        data = self.client.request("GET", f"pages/{page_id}/markdown").json()
+        if data.get("truncated"):
+            raise MemError(
+                f"Notion returned truncated Markdown for page {page_id}; "
+                "storing it would drop the rest of the body"
+            )
+        return normalize_markdown(data["markdown"])
+
     def _page_id(self, ref: str) -> str:
         try:
             return self.state["pages"][ref]["page_id"]
@@ -1689,11 +1887,7 @@ class NotionStorageBackend:
                 # Neither query nor retrieve-page last_edited_time reliably changes
                 # after enhanced-Markdown edits. Hash remote Markdown for correctness;
                 # cache it only in memory so sync does not fetch a changed page twice.
-                markdown = normalize_markdown(
-                    self.client.request(
-                        "GET", f"pages/{page['id']}/markdown"
-                    ).json()["markdown"]
-                )
+                markdown = self._remote_markdown(str(page["id"]))
                 canonical = self._canonical_content(markdown, props, ref=ref)
                 self._scan_content[ref] = canonical
                 scan_revision = revision(canonical)
@@ -1727,10 +1921,8 @@ class NotionStorageBackend:
         page_id = self._page_id(ref)
         content = self._scan_content.pop(ref, None)
         if content is None:
-            data = self.client.request("GET", f"pages/{page_id}/markdown").json()
-            markdown = normalize_markdown(data["markdown"])
             content = self._canonical_content(
-                markdown,
+                self._remote_markdown(page_id),
                 self._live_properties(ref, page_id),
                 ref=ref,
             )
@@ -1771,6 +1963,7 @@ class NotionStorageBackend:
             project_key = document.frontmatter.get("project_key")
             if project_key:
                 self._reconcile_project_or_defer(ref, str(project_key))
+        assert_persisted(payload["markdown"], self._remote_markdown(page["id"]))
         canonical = self.read(ref)
         if canonical.revision != rev:
             _, canonical_props = self._properties(
@@ -1818,15 +2011,13 @@ class NotionStorageBackend:
         actual = normalize_markdown(result.get("markdown", page_markdown))
         # Notion canonicalizes Markdown. Verify replacement before appending
         # native uploaded image children, whose Markdown appears only afterward.
-        immediate = normalize_markdown(
-            self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
-        )
+        immediate = self._remote_markdown(page_id)
         if revision(immediate) != revision(actual):
             raise StorageConflictError(revision(actual), revision(immediate))
+        self._adopt_inline_alt_text(ref, content)
         self._append_inline_images(ref, page_markdown)
-        actual = normalize_markdown(
-            self.client.request("GET", f"pages/{page_id}/markdown").json()["markdown"]
-        )
+        actual = self._remote_markdown(page_id)
+        assert_persisted(page_markdown, actual)
         _, provisional = self._properties(content, revision(content), ref=ref)
         canonical = self._canonical_content(actual, provisional, ref=ref)
         rev = revision(canonical)

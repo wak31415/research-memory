@@ -23,7 +23,6 @@ class PaperIngestInput(BaseModel):
     marker_mode: MarkerMode | None = None
     ocr: bool | None = None
     vlm: bool | None = None  # shorthand: True -> "balanced", False -> "fast"
-    summary_agent: str | None = None
 
 
 class PaperIngestOutput(BaseModel):

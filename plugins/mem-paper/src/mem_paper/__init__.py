@@ -11,7 +11,6 @@ from mem_paper.models import (
     PaperIngestInput,
     PaperIngestOutput,
 )
-from mem_paper.summary import register_summary_agent, unregister_summary_agent
 
 
 class PaperPlugin:
@@ -56,6 +55,4 @@ __all__ = [
     "PaperIngestOutput",
     "ingest",
     "plugin",
-    "register_summary_agent",
-    "unregister_summary_agent",
 ]

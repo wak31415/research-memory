@@ -15,7 +15,6 @@ from mem_paper.content import current_digest, paper_body
 from mem_paper.digest import digest_config
 from mem_paper.models import MARKER_MODES, PaperIngestInput, PaperIngestOutput
 from mem_paper.sources import resolve_source
-from mem_paper.summary import summarize
 from mem_paper.worker import convert_pdf
 
 
@@ -191,9 +190,9 @@ def ingest(inp: PaperIngestInput, ctx, *, client: httpx.Client | None = None) ->
         resolved.pdf, mode=_marker_mode(inp, marker),
         ocr=configured_ocr if inp.ocr is None else inp.ocr,
     )
-    summary = summarize(inp.summary_agent, converted.markdown, inp, ctx)
-    # Resuming/forcing rebuilds the body from this conversion: carry the digest over.
-    digest_text = summary or (current_digest(existing.body) if existing is not None else "")
+    # A fresh ingest has no digest -- the digest pipeline owns that -- but resuming or
+    # forcing rebuilds the body from this conversion, so carry over what it already has.
+    digest_text = current_digest(existing.body) if existing is not None else ""
     canonical_body = paper_body(converted.markdown, digest=digest_text)
     paper_fields = {
         # Keep what other actors added to the namespace (bibtex, citation_key, venue).

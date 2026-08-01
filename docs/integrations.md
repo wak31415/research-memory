@@ -73,6 +73,7 @@ mem jobs list --status failed --type action.paper.ingest
 mem jobs show <job-id>               # result plus the full stored traceback
 mem jobs retry <job-id>              # requeue one failed job
 mem jobs retry --failed              # requeue every failed job (add --type to narrow)
+mem jobs retry <job-id> --force      # requeue a job stuck in running (worker known dead)
 mem events list                      # the event log: name, handler, outcome
 ```
 
