@@ -228,15 +228,19 @@ def test_a_cloudflare_html_block_is_named_as_such_and_never_retried():
     assert len(calls) == 1
 
 
-def test_a_real_notion_json_error_is_left_alone():
+def test_a_real_notion_json_error_is_left_alone_but_quotes_what_notion_said():
     """Only a non-JSON edge response is a Cloudflare block; Notion's own 4xx keeps
-    raising httpx.HTTPStatusError, so existing handling is unchanged."""
+    raising httpx.HTTPStatusError -- now carrying the code and message its body
+    names, without which an expired file upload read like a malformed one (#148
+    extends the Cloudflare-HTML diagnostic of #109 to plain API errors)."""
     calls, _, client = _counting_client(
-        lambda: httpx.Response(403, json={"object": "error", "code": "restricted_resource"})
+        lambda: httpx.Response(403, json={"object": "error", "code": "restricted_resource",
+                                          "message": "Insufficient permissions."})
     )
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(httpx.HTTPStatusError) as caught:
         client.request("GET", "pages/abc")
+    assert "restricted_resource: Insufficient permissions." in str(caught.value)
     assert len(calls) == 1
 
 

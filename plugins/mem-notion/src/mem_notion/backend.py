@@ -6,6 +6,7 @@ import functools
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import re
 import threading
@@ -23,7 +24,7 @@ from mem.errors import MemError, NotFoundError, RevisionMismatchError, StorageCo
 from mem.frontmatter import new_document, parse_document, render_document
 from mem.storage import InlineAsset, ScanBatch, StoredContent
 
-from .client import NotionClient
+from .client import NotionClient, notion_error
 from .legacy_migration import mark_completed, plan_legacy_project_migration
 from .markdown_regions import (
     PROJECT_NARRATIVE_END,
@@ -340,6 +341,14 @@ def _region(body: str, start: str, end: str) -> str | None:
     if begin < 0 or finish < 0:
         return None
     return body[begin + len(start) : finish].strip()
+
+
+def _expired_upload(exc: httpx.HTTPStatusError) -> bool:
+    """Did Notion refuse this over a file upload it no longer holds? They live an
+    hour, and a failed ingest leaves their ids in this vault's state for good."""
+    return exc.response.status_code == 400 and bool(
+        re.search(r"file[ _-]?upload", notion_error(exc.response) or "", re.IGNORECASE)
+    )
 
 
 _UPLOAD_IMAGE = re.compile(r"!\[[^\]]*\]\(notion-upload://[^)\s]+\)")
@@ -1759,6 +1768,53 @@ class NotionStorageBackend:
             markdown,
         )
 
+    def _renew_upload(self, ref: str, image: dict[str, Any]) -> bool:
+        """Re-upload a figure from the bytes still attached to its entity: the
+        upload expires, the artifact attached beside the page does not."""
+        from .artifacts import NotionArtifactStore, notion_filename, upload_file
+
+        name = str(image["name"])
+        artifacts = NotionArtifactStore(self.vault, client=self.client)
+        for artifact in (f"{ref}::figures/{name}", f"{ref}::{name}"):
+            try:
+                image["upload_id"] = upload_file(
+                    self.client, notion_filename(name), artifacts.open(artifact).read(),
+                    mimetypes.guess_type(name)[0] or "application/octet-stream")
+            except (MemError, KeyError):
+                continue
+            self._save_state()
+            return True
+        return False
+
+    def _place_images(self, ref: str, parent_id: str, images: Sequence[dict[str, Any]],
+                      *, after: str | None = None) -> None:
+        """Place this page's figures, surviving the uploads Notion has expired.
+        A refused append is applied atomically, so nothing landed: replay it one
+        figure at a time, renewing refused uploads from the entity's artifacts and
+        dropping what cannot be renewed -- never locking the entity (issue #148)."""
+        def send(batch: Sequence[Mapping[str, Any]]) -> bool:
+            payload: dict[str, Any] = {"children": [
+                {"type": "image", "image": self._image_payload(item)} for item in batch]}
+            if after is not None:
+                payload["position"] = {"type": "after_block", "after_block": {"id": after}}
+            try:
+                self.client.request("PATCH", f"blocks/{parent_id}/children", json=payload)
+            except httpx.HTTPStatusError as exc:
+                if not _expired_upload(exc):
+                    raise
+                return False
+            return True
+
+        if send(images):
+            return
+        for image in images:
+            # A one-image batch was refused on its own; a larger one named no id.
+            if (len(images) > 1 and send([image])) or (
+                    self._renew_upload(ref, image) and send([image])):
+                continue
+            logger.warning("dropping figure %s from %s: its Notion upload expired and no "
+                           "attached artifact still holds its bytes", image["name"], ref)
+
     def _append_inline_images(self, ref: str, rendered_markdown: str) -> bool:
         """Place this page's uploads, reporting whether the page now differs."""
         page = self.state["pages"][ref]
@@ -1826,34 +1882,11 @@ class NotionStorageBackend:
                     raise MemError(
                         f"Notion inline figure references unknown upload {upload_id}"
                     ) from exc
-                self.client.request(
-                    "PATCH",
-                    f"blocks/{parent_id}/children",
-                    json={
-                        "children": [{
-                            "type": "image",
-                            "image": self._image_payload(image),
-                        }],
-                        "position": {
-                            "type": "after_block",
-                            "after_block": {"id": block["id"]},
-                        },
-                    },
-                )
+                self._place_images(ref, str(parent_id), [image], after=str(block["id"]))
                 self.client.request("DELETE", f"blocks/{block['id']}")
         target_id = figures["id"] if figures is not None else page["page_id"]
-        children = [
-            {
-                "type": "image",
-                "image": self._image_payload(image),
-            }
-            for image in images
-        ]
-        for index in range(0, len(children), 100):
-            self.client.request(
-                "PATCH", f"blocks/{target_id}/children",
-                json={"children": children[index:index + 100]},
-            )
+        for index in range(0, len(images), 100):
+            self._place_images(ref, str(target_id), images[index:index + 100])
         return True
 
     def _canonical_content(

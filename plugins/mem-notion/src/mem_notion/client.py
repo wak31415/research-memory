@@ -51,6 +51,19 @@ def cloudflare_block(response: httpx.Response) -> str | None:
     return f"{excerpt.strip()[:120]} (cf-ray {ray})"
 
 
+def notion_error(response: httpx.Response) -> str | None:
+    """Notion's own ``code`` and ``message`` for a rejected request, if it sent
+    them. ``raise_for_status`` reports only the status line, so every 4xx read the
+    same however precisely Notion had named the cause (issue #148)."""
+    try:
+        body = response.json() if "json" in response.headers.get("content-type", "") else {}
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        return None
+    return ": ".join(str(body[key]) for key in ("code", "message") if body.get(key)) or None
+
+
 class NotionClient:
     def __init__(
         self,
@@ -137,7 +150,13 @@ class NotionClient:
                         f"{path.lstrip('/')} -- {blocked}. The request body tripped a WAF "
                         f"signature, so sending the same bytes again cannot succeed."
                     )
-                response.raise_for_status()
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    if (detail := notion_error(response)) is None:
+                        raise
+                    raise httpx.HTTPStatusError(f"{exc}\nNotion said: {detail}",
+                                                request=exc.request, response=response) from None
                 return response
             retry_after = response.headers.get("Retry-After")
             wait = float(retry_after) if retry_after is not None else delay

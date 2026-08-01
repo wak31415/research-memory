@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import threading
 import time
@@ -12,6 +13,7 @@ from mem.service import MemService
 from mem.storage import StoredContent
 from mem.vault import Vault
 
+from mem_notion.artifacts import notion_filename
 from mem_notion.backend import (
     DEFAULT_HIDDEN_PROPERTIES,
     STANDARD_PROPERTIES,
@@ -1052,6 +1054,78 @@ def test_inline_figure_references_out_of_order_fail_loudly(vault, notion_env):
             "papers/p.md",
             "![](notion-upload://upload-1)\n![](notion-upload://upload-2)",
         )
+
+
+# What Notion answers a children append naming an upload it has expired: they
+# live about an hour, so an ingest that died before its figures reached the page
+# leaves ids every later write re-sent and was 400ed for. Id redacted (#148).
+EXPIRED_UPLOAD_ERROR = {"object": "error", "status": 400, "code": "validation_error",
+                        "message": "Invalid file upload ID: 7e6a1c2b-2f2a-4c1e-9f0f-6ab1."}
+
+
+def _expired_upload_page(vault, *, attached=None, error=EXPIRED_UPLOAD_ERROR):
+    """A page whose inline-image state names an upload Notion no longer accepts.
+    ``attached`` is its ``Artifact Files``: the paper pipeline attaches every
+    figure beside the page, and those bytes outlive the upload itself."""
+    appended, uploaded = [], []
+
+    def handler(request):
+        path = request.url.path
+        if path == "/v1/blocks/page-1/children" and request.method == "PATCH":
+            ids = [c["image"]["file_upload"]["id"]
+                   for c in json.loads(request.content)["children"]]
+            if "upload-expired" in ids:
+                return httpx.Response(400, json=error)
+            appended.extend(ids)
+        elif path == "/v1/pages/page-1":
+            files = {"Artifact Files": {"files": attached}} if attached else {}
+            return httpx.Response(200, json={"id": "page-1", "properties": files})
+        elif path == "/v1/file_uploads":
+            uploaded.append(json.loads(request.content)["filename"])
+            return httpx.Response(200, json={"id": "upload-fresh"})
+        elif path == "/bytes":
+            return httpx.Response(200, content=b"\x89PNG\r\n\x1a\nfigure bytes")
+        return httpx.Response(200, json={"results": [], "has_more": False})
+
+    store = backend(vault, handler)
+    store.state["pages"]["papers/p.md"] = {"page_id": "page-1", "inline_images": [
+        {"name": "fig.png", "caption": "Figure 1", "upload_id": "upload-expired"},
+        {"name": "live.png", "caption": "Figure 2", "upload_id": "upload-live"},
+    ]}
+    store._save_state()
+    return store, appended, uploaded
+
+
+def test_expired_inline_upload_is_renewed_from_the_attached_figure_artifact(vault, notion_env):
+    """The upload expires; the artifact holding the same bytes does not. The
+    fresh id has to be recorded, or the next write re-sends the expired one."""
+    store, appended, uploaded = _expired_upload_page(vault, attached=[{
+        "name": notion_filename("figures/fig.png"),
+        "file": {"url": "https://files.test/bytes"}}])
+
+    assert store._append_inline_images("papers/p.md", "body") is True
+
+    assert (appended, uploaded) == (["upload-fresh", "upload-live"], ["fig.png"])
+    saved = json.loads((vault.root / ".mem" / "notion-provider.json").read_text())["pages"]
+    assert saved["papers/p.md"]["inline_images"][0]["upload_id"] == "upload-fresh"
+
+
+def test_expired_inline_upload_without_recoverable_bytes_is_dropped(vault, notion_env, caplog):
+    """An ingest that died before attaching the figures leaves nothing to
+    re-upload from, and every later write re-sent the ids it left -- so each one
+    failed and the entity stayed write-locked. Losing a figure mem can no longer
+    place beats never accepting a write again; any other rejection stays loud."""
+    store, appended, uploaded = _expired_upload_page(vault)
+
+    with caplog.at_level(logging.WARNING):
+        assert store._append_inline_images("papers/p.md", "body") is True
+
+    assert (appended, uploaded) == (["upload-live"], [])
+    assert "fig.png" in caplog.text
+    store, _, _ = _expired_upload_page(vault, error={
+        **EXPIRED_UPLOAD_ERROR, "message": "body failed validation: body.children[0]"})
+    with pytest.raises(httpx.HTTPStatusError):
+        store._append_inline_images("papers/p.md", "body")
 
 
 def test_uploaded_figure_urls_restore_to_stable_upload_references(vault, notion_env):
