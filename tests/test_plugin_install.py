@@ -20,11 +20,25 @@ def vault(tmp_path):
     return Vault.init(tmp_path / "vault").root
 
 @pytest.fixture
-def calls(monkeypatch):
+def dists(monkeypatch):
+    """What the PEP 610 name lookup sees after a uv install; empty unless a test fills it."""
+    rows: list = []
+    monkeypatch.setattr(core, "distributions", lambda: list(rows))
+    return rows
+
+@pytest.fixture
+def calls(monkeypatch, dists):
     log = []
     monkeypatch.setattr(core.subprocess, "run", lambda cmd, **kw: (log.append(cmd), _OK)[1])
     monkeypatch.setattr(core, "pkg_version", lambda name: "1.2.3")
     return log
+
+def _dist(name, url, subdirectory=None):
+    """A distribution carrying the direct_url.json uv writes for a URL requirement."""
+    info = json.dumps({"url": url, **({"subdirectory": subdirectory} if subdirectory else {})})
+    return types.SimpleNamespace(
+        metadata={"Name": name},
+        read_text=lambda f: info if f == "direct_url.json" else None)
 
 def _pins(vault):
     return tomllib.loads((vault / ".mem" / "plugins.toml").read_text()).get("plugins", {})
@@ -37,12 +51,14 @@ def _project(path, name):
     (path / "pyproject.toml").write_text(f'[project]\nname = "{name}"\nversion = "0.1.0"\n')
     return path
 
-def test_install_update_remove_lifecycle_composes_targets_and_pins(vault, calls, monkeypatch):
+def test_install_update_remove_lifecycle_composes_targets_and_pins(vault, calls, dists, monkeypatch):
+    dists.append(_dist("mem-zotero", "https://github.com/acme/mem-zotero.git"))
     d = core.install(vault, "https://github.com/acme/mem-zotero.git")
     assert calls[-1] == _cmd("install", "git+https://github.com/acme/mem-zotero.git")
     assert d == {"name": "mem-zotero", "version": "1.2.3", "hint": core.RESTART_HINT}
     assert _pins(vault)["mem-zotero"]["source"] == "https://github.com/acme/mem-zotero.git"
     quoted = 'https://github.com/x"y/mem-quote.git'  # quote lands in the TOML value, not the name
+    dists.append(_dist("mem-quote", quoted))
     core.install(vault, quoted)
     assert _pins(vault)["mem-quote"]["source"] == quoted  # escaped, not corrupted
     d2 = core.install(vault, "mem-paper")
@@ -57,6 +73,35 @@ def test_install_update_remove_lifecycle_composes_targets_and_pins(vault, calls,
     assert "mem-paper" not in _pins(vault)
     with pytest.raises(CliError, match="not installed"):
         core.update(vault, "mem-paper")
+
+def test_install_from_a_git_url_with_a_subdirectory_names_the_pin_from_what_got_installed(
+        vault, calls, dists, monkeypatch):
+    repo = "https://github.com/wak31415/research-memory"
+    url = f"git+{repo}#subdirectory=plugins/mem-notion"
+    dists += [_dist("httpx", "https://files.pythonhosted.org/httpx.whl"),  # a pulled-in dep
+              _dist("research-memory", repo),  # the repo ROOT project, same url, no subdirectory
+              _dist("mem-notion", repo, "plugins/mem-notion")]
+    d = core.install(vault, url)
+    assert calls[-1] == _cmd("install", url)  # the #subdirectory= fragment reaches uv untouched
+    assert d["name"] == "mem-notion"  # not the repo basename, not the root dist, not a dep
+    assert _pins(vault)["mem-notion"] == {"source": url, "version": "1.2.3"}
+    core.update(vault, "mem-notion")  # the pinned URL round-trips through update
+    assert calls[-1] == _cmd("install", "--reinstall", url)
+
+def test_git_url_name_lookup_ignores_the_ref_and_git_prefix_uv_keeps_out_of_direct_url(
+        vault, calls, dists):
+    # uv records the url with no `git+`, no `@rev` and no fragment (verified against uv);
+    # a pinned branch must still resolve to the same distribution.
+    dists.append(_dist("mem-paper", "https://github.com/acme/repo.git", "plugins/mem-paper"))
+    d = core.install(vault, "git+https://github.com/acme/repo.git@main#subdirectory=plugins/mem-paper")
+    assert d["name"] == "mem-paper"
+
+def test_a_url_whose_distribution_cannot_be_identified_errors_instead_of_pinning_a_basename(
+        vault, calls, dists):
+    hostile = 'https://github.com/x/evil"];pwn=1.git'  # a basename key would corrupt the TOML
+    with pytest.raises(CliError, match="which distribution"):
+        core.install(vault, hostile)
+    assert not (vault / ".mem" / "plugins.toml").exists()
 
 def test_install_targets_the_interpreter_running_mem_not_the_callers_active_venv(vault, calls):
     # A `uv tool install` has no active venv; bare `uv pip` would fail or hit the wrong env.
@@ -116,8 +161,6 @@ def test_failure_and_invalid_inputs_rejected_before_or_without_any_write(vault, 
     with pytest.raises(CliError, match="no matching distribution"):
         core.install(vault, "does-not-exist")
     assert not (vault / ".mem" / "plugins.toml").exists()  # failed install never pins
-    with pytest.raises(CliError, match="invalid plugin name"):  # a hostile basename would break
-        core.install(vault, 'https://github.com/x/evil"];pwn=1.git')  # the TOML pin header
     with pytest.raises(CliError, match="must use HTTPS"):
         core.install(vault, "http://github.com/acme/mem-paper.git")
     with pytest.raises(CliError, match="mem init"):  # same guard reused by list/update/remove
