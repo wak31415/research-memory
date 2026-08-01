@@ -198,6 +198,30 @@ def test_jobs_list_cli_passes_limit_and_status_through_to_the_server(tmp_path, c
     svc.close()
 
 
+def test_list_filters_by_type_alongside_status_in_sql(q):
+    q.register("a", lambda p: None)
+    q.register("b", lambda p: None)
+    ids = {t: [q.enqueue(t, {"n": n}) for n in range(2)] for t in ("a", "b")}
+    q.ops.execute("UPDATE jobs SET status='failed' WHERE id IN (?, ?)", (ids["a"][0], ids["b"][0]))
+    q.ops.commit()
+    assert [j["id"] for j in q.list(job_type="a")] == [ids["a"][1], ids["a"][0]]
+    assert [j["id"] for j in q.list(job_type="b", status="failed")] == [ids["b"][0]]
+    assert q.list(job_type="nosuch") == []
+
+
+def test_jobs_list_cli_filters_by_type_server_side(tmp_path, cli_transport):
+    svc = MemService(tmp_path / "vault", embedder=None)
+    cli_transport(svc)
+    for job_type in ("paper.ingest", "other"):
+        svc.jobs.register(job_type, lambda p: None)
+        svc.jobs.enqueue(job_type, {})
+    data = json.loads(runner.invoke(
+        app, ["--json", "jobs", "list", "--type", "paper.ingest"]).output)
+    assert [j["type"] for j in data] == ["paper.ingest"]
+    assert "--type" in runner.invoke(app, ["jobs", "list", "--help"]).output
+    svc.close()
+
+
 def test_jobs_list_human_is_one_line_per_job_and_show_carries_the_traceback(tmp_path, cli_transport):
     svc = MemService(tmp_path / "vault", embedder=None)
     cli_transport(svc)

@@ -133,6 +133,26 @@ def test_list_category_filter(service):
     both = runner.invoke(app, ["list"]).output
     assert "paper/" in both and "bug/" in both
 
+def test_list_limit_caps_rows_and_human_output_flags_truncation(service):
+    for n in range(3):
+        _js("--title", f"T{n}", "-m", "x")
+    capped = runner.invoke(app, ["list", "--limit", "2"]).output.strip().splitlines()
+    assert len(capped) == 3 and capped[-1] == "… (2 shown; raise --limit)"  # honest cap marker
+    assert len(json.loads(runner.invoke(app, ["--json", "list", "--limit", "2"]).output)) == 2
+    full = runner.invoke(app, ["list", "--limit", "10"]).output
+    assert "raise --limit" not in full and len(full.strip().splitlines()) == 3  # under cap: silent
+    assert "50" in runner.invoke(app, ["list", "--help"]).output  # default documented
+
+def test_read_accepts_the_category_slug_form_list_prints_and_rejects_a_mismatch(service):
+    d = _js("--title", "Prefixed", "-m", "prefixbody")
+    printed = runner.invoke(app, ["list"]).output.split()[1]  # exactly "<category>/<slug>"
+    got = json.loads(runner.invoke(app, ["--json", "read", printed]).output)
+    assert got["id"] == d["id"] and printed == f"{got['category']}/{got['slug']}"
+    assert "prefixbody" in runner.invoke(app, ["read", printed]).output
+    bad = runner.invoke(app, ["read", f"dataset/{d['slug']}"])
+    assert bad.exit_code == 1 and "dataset" in bad.output and "paper" in bad.output
+    assert "Traceback" not in bad.output
+
 def test_read_entity_json_body_revision_and_human_links(service):
     tgt = _js("--title", "Tgt")
     d = _js("--link", f"{tgt['slug']}:cites", "-m", "readbody")

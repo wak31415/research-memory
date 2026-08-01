@@ -116,11 +116,14 @@ class JobQueue:
         rows = self.ops.execute(f"SELECT id FROM jobs WHERE {where} ORDER BY id", params).fetchall()
         return [row["id"] for row in rows]
 
-    def list(self, limit: int = 50, status: str | None = None) -> list[dict]:
+    def list(self, limit: int = 50, status: str | None = None,
+             job_type: str | None = None) -> list[dict]:
         # filter in SQL: with hundreds of jobs the newest `limit` rows must already be
         # the ones the caller asked for, not a page that gets thinned client-side
-        where = "WHERE jobs.status=? " if status else ""
-        args = ((status, limit) if status else (limit,))
+        terms = [(sql, v) for sql, v in (("jobs.status=?", status), ("jobs.type=?", job_type))
+                 if v is not None]
+        where = ("WHERE " + " AND ".join(sql for sql, _ in terms) + " ") if terms else ""
+        args = (*(v for _, v in terms), limit)
         rows = self.ops.execute(
             "SELECT jobs.id, ts, type, payload, status, attempts, run_after, "
             "last_error, result "
