@@ -182,6 +182,7 @@ class NotionMock:
         self.properties = {}
         self.created_databases = 0
         self.view_properties = []
+        self.image_captions = []
         self.transform = transform or (lambda markdown: markdown)
         self.truncated = truncated
 
@@ -225,6 +226,16 @@ class NotionMock:
             else:
                 self.pages["page-1"] = self.transform(body["replace_content"]["new_str"])
             return httpx.Response(200, json={"markdown": self.pages["page-1"]})
+        if path == "/v1/blocks/page-1/children" and request.method == "GET":
+            return httpx.Response(
+                200, json={"results": [], "has_more": False, "next_cursor": None}
+            )
+        if path == "/v1/blocks/page-1/children":
+            self.image_captions = [
+                "".join(part["text"]["content"] for part in child["image"]["caption"])
+                for child in body["children"]
+            ]
+            return httpx.Response(200, json={"results": []})
         if path == "/v1/pages/page-1" and request.method == "GET":
             return httpx.Response(
                 200, json={"id": "page-1", "properties": self.properties["page-1"]}
@@ -768,6 +779,95 @@ def test_uploaded_figure_urls_restore_to_stable_upload_references(vault, notion_
 
     assert "![First](notion-upload://upload-1)" in restored
     assert "![Unmanaged](https://example.test/keep.png)" in restored
+
+
+# The shape Notion serves for an uploaded image block (#111), identifiers
+# redacted: the block's caption comes back as the alt text of a Markdown image
+# whose URL is an hour-long signed S3 link -- never the alt text that was
+# written, which the block replaced, and never a stable address.
+LIVE_IMAGE_URL = (
+    "https://prod-files-secure.s3.us-west-2.amazonaws.com/"
+    "00000000-0000-0000-0000-000000000000/11111111-1111-1111-1111-111111111111/"
+    "inline.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260731T204715Z"
+    "&X-Amz-Expires=3600&X-Amz-Signature=redacted&X-Amz-SignedHeaders=host"
+    "&x-id=GetObject"
+)
+
+
+def _image_client(requests):
+    return SimpleNamespace(
+        paginate=lambda method, path: iter([]),
+        request=lambda method, path, **kwargs: (
+            requests.append((method, path, kwargs.get("json"))) or SimpleNamespace()
+        ),
+    )
+
+
+def test_inline_image_keeps_the_alt_text_its_author_wrote(vault, notion_env):
+    """The caption is the only place a round trip can keep the alt text: the
+    ``![alt](notion-upload://...)`` line is replaced by an image block, and
+    Notion serves that block's caption back as the alt text. Captioning with
+    the upload's filename instead rewrote every ``![alt]`` to ``![file.png]``."""
+    store = backend(vault, lambda request: httpx.Response(200, json={}))
+    store.state["pages"]["notes/n.md"] = {
+        "page_id": "page-1",
+        "inline_images": [
+            {"name": "inline.png", "caption": "inline.png", "upload_id": "upload-1"}
+        ],
+    }
+    requests = []
+    store.client = _image_client(requests)
+
+    store._adopt_inline_alt_text(
+        "notes/n.md", "unique live body\n\n![inline test](notion-upload://upload-1)\n"
+    )
+    store._append_inline_images("notes/n.md", "unique live body")
+
+    caption = requests[0][2]["children"][0]["image"]["caption"]
+    assert caption[0]["text"]["content"] == "inline test"
+    assert store._restore_upload_refs(
+        f"unique live body\n![inline test]({LIVE_IMAGE_URL})", "notes/n.md"
+    ) == "unique live body\n![inline test](notion-upload://upload-1)"
+
+
+def test_repeated_alt_text_leaves_uploads_distinguishable(vault, notion_env):
+    """A read maps a caption back to its upload, so two images may never share
+    one. Filenames are unique per page; alt text an author repeats is not."""
+    store = backend(vault, lambda request: httpx.Response(200, json={}))
+    store.state["pages"]["notes/n.md"] = {
+        "page_id": "page-1",
+        "inline_images": [
+            {"name": "first.png", "caption": "first.png", "upload_id": "upload-1"},
+            {"name": "second.png", "caption": "second.png", "upload_id": "upload-2"},
+        ],
+    }
+
+    store._adopt_inline_alt_text(
+        "notes/n.md",
+        "![figure](notion-upload://upload-1)\n![figure](notion-upload://upload-2)\n",
+    )
+
+    assert [image["caption"] for image in store.state["pages"]["notes/n.md"]
+            ["inline_images"]] == ["first.png", "second.png"]
+
+
+def test_replace_captions_inline_images_with_the_alt_text_it_was_given(vault, notion_env):
+    """Wiring check: ``replace`` must adopt the alt text before the blocks that
+    carry it are (re)created, or the page keeps the previous write's captions."""
+    mock = NotionMock()
+    store = backend(vault, mock)
+    created = store.create("papers/p.md", CONTENT)
+    store.state["pages"]["papers/p.md"]["inline_images"] = [
+        {"name": "inline.png", "caption": "inline.png", "upload_id": "upload-1"}
+    ]
+
+    store.replace(
+        created.ref,
+        f"{created.content}\n\n![inline test](notion-upload://upload-1)\n",
+        created.revision,
+    )
+
+    assert mock.image_captions == ["inline test"]
 
 
 def test_post_write_interference_raises_storage_conflict(vault, notion_env):

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import threading
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -212,6 +213,9 @@ def _region(body: str, start: str, end: str) -> str | None:
 
 
 _UPLOAD_IMAGE = re.compile(r"!\[[^\]]*\]\(notion-upload://[^)\s]+\)")
+_UPLOAD_IMAGE_ALT = re.compile(
+    r"!\[(?P<alt>[^\]]*)\]\(notion-upload://(?P<upload>[^)\s]+)\)"
+)
 
 
 def _isolate_upload_images(markdown: str) -> str:
@@ -1524,6 +1528,41 @@ class NotionStorageBackend:
                 found.extend(self._empty_image_slots(str(block["id"]), children))
         return found
 
+    def _adopt_inline_alt_text(self, ref: str, content: str) -> None:
+        """Carry the alt text an author wrote onto the uploaded image blocks.
+
+        Rendering drops each ``![alt](notion-upload://...)`` line -- an image
+        block stands in for it -- and Notion serves that block's caption back
+        as the alt text. The caption is therefore the only place a round trip
+        can keep what the author wrote; captioning with the upload's filename
+        instead rewrote every ``![alt]`` to ``![file.png]`` on the next read.
+        """
+        images = self.state.get("pages", {}).get(ref, {}).get("inline_images", [])
+        if not images:
+            return
+        alts = {
+            match.group("upload"): match.group("alt").strip()
+            for match in _UPLOAD_IMAGE_ALT.finditer(content)
+        }
+        proposed = {
+            image["upload_id"]: alts.get(image["upload_id"]) or image["name"]
+            for image in images
+        }
+        # A read maps a caption back to its upload, so two images may never
+        # share one. Filenames are unique per page; repeated alt text is not.
+        repeated = {
+            caption for caption, count in Counter(proposed.values()).items() if count > 1
+        }
+        changed = False
+        for image in images:
+            caption = proposed[image["upload_id"]]
+            caption = image["name"] if caption in repeated else caption
+            if image.get("caption") != caption:
+                image["caption"] = caption
+                changed = True
+        if changed:
+            self._save_state()
+
     def _restore_upload_refs(self, markdown: str, ref: str) -> str:
         """Replace expiring Notion file URLs with stable backend upload references."""
         images = self.state.get("pages", {}).get(ref, {}).get("inline_images", [])
@@ -1909,6 +1948,7 @@ class NotionStorageBackend:
         immediate = self._remote_markdown(page_id)
         if revision(immediate) != revision(actual):
             raise StorageConflictError(revision(actual), revision(immediate))
+        self._adopt_inline_alt_text(ref, content)
         self._append_inline_images(ref, page_markdown)
         actual = self._remote_markdown(page_id)
         assert_persisted(page_markdown, actual)
