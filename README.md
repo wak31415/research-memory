@@ -89,7 +89,7 @@ mem search "hierarchical memory" --project pyramid-vidmem
 mem list experiment --project pyramid-vidmem
 ```
 
-Writes that can lose content — replace, `edit`, `link`, and `forget` — are
+Writes that can lose content — replace, `edit`, and `forget` — are
 revision-guarded, so they take the revision `save` and `read` print:
 
 ```bash
@@ -102,6 +102,19 @@ mem forget hierarchical-memory-improves-recall --if-revision <revision>
 The full 64-character revision works too; anything shorter than the printed 12
 characters, or a revision that is no longer current, is refused and writes
 nothing.
+
+`link` is guarded the same way on the server, but appending a link is
+commutative on the source's link list, so the CLI fetches the source revision
+for you and retries once if it loses a race:
+
+```bash
+mem link <experiment-id> <hypothesis-id> --type tests
+mem link <experiment-id> <hypothesis-id> --type tests --remove
+```
+
+Pass `--if-revision` to make the guard explicit instead: a stale revision then
+fails rather than retrying. Every failure prints its hint first and the error
+last, so `mem ... | tail -1` is always the verdict.
 
 `mem serve` binds to `127.0.0.1:6363` by default. Run it from a service manager
 for long-lived use, and point clients at it with `MEM_URL`.
@@ -171,6 +184,37 @@ external = true
 Category tables support `folder`, `dated`, `external`, and an optional list of
 allowed `status` values. Categories are declared-only: once any category tables
 exist, only those configured categories (plus plugin contributions) are valid.
+
+### Relations
+
+`[relations] suggested` is the vault's link vocabulary, and it is a contract
+rather than a hint: **every suggested type is a usable shape between any two of
+the vault's categories**. A fresh `mem init` vault therefore links out of the
+box, and a category added later joins the vocabulary automatically:
+
+```bash
+mem link <hypothesis-id> <problem-id> --type addresses
+mem link <experiment-id> <hypothesis-id> --type tests
+mem link <paper-id> <dataset-id> --type references
+```
+
+`[[relations.declared]]` adds shapes the vocabulary does not cover — a custom
+type, or a type kept to one category pair:
+
+```bash
+mem schema relation add cites --from paper --to paper
+```
+
+Stricter typing is the same knob from the other end: trim `suggested` (or set
+it to `[]`) and enumerate the shapes the vault should accept.
+
+The vocabulary is what a storage backend provisions and enforces; the Markdown
+itself keeps whatever relation type it was written with. On the Notion backend
+each shape becomes a relation property on the source database — six suggested
+types across seven categories is 42 properties per database — so trim
+`suggested` before the first apply if a narrower workspace matters.
+`mem schema diff` reports every shape the backend cannot express yet under
+`missing_relations`, and `mem schema apply` creates them.
 
 ### Embedding providers
 
@@ -339,14 +383,20 @@ mem action invoke paper.ingest --input '{"source":"paper.pdf"}'
 mem jobs show <job-id>
 mem jobs retry <job-id>              # requeue one failed job
 mem jobs retry --failed              # requeue every failed job (add --type to narrow)
+mem jobs retry <job-id> --force      # requeue a job stuck in running (worker known dead)
 ```
+
+A job left in `running` by a crashed or restarted worker is requeued
+automatically the next time the worker starts — there is one global worker, so a
+`running` row at startup is provably orphaned. Its `attempts` count is kept as
+is: the attempt died, it did not fail. `--force` is only for requeueing such a
+job by hand while the server is up.
 
 Paper ingestion never requires AI by default. Subscription mode returns a
 `research-digest-paper <paper-id>` next action naming the skill in
 [`skills/`](skills/README.md) that finishes the job; API mode queues
-a separate digest job after Marker artifacts are durable. The legacy
-`summary_agent` input remains temporarily supported, but the digest pipeline is
-its replacement.
+a separate digest job after Marker artifacts are durable. The digest pipeline is
+the only path to a paper digest.
 
 Current integration support:
 

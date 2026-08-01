@@ -1,7 +1,9 @@
 """save/search/list/read verbs: HTTP calls through the CLI client, each guarded by
 cli_guard. Body precedence -m > --file > piped stdin > omitted; an omitted body is
 never sent so a replace keeps it. --project defaults from context on save and is the
-filter default on search/list unless --all-projects or an explicit --project wins."""
+filter default on search/list unless --all-projects or an explicit --project wins.
+read also accepts the `<category>/<slug>` identifier list/search print, checking the
+category against the entity it resolves to."""
 import json
 import sys
 from pathlib import Path
@@ -39,6 +41,12 @@ def _body(message, file):
 def _link(spec):
     target, _, reltype = spec.partition(":")  # first ':' only; ids/slugs hold none
     return [target, reltype or "relates-to"]
+
+def _split_ref(ref: str) -> tuple[str | None, str]:
+    """Accept back the ``<category>/<slug>`` identifier ``list``/``search`` print.
+    Ids and slugs never hold a '/', so a slash can only be a category qualifier."""
+    category, sep, slug = ref.partition("/")
+    return (category, slug) if sep and slug else (None, ref)
 
 def _read_human(d):
     if "block" in d:
@@ -157,11 +165,19 @@ def list_(ctx: typer.Context, category: str = typer.Argument(None),
           project: str = typer.Option(None, "--project"),
           all_projects: bool = typer.Option(False, "--all-projects"),
           tag: list[str] = typer.Option([], "--tag"), status: str = typer.Option(None, "--status"),
-          since: str = typer.Option(None, "--since"), limit: int = typer.Option(None, "--limit")) -> None:
+          since: str = typer.Option(None, "--since"),
+          limit: int = typer.Option(50, "--limit",
+                                    help="Maximum entities to return; default 50.")) -> None:
     params = _q(category=category, tag=tag or None, project=_proj(ctx, project, all_projects),
                 all_projects=all_projects or None, status=status, since=since, limit=limit)
-    _call(ctx, "GET", "/entities", lambda rs: "\n".join(
-        f"{e['updated']} {e['category']}/{e['slug']} {e['title']}" for e in rs), params=params)
+    _call(ctx, "GET", "/entities", lambda rs: _list_human(rs, limit), params=params)
+
+def _list_human(rows: list[dict], limit: int) -> str:
+    """A full page means rows were probably cut off -- say so instead of looking complete."""
+    lines = [f"{e['updated']} {e['category']}/{e['slug']} {e['title']}" for e in rows]
+    if len(rows) >= limit:
+        lines.append(f"… ({limit} shown; raise --limit)")
+    return "\n".join(lines)
 
 @cli_guard
 def read(ctx: typer.Context, id_or_slug: str = typer.Argument(...),
@@ -170,13 +186,20 @@ def read(ctx: typer.Context, id_or_slug: str = typer.Argument(...),
          depth: int = typer.Option(1, "--depth"),
          artifact: str = typer.Option(None, "--artifact"),
          block: str = typer.Option(None, "--block"), context: int = typer.Option(0, "--context")) -> None:
+    from mem.cli.main import out
     if block and not artifact:
         raise typer.BadParameter("--block requires --artifact", param_hint="--block")
+    qualifier, ref = _split_ref(id_or_slug)  # `<category>/<slug>` -> slug + a category to check
     if artifact and block:
-        path, params = f"/entities/{id_or_slug}/artifacts/{artifact}/blocks/{block}", {"context": context}
+        path, params = f"/entities/{ref}/artifacts/{artifact}/blocks/{block}", {"context": context}
     elif artifact:
-        path, params = f"/entities/{id_or_slug}/artifacts/{artifact}", {}
+        path, params = f"/entities/{ref}/artifacts/{artifact}", {}
     else:
-        path = f"/entities/{id_or_slug}"
+        path = f"/entities/{ref}"
         params = _q(with_links=with_links or None, direction=direction, rel=rel, depth=depth)
-    _call(ctx, "GET", path, _read_human, params=params)
+    data = request(api_client(ctx.obj.settings), "GET", path, params=params).json()
+    # only the entity read carries a category; artifact/block payloads have none to check
+    if qualifier is not None and (found := data.get("category")) not in (None, qualifier):
+        raise CliError(1, f"error: '{id_or_slug}' not found: '{ref}' is a {found}, "
+                          f"not a {qualifier}")
+    out(ctx, data, _read_human)
