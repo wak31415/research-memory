@@ -3,6 +3,7 @@ to defaults when absent) into typed Pydantic sections. ``[categories.*]`` and
 ``[plugin.*]`` tables stay raw dicts here; Task 7 parses categories.
 """
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,6 +35,19 @@ class RelationsSection(BaseModel):
     ]
     max_traversal_depth: int = 5
     declared: list[RelationDeclaration] = []
+
+    def shapes(self, categories: Iterable[str]) -> list[RelationDeclaration]:
+        """Every relation shape this vault stands behind: each ``suggested`` type
+        between any two of its categories, plus the explicitly ``declared`` shapes.
+        The vocabulary is the contract backends provision, so a fresh vault can
+        link with it out of the box; ``declared`` adds types outside the
+        vocabulary, and trimming ``suggested`` is how a vault gets stricter."""
+        names = sorted(categories)
+        vocabulary = [RelationDeclaration(type=kind, source=source, target=target)
+                      for kind in self.suggested for source in names for target in names]
+        known = {(shape.type, shape.source, shape.target) for shape in vocabulary}
+        return vocabulary + [shape for shape in self.declared
+                             if (shape.type, shape.source, shape.target) not in known]
 
 class NotionStorageSection(BaseModel):
     model_config = ConfigDict(extra="ignore")

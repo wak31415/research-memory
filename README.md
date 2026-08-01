@@ -185,6 +185,37 @@ Category tables support `folder`, `dated`, `external`, and an optional list of
 allowed `status` values. Categories are declared-only: once any category tables
 exist, only those configured categories (plus plugin contributions) are valid.
 
+### Relations
+
+`[relations] suggested` is the vault's link vocabulary, and it is a contract
+rather than a hint: **every suggested type is a usable shape between any two of
+the vault's categories**. A fresh `mem init` vault therefore links out of the
+box, and a category added later joins the vocabulary automatically:
+
+```bash
+mem link <hypothesis-id> <problem-id> --type addresses
+mem link <experiment-id> <hypothesis-id> --type tests
+mem link <paper-id> <dataset-id> --type references
+```
+
+`[[relations.declared]]` adds shapes the vocabulary does not cover — a custom
+type, or a type kept to one category pair:
+
+```bash
+mem schema relation add cites --from paper --to paper
+```
+
+Stricter typing is the same knob from the other end: trim `suggested` (or set
+it to `[]`) and enumerate the shapes the vault should accept.
+
+The vocabulary is what a storage backend provisions and enforces; the Markdown
+itself keeps whatever relation type it was written with. On the Notion backend
+each shape becomes a relation property on the source database — six suggested
+types across seven categories is 42 properties per database — so trim
+`suggested` before the first apply if a narrower workspace matters.
+`mem schema diff` reports every shape the backend cannot express yet under
+`missing_relations`, and `mem schema apply` creates them.
+
 ### Embedding providers
 
 Keyword-only search needs no configuration:

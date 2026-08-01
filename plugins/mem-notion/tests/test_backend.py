@@ -721,6 +721,25 @@ def test_schema_diff_is_structured_and_read_only(vault, notion_env):
     assert "Revision" in diff["missing_properties"]["paper"]
 
 
+def test_schema_diff_reports_relation_shapes_the_workspace_cannot_express(vault, notion_env):
+    """Issue #118: a workspace that cannot hold a portable relation shape is not
+    clean -- the diff has to name the shapes `mem schema apply` still owes it."""
+    def handler(request):
+        return httpx.Response(200, json={"properties": {"Title": {}}})
+
+    store = backend(vault, handler)
+    store.state["categories"]["paper"] = "source"
+    store.state["relations"] = [["references", "paper", "problem"]]
+    portable = {"categories": {"paper": {}}, "relations": [
+        {"type": "references", "source": "paper", "target": "problem"},
+        {"type": "based-on", "source": "paper", "target": "hypothesis"},
+    ]}
+    assert store.schema_diff(portable)["missing_relations"] == {
+        "paper": ["based-on · hypothesis"]}
+    store.state["relations"].append(["based-on", "paper", "hypothesis"])
+    assert store.schema_diff(portable)["missing_relations"] == {}
+
+
 def test_normal_schema_apply_does_not_retype_native_status(vault, notion_env):
     patches = []
 
@@ -993,6 +1012,44 @@ def test_declared_relation_creates_notion_property(vault, notion_env):
     )
     assert relation["data_source_id"] == "source-note"
     assert relation["single_property"] == {}
+
+
+def test_fresh_vault_vocabulary_reaches_the_workspace_and_a_link_write(tmp_path, notion_env):
+    """Issue #118: a fresh vault declared no shapes, so every documented `mem link`
+    failed against Notion. The suggested vocabulary now travels in the portable
+    schema, so one `mem schema apply` makes the whole vocabulary writable."""
+    root = tmp_path / "workspace"
+    Vault.init(root)
+    service = MemService(root, embedder=None, plugins=False)
+
+    def handler(request):
+        body = json.loads(request.content) if request.content else {}
+        if request.url.path == "/v1/databases":
+            name = body["title"][0]["text"]["content"].rsplit(" · ", 1)[-1]
+            return httpx.Response(200, json={
+                "id": f"database-{name}", "data_sources": [{"id": f"source-{name}"}]})
+        return httpx.Response(200, json={
+            "id": request.url.path.rsplit("/", 1)[-1], "properties": {},
+            "results": [{"id": "view-1"}], "has_more": False})
+
+    store = NotionStorageBackend(service.vault, client=NotionClient(  # unthrottled: 36 calls
+        "x", client=httpx.Client(transport=httpx.MockTransport(handler)),
+        requests_per_second=1_000_000))
+    try:
+        portable = service.portable_schema()
+        assert "addresses · problem" in store.schema_diff(portable)["missing_relations"][
+            "hypothesis"]
+        store.schema_apply(portable)
+        assert store.schema_diff(portable)["missing_relations"] == {}
+        store.state["pages"]["problems/p.md"] = {
+            "page_id": "problem-page", "entity_id": "01P",
+            "category": "problem", "revision": "x"}
+        _, properties = store._properties(
+            "---\nid: 01H\ncategory: hypothesis\ntitle: H\n"
+            "relations:\n  - {type: addresses, target: 01P}\n---\nbody\n", "revision")
+        assert properties["addresses · problem"]["relation"] == [{"id": "problem-page"}]
+    finally:
+        service.close()
 
 
 def test_schema_import_and_repair_requires_confirmation(vault, notion_env):

@@ -1002,7 +1002,24 @@ class NotionStorageBackend:
             "missing_properties": missing,
             "incompatible_properties": incompatible,
             "select_option_additions": option_additions,
+            "missing_relations": self._missing_relations(portable_schema),
         }
+
+    def _missing_relations(
+        self, portable_schema: Mapping[str, object] | None
+    ) -> dict[str, list[str]]:
+        """Portable relation shapes this workspace has no property for yet, by source
+        category. Until ``mem schema apply`` creates them, writing one of these links
+        fails -- so a diff that omitted them called an unusable workspace clean."""
+        held = {tuple(shape) for shape in self.state.get("relations", [])}
+        missing: dict[str, set[str]] = {}
+        shapes = (portable_schema or {}).get("relations", [])
+        for shape in shapes if isinstance(shapes, list) else []:
+            kind, origin = str(shape["type"]), str(shape["source"])
+            target = str(shape["target"])
+            if (kind, origin, target) not in held:
+                missing.setdefault(origin, set()).add(f"{kind} · {target}")
+        return {category: sorted(names) for category, names in missing.items()}
 
     @locked
     def apply_schema(self) -> dict[str, list[str]]:
@@ -1347,7 +1364,8 @@ class NotionStorageBackend:
             shape = [kind, category, target["category"]]
             if shape not in self.state.get("relations", []):
                 raise MemError(
-                    f"undeclared relation {kind}: {category} -> {target['category']}"
+                    f"undeclared relation {kind}: {category} -> {target['category']}; "
+                    "run 'mem schema apply' to provision the vault's relation shapes"
                 )
             prop = f"{kind} · {target['category']}"
             props.setdefault(prop, {"relation": []})["relation"].append(
