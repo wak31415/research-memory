@@ -1,10 +1,13 @@
 """Plugin install flow (spec §11): `uv pip install` runs as a subprocess into the env of
 the RUNNING mem interpreter (trust model is pip's); pin lands in <vault>/.mem/plugins.toml."""
+import json
 import re
 import subprocess
 import sys
 import tomllib
-from importlib.metadata import PackageNotFoundError, entry_points, version as pkg_version
+from importlib import invalidate_caches
+from importlib.metadata import (
+    PackageNotFoundError, distributions, entry_points, version as pkg_version)
 from pathlib import Path
 
 from mem.cli.client import CliError
@@ -51,14 +54,46 @@ def _local_project(source: str) -> tuple[str, str]:
         raise CliError(1, f"error: no Python project at '{source}' ({manifest}: {exc})") from exc
     return str(path.resolve()), str(project.get("name") or "")
 
-def _resolve(source: str) -> tuple[str, str, str]:
-    """-> (pin source, uv pip target, distribution name) for a path, https URL, or pypi name."""
+def _url_key(url: str) -> str:
+    """A URL requirement reduced to what PEP 610 ``direct_url.json`` records for it: no
+    ``git+`` scheme prefix, no ``#fragment``, no ``@rev`` (uv files that under vcs_info)."""
+    base = url.partition("#")[0]
+    base = base[4:] if base.startswith("git+") else base
+    head, sep, tail = base.rpartition("/")  # a rev follows the LAST '/', unlike credentials
+    return (head + sep + tail.partition("@")[0]).rstrip("/")
+
+def _subdirectory(url: str) -> str:
+    fragment = dict(p.split("=", 1) for p in url.partition("#")[2].split("&") if "=" in p)
+    return fragment.get("subdirectory", "").strip("/")
+
+def _installed_from(url: str) -> str:
+    """Distribution name that this URL actually installed, read back from the PEP 610
+    ``direct_url.json`` uv writes. Least fragile of the options: uv's own output names
+    nothing when the package was already satisfied ("Checked 1 package"), and a
+    before/after metadata diff cannot tell the plugin apart from the deps it pulled in."""
+    invalidate_caches()  # the dist-info landed after this process started
+    want = (_url_key(url), _subdirectory(url))
+    for dist in distributions():
+        try:
+            recorded = json.loads(dist.read_text("direct_url.json") or "{}")
+        except (OSError, ValueError):
+            continue
+        if not isinstance(recorded, dict):
+            continue
+        if (_url_key(str(recorded.get("url", ""))),
+                str(recorded.get("subdirectory") or "").strip("/")) == want:
+            return str(dist.metadata["Name"] or "")
+    return ""
+
+def _resolve(source: str) -> tuple[str, str, str | None]:
+    """-> (pin source, uv pip target, distribution name) for a path, https URL, or pypi name.
+    A URL's name is None: only the install itself knows it (``_installed_from``)."""
     if source.startswith(("http://", "git+http://")):
         raise CliError(1, "error: plugin URLs must use HTTPS")
     if source.startswith(_URL):
-        target = source if source.startswith("git+") else f"git+{source}"
-        base = source.rstrip("/").rsplit("/", 1)[-1]  # github URL: repo basename, .git stripped
-        return source, target, base[:-4] if base.endswith(".git") else base
+        # pass the URL through untouched -- uv already understands `#subdirectory=`, which is
+        # how the official monorepo plugins are reached without cloning the repo first
+        return source, source if source.startswith("git+") else f"git+{source}", None
     if source.startswith((".", "/", "~")) or "/" in source:  # meant as a local path, not a name
         path, name = _local_project(source)  # pin the ABSOLUTE path so `update` resolves anywhere
         return path, path, name
@@ -69,10 +104,13 @@ def install(vault: Path, source: str, *, reinstall: bool = False) -> dict:
     if not source or not source.strip():
         raise CliError(1, "error: source must not be empty")
     source, target, name = _resolve(source)
-    if not name or not _NAME.match(name):
+    if name is not None and not _NAME.match(name):
         raise CliError(1, f"error: invalid plugin name '{name}' derived from '{source}'")
     pins = _read_pins(vault)
     _run(*(("install", "--reinstall", target) if reinstall else ("install", target)))
+    if name is None and not _NAME.match(name := _installed_from(target)):
+        raise CliError(1, f"error: installed '{source}' but cannot tell which distribution "
+                          "it provides; install it by PyPI name or local path instead")
     try:
         installed = pkg_version(name)
     except PackageNotFoundError as exc:

@@ -16,6 +16,8 @@ from mem.vault import Vault
 
 _SYNC_FIELDS = ("added", "updated", "removed", "unmanaged", "errors")
 _ERROR_WIDTH = 120  # `jobs list` error summaries are elided past this
+_TYPE_HELP = ("Only jobs of this type; an action name matches the 'action.' jobs "
+              "'mem action invoke' enqueues.")
 
 class JobStatus(str, Enum):  # renders as --status [queued|running|failed|done]
     queued = "queued"
@@ -86,8 +88,7 @@ def jobs_list(ctx: typer.Context,
               status: JobStatus | None = typer.Option(
                   None, "--status", help="Only jobs in this state (filtered server-side)."),
               job_type: str | None = typer.Option(
-                  None, "--type", help="Only jobs of this type (filtered server-side).")
-              ) -> None:
+                  None, "--type", help=_TYPE_HELP)) -> None:
     from mem.cli.main import out
     params: dict[str, object] = {"limit": limit}
     if status is not None:
@@ -130,8 +131,8 @@ def _job_human(d: dict) -> str:
 def jobs_retry(ctx: typer.Context, job_id: int | None = typer.Argument(None),
                failed: bool = typer.Option(False, "--failed",
                                            help="Requeue every failed job instead of one id."),
-               job_type: str | None = typer.Option(None, "--type",
-                                                   help="With --failed: only this job type."),
+               job_type: str | None = typer.Option(
+                   None, "--type", help=f"With --failed. {_TYPE_HELP}"),
                force: bool = typer.Option(False, "--force",
                                           help="Also requeue a job stuck in running "
                                                "(only when the worker holding it is dead).")
