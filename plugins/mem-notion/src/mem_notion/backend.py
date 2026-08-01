@@ -227,8 +227,64 @@ def _unescape_line(line: str) -> str:
     return _ESCAPE.sub(resolve, line)
 
 
-def strip_inert_escapes(content: str) -> str:
-    """Drop the backslashes Notion adds where the Markdown ignores them."""
+# A Notion page is a list of annotated runs, and its Markdown echo closes and
+# reopens the emphasis markers around every run it writes. An emphasised span
+# holding inline code is therefore split at each code boundary: ``**a `x` b**``
+# comes back as ``**a ****`x`**** b**``. The seam renders as literal asterisks
+# in every other Markdown viewer, and re-sending it earns another round of
+# Notion's escaping, so the shape compounds on each write cycle (issue #145).
+# A seam is a marker run exactly twice as wide as the emphasis it sits inside,
+# hard against a code span; dropping it restores the span the author wrote.
+_EMPHASIS = re.compile(
+    r"(?P<code>(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`))"
+    r"|(?P<mark>(?P<char>[*_])(?P=char)*)"
+)
+
+
+def _abuts_code(tokens: Sequence[re.Match[str]], index: int) -> bool:
+    """Is this marker run hard against a code span on either side?"""
+    run = tokens[index]
+    before = tokens[index - 1] if index else None
+    after = tokens[index + 1] if index + 1 < len(tokens) else None
+    return bool(
+        (before is not None and before.group("code") and before.end() == run.start())
+        or (after is not None and after.group("code") and after.start() == run.end())
+    )
+
+
+def _rejoin_emphasis(line: str) -> str:
+    """Drop the run seams Notion leaves around code spans inside emphasis."""
+    tokens = list(_EMPHASIS.finditer(line))
+    open_spans: list[tuple[str, int]] = []
+    seams: list[tuple[int, int]] = []
+    for index, run in enumerate(tokens):
+        if run.group("code") is not None:
+            continue
+        char, width = run.group("char"), len(run.group("mark"))
+        before = line[run.start() - 1 : run.start()] if run.start() else ""
+        # ``a_b_c`` is not emphasis in CommonMark, so it opens nothing here.
+        if char == "_" and before.isalnum() and line[run.end() : run.end() + 1].isalnum():
+            continue
+        top = open_spans[-1] if open_spans else None
+        if width % 2 == 0 and top == (char, width // 2) and _abuts_code(tokens, index):
+            seams.append(run.span())
+        elif top == (char, width):
+            open_spans.pop()
+        else:
+            open_spans.append((char, width))
+    if open_spans or not seams:
+        return line  # emphasis Notion did not write: leave the line exactly as is
+    kept, cursor = [], 0
+    for start, end in seams:
+        kept.append(line[cursor:start])
+        cursor = end
+    return "".join([*kept, line[cursor:]])
+
+
+def restore_body(content: str) -> str:
+    """Undo Notion's line-level body rewrites: the backslashes it adds where the
+    Markdown ignores them, and the emphasis it splits at code spans. Fenced code
+    is skipped -- inside a fence every byte is the author's, verbatim."""
     lines: list[str] = []
     fence: str | None = None
     for line in content.split("\n"):
@@ -239,7 +295,7 @@ def strip_inert_escapes(content: str) -> str:
         elif fence is not None and run.startswith(fence):  # same char, long enough
             fence = None
         elif fence is None:
-            line = _unescape_line(line)
+            line = _rejoin_emphasis(_unescape_line(line))
         lines.append(line)
     return "\n".join(lines)
 
@@ -289,10 +345,10 @@ def normalize_markdown(content: str) -> str:
         content,
     )
     if not content.startswith("---\n"):
-        return strip_inert_escapes(content)
+        return restore_body(content)
     end = content.find("\n---", 4)
     if end < 0:
-        return strip_inert_escapes(content)
+        return restore_body(content)
     frontmatter = content[4:end]
     lines = []
     for line in frontmatter.splitlines():
@@ -331,7 +387,7 @@ def normalize_markdown(content: str) -> str:
             )
         lines.append(line)
     normalized = "\n".join(lines)
-    return f"---\n{normalized}{strip_inert_escapes(content[end:])}"
+    return f"---\n{normalized}{restore_body(content[end:])}"
 
 
 def _region(body: str, start: str, end: str) -> str | None:

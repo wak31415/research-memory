@@ -25,6 +25,12 @@ Settings resolve in this order:
 For safety, `MEM_TOKEN` is never sent to a URL supplied by a context file
 unless that file explicitly names a `token_env` variable.
 
+The CLI waits 300s for a response. Raise it with `--timeout <seconds>`,
+`MEM_TIMEOUT`, or a `timeout:` key in the context file when a Notion-backed
+vault is under load. A timeout is reported as an unanswered request rather
+than an unreachable server: the write may have been committed before the
+deadline passed, so re-read the entity before retrying it.
+
 ## Vault configuration
 
 `mem init` creates `<vault>/.mem/config.toml`. The complete built-in shape is:

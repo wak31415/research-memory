@@ -108,12 +108,29 @@ def _detail(resp: httpx.Response) -> str:
     except (KeyError, TypeError):
         return resp.text or f"HTTP {resp.status_code}"
 
+# A request that never answered is not a request that never landed: the server
+# commits a write before it renders the response, so a client-side timeout can
+# report FAIL for a save that succeeded, and a blind retry re-applies it (issue
+# #145). Say so, and name the deadline that was hit and where to raise it. The
+# hint goes first for the same reason ``_IF_MATCH_HINT`` does.
+_TIMEOUT_HINT = ("hint: the server may have applied this request already; re-read before "
+                 "retrying, and raise the deadline with --timeout or MEM_TIMEOUT\n")
+
+def _timed_out(exc: httpx.TransportError) -> bool:
+    """A deadline hit after the request went out -- a connect timeout means it never did."""
+    return isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.ConnectTimeout)
+
 def request(client: httpx.Client, method: str, path: str, *, json_body=None,
             params=None, headers=None) -> httpx.Response:
     """Map 4xx/5xx -> CliError(1, JSON detail); transport errors -> CliError(2, URL)."""
     try:
         resp = client.request(method, path, json=json_body, params=params, headers=headers)
     except httpx.TransportError as exc:
+        if _timed_out(exc):
+            deadline = client.timeout.read
+            raise CliError(2, f"{_TIMEOUT_HINT}error: no answer from mem server at "
+                              f"{client.base_url}"
+                              + (f" within {deadline:g}s" if deadline else "")) from exc
         raise CliError(2, f"cannot reach mem server at {client.base_url}: {exc}") from exc
     if resp.status_code >= 400:
         hint = _IF_MATCH_HINT if resp.status_code == 428 else ""

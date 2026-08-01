@@ -85,6 +85,20 @@ def test_request_error_mapping():
         request(down, "GET", "/status")
     assert e.value.exit_code == 2 and "http://mem.example:6363" in str(e.value)  # transport -> exit 2
 
+def test_timeout_is_reported_as_an_unanswered_request_not_an_unreachable_server():
+    """A write the server committed can still time out client-side (issue #145):
+    calling that 'cannot reach' invites a blind retry of work that landed."""
+    def stall(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+    slow = httpx.Client(base_url="http://mem.local", transport=httpx.MockTransport(stall),
+                        timeout=httpx.Timeout(300.0, connect=10.0))
+    with pytest.raises(CliError) as e:
+        request(slow, "POST", "/entities")
+    message = str(e.value)
+    assert e.value.exit_code == 2 and "cannot reach" not in message
+    assert "300s" in message and "MEM_TIMEOUT" in message and "re-read" in message
+    assert message.splitlines()[-1].startswith("error:")  # the verdict reads last
+
 def test_help_exits_zero_and_names_app():
     result = CliRunner().invoke(app, ["--help"])
     assert result.exit_code == 0 and "mem" in result.output.lower()

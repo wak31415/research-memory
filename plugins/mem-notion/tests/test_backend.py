@@ -489,6 +489,99 @@ def test_notion_punctuation_escapes_do_not_survive_the_round_trip(vault, notion_
     assert rewritten.content == ESCAPE_CONTENT
 
 
+def splitting(markdown: str) -> str:
+    """Echo Markdown the way Notion does: a page is a list of annotated runs
+    and every run carries its own emphasis markers, so an emphasised span that
+    holds inline code comes back split at each code boundary. Verified live
+    against the Markdown API: ``**a `x` b**`` -> ``**a ****`x`**** b**``."""
+
+    def split(match: re.Match[str]) -> str:
+        marks, body = match.group("marks"), match.group("body")
+        parts = [part for part in re.split(r"(`[^`*\n]+`)", body) if part]
+        return marks + (marks * 2).join(parts) + marks
+
+    # Emphasis whose body carries no marker of its own, holding a code span
+    # that carries none either -- enough for the shapes under test, and it
+    # leaves an already-split echo alone, as Notion's own second echo does.
+    return re.sub(
+        r"(?<!\*)(?P<marks>\*{1,3})(?!\*)"
+        r"(?P<body>[^*\n]*`[^`*\n]+`[^*\n]*)(?P=marks)(?!\*)",
+        split,
+        markdown,
+    )
+
+
+EMPHASIS_BODY = (
+    "## Setup\n"
+    "We set **`V=16`, `d=64`** and keep **the `mask` flag** on.\n"
+    "\n"
+    "A bare **`V=16`** and an italic *`d=64` head* stay put.\n"
+)
+EMPHASIS_CONTENT = f"---\nid: 01M\ncategory: note\ntitle: Emphasis\n---\n{EMPHASIS_BODY}"
+
+
+def test_normalize_rejoins_emphasis_notion_split_at_a_code_span():
+    echoed = "We set **`V=16`****, ****`d=64`** and keep **the ****`mask`**** flag** on.\n"
+    assert normalize_markdown(echoed) == (
+        "We set **`V=16`, `d=64`** and keep **the `mask` flag** on.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("echoed", "restored"),
+    [
+        ("*`x`** tail*", "*`x` tail*"),
+        ("**`x`**** tail**", "**`x` tail**"),
+        ("***`x`****** tail***", "***`x` tail***"),
+        ("_`x`__ tail_", "_`x` tail_"),
+        ("__`x`____ tail__", "__`x` tail__"),
+        ("**head ****`x`**", "**head `x`**"),
+        ("**`x`****`y`**", "**`x``y`**"),
+    ],
+)
+def test_normalize_rejoins_every_emphasis_width_split_at_a_code_span(echoed, restored):
+    assert normalize_markdown(f"{echoed}\n") == f"{restored}\n"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "a bare **`V=16`** span",
+        "an italic *`V=16`* span",
+        "an underscored __`V=16`__ span",
+        "**bold** then `code` then **more bold**",
+        "prose *emphasis* with `code` apart",
+        "a `code span with **** inside` it",
+        "an identifier attn_mask_v2 next to `code`",
+        "*`x`**bold** unbalanced tail",  # halving this would corrupt it
+    ],
+)
+def test_normalize_leaves_emphasis_notion_did_not_split(line):
+    assert normalize_markdown(f"{line}\n") == f"{line}\n"
+
+
+def test_normalize_leaves_split_looking_emphasis_inside_a_fence():
+    fenced = "```md\n**a ****`x`**** b**\n```\n"
+    assert normalize_markdown(fenced) == fenced
+
+
+def test_normalize_emphasis_rejoin_is_idempotent():
+    once = normalize_markdown(splitting(EMPHASIS_BODY))
+    assert normalize_markdown(once) == once
+    assert once == EMPHASIS_BODY
+
+
+def test_emphasis_around_inline_code_survives_the_round_trip(vault, notion_env):
+    store = backend(vault, NotionMock(transform=splitting))
+
+    created = store.create("notes/emphasis.md", EMPHASIS_CONTENT)
+
+    assert created.content == EMPHASIS_CONTENT
+    assert store.read(created.ref).content == EMPHASIS_CONTENT
+    rewritten = store.replace(created.ref, created.content, created.revision)
+    assert rewritten.content == EMPHASIS_CONTENT
+
+
 def test_section_appended_after_a_table_survives_the_write(vault, notion_env):
     store = backend(vault, NotionMock(transform=notionize))
     created = store.create("notes/tables.md", TABLE_CONTENT)
