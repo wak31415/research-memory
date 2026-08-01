@@ -108,5 +108,6 @@ the server is restarted.
 
 `execution = "call"` sends only Marker Markdown to the provider.
 `execution = "agent"` also enables the provider's hosted public web search; it
-does not inspect local or private repositories. The older `summary_agent` input
-is retained for compatibility and is superseded by this digest pipeline.
+does not inspect local or private repositories. This digest pipeline is the only
+path to a digest: the older `summary_agent` input has been removed, and passing
+it to `paper.ingest` is ignored.

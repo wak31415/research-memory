@@ -5,7 +5,7 @@ from pathlib import Path
 
 import typer
 
-from mem.cli.client import CliError, cli_guard
+from mem.cli.client import CliError, api_client, cli_guard, request
 from mem.cli.verbs import _call, _q, _rev
 from mem.config import load_config
 
@@ -22,16 +22,33 @@ def edit(ctx: typer.Context, id: str = typer.Argument(...),
     _call(ctx, "PATCH", f"/entities/{id}", lambda d: f"{d['id']} rev {_rev(d['revision'])}",
           json_body={"old_string": old, "new_string": new}, headers=headers)
 
+def _source_revision(client, ref: str) -> str:
+    """Current revision of the link source, read straight from the server."""
+    return request(client, "GET", f"/entities/{ref}").json()["revision"]
+
 @cli_guard
 def link(ctx: typer.Context, a: str = typer.Argument(...), b: str = typer.Argument(...),
          type: str = typer.Option("relates-to", "--type"),
          remove: bool = typer.Option(False, "--remove"),
          if_revision: str = typer.Option(None, "--if-revision"),
          idempotency_key: str = typer.Option(None, "--idempotency-key")) -> None:
-    headers = _q(**{"If-Match": f'"{if_revision}"' if if_revision else None,
-                    "Idempotency-Key": idempotency_key})
-    _call(ctx, "POST", "/relations", lambda d: f"{d['id']} rev {_rev(d['revision'])}",
-          json_body={"source": a, "target": b, "type": type, "remove": remove}, headers=headers)
+    """Link is the one bulk write agents fan out, and a link append is commutative on
+    the source's link list, so without --if-revision the CLI fetches the source
+    revision itself and retries once when it loses a race. --if-revision stays the
+    explicit override: a stale one still fails instead of retrying."""
+    from mem.cli.main import out
+    client = api_client(ctx.obj.settings)
+    body = {"source": a, "target": b, "type": type, "remove": remove}
+    def post(revision: str):
+        headers = _q(**{"If-Match": f'"{revision}"', "Idempotency-Key": idempotency_key})
+        return request(client, "POST", "/relations", json_body=body, headers=headers)
+    try:
+        resp = post(if_revision or _source_revision(client, a))
+    except CliError as exc:
+        if if_revision is not None or exc.status != 412:
+            raise
+        resp = post(_source_revision(client, a))  # lost race: re-read, retry once
+    out(ctx, resp.json(), lambda d: f"{d['id']} rev {_rev(d['revision'])}")
 
 @cli_guard
 def forget(ctx: typer.Context, id: str = typer.Argument(...),
