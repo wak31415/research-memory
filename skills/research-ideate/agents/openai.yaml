@@ -1,0 +1,4 @@
+interface:
+  display_name: "Research Ideate"
+  short_description: "Turn a research question into triaged hypotheses and experiments"
+  default_prompt: "Use $research-ideate to turn <research question or observation> into a problem, independently developed hypotheses, and triaged experiment proposals in mem."
